@@ -34,11 +34,13 @@ const (
 )
 
 type envCfg struct {
-	home        string
-	uid         int
-	configDir   string
-	projectsDir string
-	socket      string
+	home            string
+	uid             int
+	configDir       string
+	projectsDir     string
+	projectDefaults string
+	appDefaults     string
+	socket          string
 }
 
 func loadEnv() envCfg {
@@ -51,16 +53,26 @@ func loadEnv() envCfg {
 	if projDir == "" {
 		projDir = filepath.Join(home, "projects")
 	}
+	projDef := os.Getenv("NDI_PROJECT_DEFAULTS")
+	if projDef == "" {
+		projDef = "/etc/ndi/defaults/project"
+	}
+	appDef := os.Getenv("NDI_APP_DEFAULTS")
+	if appDef == "" {
+		appDef = "/etc/ndi/defaults/app"
+	}
 	sock := os.Getenv("NDI_SOCKET")
 	if sock == "" {
 		sock = defaultSocket
 	}
 	return envCfg{
-		home:        home,
-		uid:         os.Getuid(),
-		configDir:   cfgDir,
-		projectsDir: projDir,
-		socket:      sock,
+		home:            home,
+		uid:             os.Getuid(),
+		configDir:       cfgDir,
+		projectsDir:     projDir,
+		projectDefaults: projDef,
+		appDefaults:     appDef,
+		socket:          sock,
 	}
 }
 
@@ -209,11 +221,8 @@ func ensureAppConfig(cfg envCfg, app string) string {
 		return path
 	}
 	starter := fmt.Sprintf(`# ndi policy for GUI app: %s
+# Inherits Nix defaults from /etc/ndi/defaults/app
 # Directives: ro <path>, rw <path>, internet, unix <sock>, dbus talk|own <name>, gpu, audio
-gpu
-audio
-dbus talk org.freedesktop.Notifications
-dbus talk org.freedesktop.portal.*
 `, app)
 	_ = os.WriteFile(path, []byte(starter), 0644)
 	return path
@@ -321,6 +330,8 @@ func cmdApp(cfg envCfg, args []string) int {
 		notifyError(fmt.Sprintf("ndi: parse %s: %v", cfgPath, err))
 		return 1
 	}
+	appDefPol, _ := config.ParseFile(cfg.appDefaults, cfg.home)
+	pol = config.Merge(appDefPol, pol)
 
 	appHome := filepath.Join(cfg.home, ".local/share/ndi/homes", app)
 	if err := os.MkdirAll(appHome, 0700); err != nil {
@@ -489,17 +500,14 @@ func cmdApp(cfg envCfg, args []string) int {
 	// Mount isolated app home at its canonical path so host == sandbox == TOMOYO path.
 	bargs = append(bargs, "--bind", appHome, appHome)
 
-	// Read-only theme/font configs inside the app home (only if not shadowed).
-	themeRel := []string{
-		".config/fontconfig", ".config/gtk-3.0", ".config/gtk-4.0",
-		".config/qt5ct", ".config/qt6ct", ".local/share/fonts",
-		".local/share/icons", ".icons", ".themes", ".gtkrc-2.0",
-	}
-	for _, rel := range themeRel {
-		src := filepath.Join(cfg.home, rel)
-		if _, err := os.Stat(src); err == nil {
-			dst := filepath.Join(appHome, rel)
-			bargs = append(bargs, "--ro-bind", src, dst)
+	// Read-only default home paths (e.g. theme/font configs from services.ndi.defaults.app.ro)
+	// are mirrored inside appHome so GTK/Qt/fontconfig find them under HOME=appHome.
+	for _, src := range appDefPol.RO {
+		if strings.HasPrefix(src, cfg.home+"/") && !strings.ContainsAny(src, "*?") {
+			if _, err := os.Stat(src); err == nil {
+				rel := strings.TrimPrefix(src, cfg.home+"/")
+				bargs = append(bargs, "--ro-bind", src, filepath.Join(appHome, rel))
+			}
 		}
 	}
 
@@ -653,6 +661,9 @@ func cmdProject(cfg envCfg, args []string) int {
 		return 1
 	}
 	pol, _ := config.ParseFile(cfgFile, cfg.home)
+	if projDefPol, err := config.ParseFile(cfg.projectDefaults, cfg.home); err == nil {
+		pol = config.Merge(projDefPol, pol)
+	}
 
 	projTmp := filepath.Join("/tmp/ndi", "project-"+name)
 	projSubTmp := filepath.Join(projTmp, "tmp")
@@ -1080,7 +1091,69 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 			"mode":   mode,
 			"value":  value,
 		})
-		_, _ = ctlRequest(cfg.socket, "POST", "/decide", body, 5*time.Second)
+		if _, err := ctlRequest(cfg.socket, "POST", "/decide", body, 5*time.Second); err != nil && action != "deny" {
+			notifyError(fmt.Sprintf("ndi: failed to apply %s: %v", action, err))
+		}
+	}
+
+	pickModeAndScope := func(needMode bool) (scope, mode string, ok bool) {
+		ctx, cancel := context.WithDeadline(context.Background(), ev.Expires)
+		defer cancel()
+		if needMode {
+			if ev.Kind == "project" {
+				opts := []string{
+					fmt.Sprintf("ro (%s/%s)", ev.Name, ev.Program),
+					fmt.Sprintf("rw (%s/%s)", ev.Name, ev.Program),
+					fmt.Sprintf("ro (project: %s)", ev.Name),
+					fmt.Sprintf("rw (project: %s)", ev.Name),
+				}
+				sel, err := runFuzzel(ctx, "prompt",
+					[]string{"--dmenu", "--index", "--lines=4", "--prompt", "mode> "},
+					strings.Join(opts, "\n")+"\n")
+				if err != nil {
+					return "", "", false
+				}
+				switch strings.TrimSpace(sel) {
+				case "0":
+					return "program", "ro", true
+				case "1":
+					return "program", "rw", true
+				case "2":
+					return "project", "ro", true
+				case "3":
+					return "project", "rw", true
+				default:
+					return "", "", false
+				}
+			}
+			m, err := runFuzzel(ctx, "prompt",
+				[]string{"--dmenu", "--lines=2", "--prompt", "mode> "}, "ro\nrw\n")
+			if err != nil || (m != "ro" && m != "rw") {
+				return "", "", false
+			}
+			return "program", m, true
+		}
+		if ev.Kind == "project" {
+			opts := []string{
+				fmt.Sprintf("%s/%s", ev.Name, ev.Program),
+				fmt.Sprintf("project: %s", ev.Name),
+			}
+			sel, err := runFuzzel(ctx, "prompt",
+				[]string{"--dmenu", "--index", "--lines=2", "--prompt", "scope> "},
+				strings.Join(opts, "\n")+"\n")
+			if err != nil {
+				return "", "", false
+			}
+			switch strings.TrimSpace(sel) {
+			case "0":
+				return "program", "", true
+			case "1":
+				return "project", "", true
+			default:
+				return "", "", false
+			}
+		}
+		return "program", "", true
 	}
 
 	var choices []string
@@ -1129,20 +1202,19 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 		if len(ev.Args) > 0 && filepath.IsAbs(ev.Args[0]) {
 			start = filepath.Dir(ev.Args[0])
 		}
-		pctx, pcancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		pctx, pcancel := context.WithDeadline(context.Background(), ev.Expires)
 		folder, _ := runPicker(pctx, start, false)
 		pcancel()
 		if folder == "" {
 			send("deny", "", "", "")
 			return
 		}
-		mode, err := runFuzzel(context.Background(), "prompt",
-			[]string{"--dmenu", "--lines=2", "--prompt", "mode> "}, "ro\nrw\n")
-		if err != nil || (mode != "ro" && mode != "rw") {
+		scope, mode, ok := pickModeAndScope(true)
+		if !ok {
 			send("deny", "", "", "")
 			return
 		}
-		send("folder", "program", mode, folder)
+		send("folder", scope, mode, folder)
 	case picked == "Pattern…":
 		initial := "*"
 		if ev.Type == "file" && len(ev.Args) > 0 {
@@ -1150,24 +1222,19 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 		} else if ev.Type == "network" && len(ev.Args) >= 3 && ev.Args[0] == "unix" {
 			initial = config.ContractHome(ev.Args[2], cfg.home)
 		}
-		pctx, pcancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		pctx, pcancel := context.WithDeadline(context.Background(), ev.Expires)
 		pat, _ := runPicker(pctx, initial, true)
 		pcancel()
 		if pat == "" {
 			send("deny", "", "", "")
 			return
 		}
-		mode := ""
-		if ev.Type == "file" {
-			m, err := runFuzzel(context.Background(), "prompt",
-				[]string{"--dmenu", "--lines=2", "--prompt", "mode> "}, "ro\nrw\n")
-			if err != nil || (m != "ro" && m != "rw") {
-				send("deny", "", "", "")
-				return
-			}
-			mode = m
+		scope, mode, ok := pickModeAndScope(ev.Type == "file")
+		if !ok {
+			send("deny", "", "", "")
+			return
 		}
-		send("pattern", "program", mode, pat)
+		send("pattern", scope, mode, pat)
 	default:
 		send("deny", "", "", "")
 	}

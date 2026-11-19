@@ -57,6 +57,8 @@ func TestProtectedWriteTarget(t *testing.T) {
 		"/home/alice/.config",
 		"/etc",
 		"/nix/store/foo",
+		"proc:/1076/oom_score_adj",
+		"sys:/class/net",
 	} {
 		if !IsProtectedWriteTarget(bad, cfg) {
 			t.Errorf("expected %q to be protected", bad)

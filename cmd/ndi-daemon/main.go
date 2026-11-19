@@ -53,20 +53,22 @@ type pendingQuery struct {
 }
 
 type daemon struct {
-	uid         uint32
-	gid         uint32
-	home        string
-	configDir   string
-	projectsDir string
-	syncer      *tomoyo.Syncer
+	uid             uint32
+	gid             uint32
+	home            string
+	configDir       string
+	projectsDir     string
+	projectDefaults string
+	appDefaults     string
+	syncer          *tomoyo.Syncer
 
 	syncMu sync.Mutex
 	store  config.Store
+	defs   tomoyo.Defaults
 
-	mu         sync.Mutex
-	pending    map[string]*pendingQuery
-	notify     chan struct{}
-	liveGrants map[uint32][]liveRule // in-memory cache for already-running PIDs after first per-program grant
+	mu      sync.Mutex
+	pending map[string]*pendingQuery
+	notify  chan struct{}
 }
 
 type liveRule struct {
@@ -83,10 +85,22 @@ func (d *daemon) syncPolicy() error {
 	if err != nil {
 		return err
 	}
-	if err := d.syncer.Sync(st); err != nil {
+	var defs tomoyo.Defaults
+	if d.projectDefaults != "" {
+		if p, err := config.ParseFile(d.projectDefaults, d.home); err == nil {
+			defs.Project = p
+		}
+	}
+	if d.appDefaults != "" {
+		if p, err := config.ParseFile(d.appDefaults, d.home); err == nil {
+			defs.App = p
+		}
+	}
+	if err := d.syncer.Sync(st, defs); err != nil {
 		return err
 	}
 	d.store = st
+	d.defs = defs
 	return nil
 }
 
@@ -97,25 +111,55 @@ func (d *daemon) wakeWaiters() {
 	d.mu.Unlock()
 }
 
-func (d *daemon) liveAllows(pid uint32, q tomoyo.Request) bool {
-	d.mu.Lock()
-	rules := d.liveGrants[pid]
-	d.mu.Unlock()
-	for _, r := range rules {
-		if q.Type == "network" && len(q.Args) > 0 {
-			if r.internet && q.Args[0] == "inet" {
-				return true
+// storeAllows checks the latest parsed policy for (kind, name, prog).
+// This covers already-running multi-threaded processes (all TIDs) that started
+// before their per-program TOMOYO subdomain existed, while staying strictly
+// in sync with edits/removals in ~/.config/ndi.
+func (d *daemon) storeAllows(kind, name, prog string, q tomoyo.Request) bool {
+	d.syncMu.Lock()
+	var pol config.Policy
+	switch kind {
+	case "app":
+		pol = config.Merge(d.defs.App, d.store.Apps[name])
+	case "project":
+		proj := d.store.Projects[name]
+		pol = config.Merge(d.defs.Project, proj.Base)
+		if prog != "" {
+			if pp, ok := proj.Programs[prog]; ok {
+				pol = config.Merge(pol, pp)
 			}
-			if r.unix != "" && q.Args[0] == "unix" && len(q.Args) >= 3 && matchSimple(r.unix, q.Args[2]) {
+		}
+	default:
+		d.syncMu.Unlock()
+		return false
+	}
+	d.syncMu.Unlock()
+
+	if q.Type == "network" && len(q.Args) > 0 {
+		if q.Args[0] == "inet" {
+			return pol.Internet
+		}
+		if q.Args[0] == "unix" && len(q.Args) >= 3 {
+			for _, u := range pol.Unix {
+				if matchSimple(u, q.Args[2]) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if q.Type == "file" && len(q.Args) > 0 {
+		target := q.Args[0]
+		for _, r := range pol.RW {
+			if matchSimple(r, target) {
 				return true
 			}
 		}
-		if q.Type == "file" && len(q.Args) > 0 && r.path != "" {
-			if !r.rw && !isReadOnlyOp(q.Operation) {
-				continue
-			}
-			if matchSimple(r.path, q.Args[0]) {
-				return true
+		if isReadOnlyOp(q.Operation) {
+			for _, r := range pol.RO {
+				if matchSimple(r, target) {
+					return true
+				}
 			}
 		}
 	}
@@ -149,6 +193,10 @@ func exeName(pid uint32) string {
 	}
 	p = strings.TrimSuffix(p, " (deleted)")
 	base := filepath.Base(p)
+	// Normalize Nix wrapper binary names (e.g. ".wl-copy-wrapped" -> "wl-copy").
+	if strings.HasPrefix(base, ".") && strings.HasSuffix(base, "-wrapped") {
+		base = strings.TrimSuffix(strings.TrimPrefix(base, "."), "-wrapped")
+	}
 	if !config.ValidName(base) {
 		return "unknown"
 	}
@@ -163,12 +211,12 @@ func (d *daemon) decide(ctx context.Context, q tomoyo.Request) bool {
 	if !ok {
 		return false
 	}
-	if d.liveAllows(q.PID, q) {
-		return true
-	}
 	prog := domProg
 	if prog == "" {
 		prog = exeName(q.PID)
+	}
+	if d.storeAllows(kind, name, prog, q) {
+		return true
 	}
 	// Never allow sandboxed processes to write to ~/.config/ndi.
 	if q.Type == "file" && !isReadOnlyOp(q.Operation) && len(q.Args) > 0 {
@@ -292,11 +340,14 @@ func (d *daemon) applyDecision(dec Decision) error {
 			}
 			path = config.ExpandHome(dec.Value, d.home)
 		case "allow":
-			// Scope single file access to its parent directory when appropriate so
-			// sibling files don't immediately re-prompt, unless it's a top-level dir.
-			if st, err := os.Lstat(path); err == nil && !st.IsDir() {
+			// Scope single file access (including not-yet-created files on create/mksock)
+			// to its parent directory so sibling/temp files don't immediately re-prompt.
+			st, err := os.Lstat(path)
+			isNonDir := (err == nil && !st.IsDir()) ||
+				(errors.Is(err, os.ErrNotExist) && !strings.HasSuffix(path, "/") && ev.Operation != "mkdir")
+			if isNonDir {
 				dir := filepath.Dir(path)
-				if dir != "/" && dir != d.home {
+				if dir != "/" && dir != d.home && (!rw || !config.IsProtectedWriteTarget(dir, d.configDir)) {
 					path = dir
 				}
 			}
@@ -322,16 +373,14 @@ func (d *daemon) applyDecision(dec Decision) error {
 		}
 	}
 
-	// Cache for the already-running PID (covers per-program rules before next exec).
+	// Release any other pending queries now covered by this grant.
 	d.mu.Lock()
-	d.liveGrants[pq.req.PID] = append(d.liveGrants[pq.req.PID], lr)
-	// Also release any other pending queries now covered by this grant!
 	for tok, other := range d.pending {
-		if other.event.Kind == ev.Kind && other.event.Name == ev.Name && other.event.Program == ev.Program {
-			if matchLive(lr, other.req) {
-				delete(d.pending, tok)
-				other.result <- true
-			}
+		sameScope := other.event.Kind == ev.Kind && other.event.Name == ev.Name &&
+			(ev.Kind == "app" || dec.Scope == "project" || other.event.Program == ev.Program)
+		if sameScope && matchLive(lr, other.req) {
+			delete(d.pending, tok)
+			other.result <- true
 		}
 	}
 	d.mu.Unlock()
@@ -356,25 +405,6 @@ func matchLive(r liveRule, q tomoyo.Request) bool {
 		return matchSimple(r.path, q.Args[0])
 	}
 	return false
-}
-
-func (d *daemon) gcLiveGrants(ctx context.Context) {
-	t := time.NewTicker(30 * time.Second)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			d.mu.Lock()
-			for pid := range d.liveGrants {
-				if _, err := os.Stat(fmt.Sprintf("/proc/%d", pid)); err != nil {
-					delete(d.liveGrants, pid)
-				}
-			}
-			d.mu.Unlock()
-		}
-	}
 }
 
 // watchConfig polls ~/.config/ndi modtimes every 2s so manual nvim edits sync live.
@@ -522,6 +552,8 @@ func main() {
 	home := flag.String("home", "", "desktop user home directory")
 	cfgDir := flag.String("config", "", "plain-text config directory (default ~/.config/ndi)")
 	projDir := flag.String("projects", "", "projects root directory (default ~/projects)")
+	projDef := flag.String("project-defaults", "/etc/ndi/defaults/project", "default policy file for projects")
+	appDef := flag.String("app-defaults", "/etc/ndi/defaults/app", "default policy file for GUI apps")
 	sockPath := flag.String("socket", "/run/ndi/ctl.sock", "control unix socket path")
 	flag.Parse()
 
@@ -536,15 +568,16 @@ func main() {
 	}
 
 	d := &daemon{
-		uid:         uint32(*uid),
-		gid:         uint32(*gid),
-		home:        *home,
-		configDir:   *cfgDir,
-		projectsDir: *projDir,
-		syncer:      tomoyo.NewSyncer(uint32(*uid), *home),
-		pending:     make(map[string]*pendingQuery),
-		notify:      make(chan struct{}),
-		liveGrants:  make(map[uint32][]liveRule),
+		uid:             uint32(*uid),
+		gid:             uint32(*gid),
+		home:            *home,
+		configDir:       *cfgDir,
+		projectsDir:     *projDir,
+		projectDefaults: *projDef,
+		appDefaults:     *appDef,
+		syncer:          tomoyo.NewSyncer(uint32(*uid), *home),
+		pending:         make(map[string]*pendingQuery),
+		notify:          make(chan struct{}),
 	}
 
 	if err := d.syncer.EnsureProfile(); err != nil {
@@ -597,7 +630,6 @@ func main() {
 		}
 	}()
 	go d.watchConfig(ctx)
-	go d.gcLiveGrants(ctx)
 
 	log.Printf("ndi-daemon: active (config=%s, socket=%s)", d.configDir, *sockPath)
 	if err := tomoyo.RunQueryLoop(ctx, d.decide); err != nil && !errors.Is(err, context.Canceled) {

@@ -325,6 +325,98 @@ in
       description = "Optional starter plain-text policies seeded to ~/.config/ndi/apps/<name> on first launch if missing.";
     };
 
+    defaults = {
+      project = {
+        ro = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          description = "Default read-only paths/globs granted to all CLI projects.";
+        };
+        rw = mkOption {
+          type = types.listOf types.str;
+          default = [ "~/Downloads" "/tmp" ];
+          description = "Default read-write paths/globs granted to all CLI projects (in addition to project root and per-project tmp/state).";
+        };
+        unix = mkOption {
+          type = types.listOf types.str;
+          default = [ "/tmp/*" ];
+          description = "Default unix socket paths/globs granted to all CLI projects.";
+        };
+        internet = mkOption {
+          type = types.bool;
+          default = false;
+          description = "Whether CLI projects have internet access by default.";
+        };
+        extraConfig = mkOption {
+          type = types.lines;
+          default = "";
+          description = "Extra plain-text ndi policy lines applied to all CLI projects by default.";
+        };
+      };
+
+      app = {
+        ro = mkOption {
+          type = types.listOf types.str;
+          default = [
+            "~/.config/fontconfig"
+            "~/.config/gtk-3.0"
+            "~/.config/gtk-4.0"
+            "~/.config/qt5ct"
+            "~/.config/qt6ct"
+            "~/.local/share/fonts"
+            "~/.local/share/icons"
+            "~/.icons"
+            "~/.themes"
+            "~/.gtkrc-2.0"
+          ];
+          description = "Default read-only paths/globs granted to all sandboxed GUI apps.";
+        };
+        rw = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          description = "Default read-write paths/globs granted to all sandboxed GUI apps (in addition to isolated app home and private /tmp).";
+        };
+        unix = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          description = "Default unix socket paths/globs granted to all sandboxed GUI apps.";
+        };
+        dbusTalk = mkOption {
+          type = types.listOf types.str;
+          default = [
+            "org.freedesktop.Notifications"
+            "org.freedesktop.portal.*"
+          ];
+          description = "Default D-Bus --talk names granted to all sandboxed GUI apps.";
+        };
+        dbusOwn = mkOption {
+          type = types.listOf types.str;
+          default = [ ];
+          description = "Default D-Bus --own names granted to all sandboxed GUI apps.";
+        };
+        gpu = mkOption {
+          type = types.bool;
+          default = true;
+          description = "Whether sandboxed GUI apps get GPU access by default.";
+        };
+        audio = mkOption {
+          type = types.bool;
+          default = true;
+          description = "Whether sandboxed GUI apps get audio (PipeWire/Pulse) access by default.";
+        };
+        internet = mkOption {
+          type = types.bool;
+          default = false;
+          description = "Whether sandboxed GUI apps have internet access by default.";
+        };
+        extraConfig = mkOption {
+          type = types.lines;
+          default = "";
+          description = "Extra plain-text ndi policy lines applied to all sandboxed GUI apps by default.";
+        };
+      };
+    };
+
     hardenServices = {
       enable = mkOption {
         type = types.bool;
@@ -391,6 +483,8 @@ in
     environment.sessionVariables = {
       NDI_CONFIG_DIR = configDir;
       NDI_PROJECTS_DIR = projectsDir;
+      NDI_PROJECT_DEFAULTS = "/etc/ndi/defaults/project";
+      NDI_APP_DEFAULTS = "/etc/ndi/defaults/app";
     };
 
     # Expose auto-wrapped GUI apps ahead of /etc/profiles/per-user and /run/current-system/sw.
@@ -399,10 +493,29 @@ in
     '';
     environment.profiles = mkIf cfg.autoWrapGuiApps (lib.mkBefore [ "/run/current-system/ndi" ]);
 
-    # Optional starter templates for first-run seeding.
-    environment.etc = lib.mapAttrs' (name: text:
-      lib.nameValuePair "ndi/seeds/${name}" { inherit text; }
-    ) cfg.seedApps;
+    # Generated default policies + optional starter templates for first-run seeding.
+    environment.etc =
+      let
+        renderPolicy = p:
+          lib.concatStringsSep "\n" (
+            lib.optional (p.gpu or false) "gpu"
+            ++ lib.optional (p.audio or false) "audio"
+            ++ lib.optional (p.internet or false) "internet"
+            ++ map (x: "ro ${x}") (p.ro or [ ])
+            ++ map (x: "rw ${x}") (p.rw or [ ])
+            ++ map (x: "unix ${x}") (p.unix or [ ])
+            ++ map (x: "dbus talk ${x}") (p.dbusTalk or [ ])
+            ++ map (x: "dbus own ${x}") (p.dbusOwn or [ ])
+            ++ lib.optional ((p.extraConfig or "") != "") p.extraConfig
+          ) + "\n";
+      in
+      {
+        "ndi/defaults/project".text = renderPolicy cfg.defaults.project;
+        "ndi/defaults/app".text = renderPolicy cfg.defaults.app;
+      }
+      // lib.mapAttrs' (name: text:
+        lib.nameValuePair "ndi/seeds/${name}" { inherit text; }
+      ) cfg.seedApps;
 
     systemd.tmpfiles.rules = [
       "d /run/ndi 0755 root root - -"
@@ -448,14 +561,18 @@ in
           description = "ndi TOMOYO policy syncer and query broker";
           wantedBy = [ "multi-user.target" ];
           after = [ "systemd-tmpfiles-setup.service" ];
-          restartTriggers = [ ndiPackage ];
+          restartTriggers = [
+            ndiPackage
+            config.environment.etc."ndi/defaults/project".source
+            config.environment.etc."ndi/defaults/app".source
+          ];
           serviceConfig = {
             ExecStartPre = [
               "${pkgs.coreutils}/bin/install -d -m 0755 -o root -g root /run/ndi"
               "${pkgs.coreutils}/bin/install -m 0755 -o root -g root ${ndiPackage}/bin/ndi-daemon /run/ndi/ndi-daemon"
               "${pkgs.coreutils}/bin/rm -f /run/ndi/ctl.sock"
             ];
-            ExecStart = "/run/ndi/ndi-daemon --uid ${toString uid} --gid ${toString gid} --home ${home} --config ${configDir} --projects ${projectsDir} --socket /run/ndi/ctl.sock";
+            ExecStart = "/run/ndi/ndi-daemon --uid ${toString uid} --gid ${toString gid} --home ${home} --config ${configDir} --projects ${projectsDir} --project-defaults /etc/ndi/defaults/project --app-defaults /etc/ndi/defaults/app --socket /run/ndi/ctl.sock";
             Restart = "on-failure";
             RestartSec = 2;
           };

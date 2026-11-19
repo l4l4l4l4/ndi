@@ -3,6 +3,8 @@ package tomoyo
 import (
 	"reflect"
 	"testing"
+
+	"ndi/internal/config"
 )
 
 func TestEscapeUnescape(t *testing.T) {
@@ -57,5 +59,67 @@ func TestExpandPathPatterns(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v want %v", got, want)
+	}
+}
+
+func TestCompileIsolationAndDefaults(t *testing.T) {
+	s := NewSyncer(1000, "/home/alice")
+	st := config.Store{
+		Apps: map[string]config.Policy{
+			"chromium": {},
+		},
+		Projects: map[string]config.ProjectSpec{
+			"demo": {
+				Name: "demo",
+				Base: config.Policy{Root: "/home/alice/projects/demo"},
+				Programs: map[string]config.Policy{
+					"wl-copy": {},
+				},
+			},
+		},
+	}
+	defs := Defaults{
+		Project: config.Policy{
+			RW:   []string{"/home/alice/Downloads", "/tmp"},
+			Unix: []string{"/tmp/*"},
+		},
+	}
+	ex, doms := s.Compile(st, defs)
+
+	// Root "/" must never expand recursively in NDI_BASE_RO.
+	for _, bad := range []string{
+		`path_group NDI_BASE_RO /\*`,
+		`path_group NDI_BASE_RO /\*/`,
+		`path_group NDI_BASE_RO /\{\*\}/\*`,
+		`path_group NDI_BASE_RO /\{\*\}/\*/`,
+	} {
+		if ex[bad] {
+			t.Fatalf("NDI_BASE_RO must not contain recursive root pattern %q", bad)
+		}
+	}
+	if !ex["path_group NDI_BASE_RO /"] {
+		t.Fatalf("expected literal / in NDI_BASE_RO")
+	}
+
+	// Chromium app domain must allow oom_score_adj with truncate/append.
+	appDom := doms[AppDomain("chromium")]
+	if !appDom[`file read/write/append/truncate proc:/\$/oom_score_adj`] {
+		t.Fatalf("missing oom_score_adj read/write/append/truncate rule")
+	}
+
+	// Project domain must have no internet by default.
+	projDom := doms[ProjectDomain("demo")]
+	for line := range projDom {
+		if len(line) >= 12 && line[:12] == "network inet" {
+			t.Fatalf("project domain should not have inet access by default: %q", line)
+		}
+	}
+
+	// Program aggregator must cover both libexec/bin and Nix .<prog>-wrapped binaries.
+	if !ex[`aggregator /nix/store/\{\*\}/wl-copy /prog/wl-copy`] {
+		t.Fatalf("missing generic nix store aggregator for wl-copy")
+	}
+	if !ex[`aggregator /nix/store/\{\*\}/.wl-copy-wrapped /prog/wl-copy`] {
+		t.Fatalf("missing wrapped nix store aggregator for wl-copy")
 	}
 }

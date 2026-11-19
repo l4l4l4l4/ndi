@@ -30,10 +30,11 @@ const (
 	ExceptPolicyPath  = BaseDir + "/exception_policy"
 	ProfilePath       = BaseDir + "/profile"
 	SelfDomainPath    = BaseDir + "/self_domain"
-	decisionTimeout   = 30 * time.Second
+	decisionTimeout   = 120 * time.Second
 	keepaliveInterval = 2 * time.Second
-	burstSlice        = time.Millisecond
-	idleSlice         = 20 * time.Millisecond
+	burstSlice        = 5 * time.Millisecond
+	activePollSlice   = 15 * time.Millisecond
+	idleSlice         = 100 * time.Millisecond
 	burstWindow       = time.Second
 	maxInFlight       = 32
 	maxFrame          = 2 << 20
@@ -190,6 +191,12 @@ func groupTag(kind, key string) string {
 	return "NDI_" + kind + "_" + hex.EncodeToString(h[:8])
 }
 
+// Defaults holds Nix-configured baseline policies merged into every app/project.
+type Defaults struct {
+	App     config.Policy
+	Project config.Policy
+}
+
 // Syncer maintains the exact set of exception & domain lines pushed into the
 // kernel so edits or removals in ~/.config/ndi apply live via incremental diff.
 type Syncer struct {
@@ -225,12 +232,8 @@ func (s *Syncer) EnsureProfile() error {
 	return writePolicy(ProfilePath, prof)
 }
 
-// Sync compiles the entire Store into TOMOYO exception_policy & domain_policy
-// and applies only the diff (adds + deletes) to the live kernel.
-func (s *Syncer) Sync(st config.Store) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
+// Compile builds the desired exception_policy and domain_policy sets for st + defs.
+func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[string]map[string]bool) {
 	newExcepts := make(map[string]bool)
 	newDomains := make(map[string]map[string]bool)
 
@@ -243,8 +246,10 @@ func (s *Syncer) Sync(st config.Store) error {
 	}
 
 	// 1. Shared baseline path groups (read-only OS & virtual objects).
+	// NOTE: Never expand "/" recursively — only allow literal "/" so
+	// readdir("/") works without exposing /home or other user directories.
+	addExcept("path_group NDI_BASE_RO /")
 	baseRO := []string{
-		"/",
 		"/nix/store",
 		"/etc",
 		"/proc",
@@ -304,30 +309,6 @@ func (s *Syncer) Sync(st config.Store) error {
 	for _, pat := range baseRW {
 		addExcept("path_group NDI_BASE_RW " + pat)
 	}
-	// Shared read-only shell/editor dotfiles for CLI projects so zsh/tmux/nvim work natively.
-	shellRO := []string{
-		filepath.Join(s.home, ".zshrc"),
-		filepath.Join(s.home, ".zshenv"),
-		filepath.Join(s.home, ".zprofile"),
-		filepath.Join(s.home, ".p10k.zsh"),
-		filepath.Join(s.home, ".gitconfig"),
-		filepath.Join(s.home, ".nix-profile"),
-		filepath.Join(s.home, ".local/state/nix"),
-		filepath.Join(s.home, ".config/zsh"),
-		filepath.Join(s.home, ".config/tmux"),
-		filepath.Join(s.home, ".config/nvim"),
-		filepath.Join(s.home, ".config/git"),
-		filepath.Join(s.home, ".config/bat"),
-		filepath.Join(s.home, ".config/eza"),
-		filepath.Join(s.home, ".config/stylix"),
-		filepath.Join(s.home, ".cache/oh-my-zsh"),
-		filepath.Join(s.home, ".cache/p10k-*"),
-	}
-	for _, p := range shellRO {
-		for _, pat := range ExpandPathPatterns(p) {
-			addExcept("path_group NDI_SHELL_RO " + pat)
-		}
-	}
 
 	// Helper to emit file/network rules for a single domain.
 	emitDomain := func(dom, tag string, p config.Policy, extraRO, extraRW, extraUnix []string, isApp bool) {
@@ -341,9 +322,7 @@ func (s *Syncer) Sync(st config.Store) error {
 		addDom(dom, "network unix stream connect /var/run/nscd/socket")
 		addDom(dom, "network unix stream connect /run/nscd/socket")
 
-		if !isApp {
-			addDom(dom, "file read/execute @NDI_SHELL_RO")
-		} else {
+		if isApp {
 			// GUI apps run inside bwrap with private /tmp, private /dev/shm,
 			// private /run/user/<uid> tmpfs, and private PID namespace (--unshare-pid).
 			runUser := fmt.Sprintf("/run/user/%d", s.uid)
@@ -357,10 +336,10 @@ func (s *Syncer) Sync(st config.Store) error {
 			addDom(dom, "file chmod @NDI_APP_TMP 0-07777")
 			addDom(dom, "file link/rename @NDI_APP_TMP @NDI_APP_TMP")
 			// Inside --unshare-pid, proc:/$/... only exposes the app's own child processes.
-			addDom(dom, `file read/write proc:/\$/oom_score_adj`)
-			addDom(dom, `file read/write proc:/\$/oom_adj`)
-			addDom(dom, `file read/write proc:/\$/clear_refs`)
-			addDom(dom, `file read/write proc:/\$/task/\$/comm`)
+			addDom(dom, `file read/write/append/truncate proc:/\$/oom_score_adj`)
+			addDom(dom, `file read/write/append/truncate proc:/\$/oom_adj`)
+			addDom(dom, `file read/write/append/truncate proc:/\$/clear_refs`)
+			addDom(dom, `file read/write/append/truncate proc:/\$/task/\$/comm`)
 			addDom(dom, `network unix stream bind/listen/connect /tmp/\*`)
 			addDom(dom, `network unix stream bind/listen/connect /tmp/\{\*\}/\*`)
 			addDom(dom, `network unix dgram bind/send /tmp/\*`)
@@ -433,32 +412,20 @@ func (s *Syncer) Sync(st config.Store) error {
 
 	// 2. GUI Apps
 	for _, app := range config.SortedKeys(st.Apps) {
-		p := st.Apps[app]
+		p := config.Merge(defs.App, st.Apps[app])
 		dom := AppDomain(app)
 		addDom("<kernel>", "task manual_domain_transition "+dom)
 		addExcept("keep_domain any from " + dom)
 
 		appHome := filepath.Join(s.home, ".local/share/ndi/homes", app)
-		// Common read-only theme/font directories bound by ndi app.
-		themeRO := []string{
-			filepath.Join(s.home, ".config/fontconfig"),
-			filepath.Join(s.home, ".config/gtk-3.0"),
-			filepath.Join(s.home, ".config/gtk-4.0"),
-			filepath.Join(s.home, ".config/qt5ct"),
-			filepath.Join(s.home, ".config/qt6ct"),
-			filepath.Join(s.home, ".local/share/fonts"),
-			filepath.Join(s.home, ".local/share/icons"),
-			filepath.Join(s.home, ".icons"),
-			filepath.Join(s.home, ".themes"),
-			filepath.Join(s.home, ".gtkrc-2.0"),
-		}
-		// Inside bwrap, appHome is mounted at s.home, so TOMOYO sees paths under appHome (backing mount).
-		emitDomain(dom, "app/"+app, p, themeRO, []string{appHome}, nil, true)
+		// Inside bwrap, appHome is mounted at appHome, so TOMOYO sees paths under appHome.
+		emitDomain(dom, "app/"+app, p, nil, []string{appHome}, nil, true)
 	}
 
 	// 3. CLI Projects + per-project-program subdomains
 	for _, name := range config.SortedKeys(st.Projects) {
 		proj := st.Projects[name]
+		base := config.Merge(defs.Project, proj.Base)
 		dom := ProjectDomain(name)
 		addDom("<kernel>", "task manual_domain_transition "+dom)
 		addExcept("keep_domain any from " + dom)
@@ -466,23 +433,35 @@ func (s *Syncer) Sync(st config.Store) error {
 		projTmp := filepath.Join("/tmp/ndi", "project-"+name)
 		projState := filepath.Join(s.home, ".local/state/ndi/projects", name)
 		extraRW := []string{projTmp, projState}
-		if proj.Base.Root != "" {
-			extraRW = append(extraRW, proj.Base.Root)
+		if base.Root != "" {
+			extraRW = append(extraRW, base.Root)
 		}
-		extraUnix := []string{projTmp + "/*"}
+		extraUnix := []string{projTmp + "/*", projState + "/*"}
 
-		emitDomain(dom, "proj/"+name, proj.Base, nil, extraRW, extraUnix, false)
+		emitDomain(dom, "proj/"+name, base, nil, extraRW, extraUnix, false)
 
 		for _, prog := range config.SortedKeys(proj.Programs) {
-			merged := config.Merge(proj.Base, proj.Programs[prog])
+			merged := config.Merge(base, proj.Programs[prog])
 			progDom := ProjectProgDomain(name, prog)
-			// Map any Nix store version of <prog> to /prog/<prog>.
-			addExcept(fmt.Sprintf(`aggregator /nix/store/\*/bin/%s /prog/%s`, Escape(prog), Escape(prog)))
+			// Map any Nix store version of <prog> (bin/, libexec/, or .<prog>-wrapped) to /prog/<prog>.
+			addExcept(fmt.Sprintf(`aggregator /nix/store/\{\*\}/%s /prog/%s`, Escape(prog), Escape(prog)))
+			addExcept(fmt.Sprintf(`aggregator /nix/store/\{\*\}/.%s-wrapped /prog/%s`, Escape(prog), Escape(prog)))
 			addExcept(fmt.Sprintf("no_keep_domain /prog/%s from %s", Escape(prog), dom))
 			addExcept("keep_domain any from " + progDom)
 			emitDomain(progDom, "proj/"+name+"/"+prog, merged, nil, extraRW, extraUnix, false)
 		}
 	}
+
+	return newExcepts, newDomains
+}
+
+// Sync compiles the entire Store into TOMOYO exception_policy & domain_policy
+// and applies only the diff (adds + deletes) to the live kernel.
+func (s *Syncer) Sync(st config.Store, defs Defaults) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	newExcepts, newDomains := s.Compile(st, defs)
 
 	// 4. Diff and push exception_policy (adds first, then deletes of stale lines).
 	var exBuf strings.Builder
@@ -646,6 +625,8 @@ func RunQueryLoop(ctx context.Context, decide func(context.Context, Request) boo
 	active := 0
 	keepalive := time.NewTicker(keepaliveInterval)
 	defer keepalive.Stop()
+	activePoll := time.NewTicker(activePollSlice)
+	defer activePoll.Stop()
 	buf := make([]byte, 65536)
 	var frame []byte
 	lastActivity := time.Now()
@@ -791,7 +772,7 @@ func RunQueryLoop(ctx context.Context, decide func(context.Context, Request) boo
 				return err
 			}
 			lastActivity = time.Now()
-		case <-time.After(burstSlice):
+		case <-activePoll.C:
 			if _, err := drain(); err != nil {
 				return err
 			}
