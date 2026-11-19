@@ -1087,7 +1087,7 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 			"mode":   mode,
 			"value":  value,
 		})
-		if _, err := ctlRequest(cfg.socket, "POST", "/decide", body, 5*time.Second); err != nil && action != "deny" {
+		if _, err := ctlRequest(cfg.socket, "POST", "/decide", body, 15*time.Second); err != nil && action != "deny" {
 			notifyError(fmt.Sprintf("ndi: failed to apply %s: %v", action, err))
 		}
 	}

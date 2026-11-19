@@ -357,8 +357,20 @@ func (d *daemon) applyDecision(dec Decision) error {
 	if ruleLine != "" {
 		if err := config.AppendRule(targetFile, ruleLine, int(d.uid), int(d.gid)); err != nil {
 			log.Printf("ndi-daemon: persist rule %q to %s: %v", ruleLine, targetFile, err)
-		} else if err := d.syncPolicy(); err != nil {
-			log.Printf("ndi-daemon: sync after grant: %v", err)
+		} else {
+			// Reload in-memory store immediately so storeAllows covers follow-up
+			// misses right away, then push the kernel TOMOYO diff asynchronously
+			// so /decide never times out under heavy I/O or watchConfig contention.
+			if st, err := config.LoadStore(d.configDir, d.home, d.projectsDir); err == nil {
+				d.syncMu.Lock()
+				d.store = st
+				d.syncMu.Unlock()
+			}
+			go func() {
+				if err := d.syncPolicy(); err != nil {
+					log.Printf("ndi-daemon: sync after grant: %v", err)
+				}
+			}()
 		}
 	}
 
