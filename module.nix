@@ -26,6 +26,10 @@ let
     1-CONFIG::file={ mode=enforcing grant_log=no reject_log=yes }
     1-CONFIG::file::ioctl={ mode=disabled grant_log=no reject_log=no }
     1-CONFIG::file::getattr={ mode=disabled grant_log=no reject_log=no }
+    1-CONFIG::file::mount={ mode=disabled grant_log=no reject_log=no }
+    1-CONFIG::file::unmount={ mode=disabled grant_log=no reject_log=no }
+    1-CONFIG::file::pivot_root={ mode=disabled grant_log=no reject_log=no }
+    1-CONFIG::file::chroot={ mode=disabled grant_log=no reject_log=no }
     1-CONFIG::network={ mode=enforcing grant_log=no reject_log=yes }
     EOF
     cat > "$out/exception_policy" <<'EOF'
@@ -183,6 +187,14 @@ let
         if tokens and tokens[0] == cmd:
             after = val[len(cmd):].lstrip() if val.startswith(cmd) else " ".join(tokens[1:])
             return f"{ndi_bin} app {app_name} -- {resolved}" + (f" {after}" if after else "")
+        if tokens and os.path.basename(tokens[0]) == "env":
+            # Replace bare command after `env VAR=val ...` with its resolved store path.
+            idx = 1
+            while idx < len(tokens) and ("=" in tokens[idx] or tokens[idx].startswith("-")):
+                idx += 1
+            if idx < len(tokens):
+                new_toks = [resolve_exec(tokens[0], pkg_bin)] + tokens[1:idx] + [resolved] + tokens[idx+1:]
+                return f"{ndi_bin} app {app_name} -- " + " ".join(new_toks)
         return f"{ndi_bin} app {app_name} -- {val}"
 
     for entry in manifest:
@@ -216,7 +228,7 @@ let
                 if raw.startswith("Exec="):
                     val = raw[len("Exec="):]
                     new_lines.append("Exec=" + rewrite_exec_line(val, app_name, bin_p))
-                elif raw.startswith("TryExec="):
+                elif raw.startswith("TryExec=") or raw.startswith("DBusActivatable="):
                     continue
                 else:
                     new_lines.append(raw)

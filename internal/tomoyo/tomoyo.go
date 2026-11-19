@@ -217,7 +217,7 @@ func NewSyncer(uid uint32, home string) *Syncer {
 }
 
 // EnsureProfile sets profile 0 (disabled) and profile 1 (enforcing, without
-// ioctl/getattr noise or grant_log spam) live in the kernel.
+// ioctl/getattr/namespace-mount noise or grant_log spam) live in the kernel.
 func (s *Syncer) EnsureProfile() error {
 	prof := strings.Join([]string{
 		"PROFILE_VERSION=20150505",
@@ -226,6 +226,10 @@ func (s *Syncer) EnsureProfile() error {
 		"1-CONFIG::file={ mode=enforcing grant_log=no reject_log=yes }",
 		"1-CONFIG::file::ioctl={ mode=disabled grant_log=no reject_log=no }",
 		"1-CONFIG::file::getattr={ mode=disabled grant_log=no reject_log=no }",
+		"1-CONFIG::file::mount={ mode=disabled grant_log=no reject_log=no }",
+		"1-CONFIG::file::unmount={ mode=disabled grant_log=no reject_log=no }",
+		"1-CONFIG::file::pivot_root={ mode=disabled grant_log=no reject_log=no }",
+		"1-CONFIG::file::chroot={ mode=disabled grant_log=no reject_log=no }",
 		"1-CONFIG::network={ mode=enforcing grant_log=no reject_log=yes }",
 		"",
 	}, "\n")
@@ -325,8 +329,9 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 		if isApp {
 			// GUI apps run inside bwrap with private /tmp, private /dev/shm,
 			// private /run/user/<uid> tmpfs, and private PID namespace (--unshare-pid).
+			// /newroot and /oldroot only exist inside nested bwrap (NixOS buildFHSEnv / AppImage).
 			runUser := fmt.Sprintf("/run/user/%d", s.uid)
-			for _, base := range []string{"/tmp", runUser + "/dconf", runUser + "/pulse"} {
+			for _, base := range []string{"/tmp", "/newroot", "/oldroot", runUser + "/dconf", runUser + "/pulse"} {
 				for _, pat := range ExpandPathPatterns(base) {
 					addExcept("path_group NDI_APP_TMP " + pat)
 				}
