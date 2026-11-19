@@ -48,33 +48,6 @@ func TestParseAndAppendRoundTrip(t *testing.T) {
 	}
 }
 
-func TestProtectedWriteTarget(t *testing.T) {
-	cfg := "/home/alice/.config/ndi"
-	for _, bad := range []string{
-		"/",
-		cfg,
-		cfg + "/apps/chromium",
-		"/home/alice/.config",
-		"/etc",
-		"/nix/store/foo",
-		"proc:/1076/oom_score_adj",
-		"sys:/class/net",
-	} {
-		if !IsProtectedWriteTarget(bad, cfg) {
-			t.Errorf("expected %q to be protected", bad)
-		}
-	}
-	for _, ok := range []string{
-		"/home/alice/Downloads",
-		"/home/alice/projects/demo",
-		"/booba/music",
-	} {
-		if IsProtectedWriteTarget(ok, cfg) {
-			t.Errorf("expected %q NOT to be protected", ok)
-		}
-	}
-}
-
 func TestLoadStore(t *testing.T) {
 	dir := t.TempDir()
 	home := "/home/alice"

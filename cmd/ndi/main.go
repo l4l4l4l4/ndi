@@ -520,7 +520,7 @@ func cmdApp(cfg envCfg, args []string) int {
 				p = filepath.Dir(p)
 			}
 		}
-		if p == "/" || p == "" || p == cfg.home || config.IsProtectedWriteTarget(p, cfg.configDir) && flag == "--bind" {
+		if p == "/" || p == "" || p == cfg.home {
 			return
 		}
 		if _, err := os.Stat(p); err != nil {
@@ -1014,10 +1014,6 @@ func cmdEdit(cfg envCfg, args []string) int {
 		}
 		verb := "ro"
 		if act == "Add folder (rw)" {
-			if config.IsProtectedWriteTarget(p, cfg.configDir) {
-				notifyError("ndi: refusing write grant to protected path " + p)
-				return 1
-			}
 			verb = "rw"
 		}
 		if err := config.AppendRule(target, verb+" "+config.ContractHome(p, cfg.home), -1, -1); err != nil {

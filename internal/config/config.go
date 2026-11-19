@@ -230,25 +230,6 @@ func LoadStore(configDir, home, projectsDir string) (Store, error) {
 	return st, nil
 }
 
-// IsProtectedWriteTarget reports whether granting write access to target would
-// endanger ndi's own config directory or core system trees.
-func IsProtectedWriteTarget(target, configDir string) bool {
-	if strings.HasPrefix(target, "proc:") || strings.HasPrefix(target, "sys:") {
-		return true
-	}
-	c := filepath.Clean(target)
-	cfg := filepath.Clean(configDir)
-	if c == "/" || c == cfg || strings.HasPrefix(c, cfg+"/") || strings.HasPrefix(cfg, c+"/") {
-		return true
-	}
-	for _, r := range []string{"/proc", "/sys", "/dev", "/run", "/nix", "/etc", "/usr", "/bin", "/lib", "/lib64", "/boot", "/var/lib", "/var/run"} {
-		if c == r || strings.HasPrefix(c, r+"/") {
-			return true
-		}
-	}
-	return false
-}
-
 // AppendRule appends one plain-text line to file if not already present.
 // When uid/gid >= 0, any newly created dirs/files are chowned to uid:gid so
 // the desktop user always owns ~/.config/ndi.

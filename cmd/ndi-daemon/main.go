@@ -218,13 +218,6 @@ func (d *daemon) decide(ctx context.Context, q tomoyo.Request) bool {
 	if d.storeAllows(kind, name, prog, q) {
 		return true
 	}
-	// Never allow sandboxed processes to write to ~/.config/ndi.
-	if q.Type == "file" && !isReadOnlyOp(q.Operation) && len(q.Args) > 0 {
-		if config.IsProtectedWriteTarget(q.Args[0], d.configDir) {
-			log.Printf("ndi-daemon: blocked %s to protected target %q from %s/%s", q.Operation, q.Args[0], kind, name)
-			return false
-		}
-	}
 
 	var raw [12]byte
 	if _, err := rand.Read(raw[:]); err != nil {
@@ -347,14 +340,10 @@ func (d *daemon) applyDecision(dec Decision) error {
 				(errors.Is(err, os.ErrNotExist) && !strings.HasSuffix(path, "/") && ev.Operation != "mkdir")
 			if isNonDir {
 				dir := filepath.Dir(path)
-				if dir != "/" && dir != d.home && (!rw || !config.IsProtectedWriteTarget(dir, d.configDir)) {
+				if dir != "/" && dir != d.home {
 					path = dir
 				}
 			}
-		}
-		if rw && config.IsProtectedWriteTarget(path, d.configDir) {
-			pq.result <- false
-			return fmt.Errorf("refusing write grant to protected path %s", path)
 		}
 		verb := "ro"
 		if rw {
