@@ -123,3 +123,25 @@ func TestCompileIsolationAndDefaults(t *testing.T) {
 		t.Fatalf("missing wrapped nix store aggregator for wl-copy")
 	}
 }
+
+func TestAbstractUnixSocket(t *testing.T) {
+	frame := "Q99-0\n#2026/11/20 00:57:00# profile=1 mode=enforcing granted=no (global-pid=1234) task={ pid=1234 ppid=1 uid=1000 gid=100 }\n<kernel> /iso/project/ndi\nnetwork unix stream connect \\000/tmp/.X11-unix/X0\n"
+	req, idOK, err := parseQuery(frame)
+	if err != nil || !idOK {
+		t.Fatalf("parseQuery failed: idOK=%v err=%v", idOK, err)
+	}
+	wantArgs := []string{"unix", "stream", "@/tmp/.X11-unix/X0"}
+	if !reflect.DeepEqual(req.Args, wantArgs) {
+		t.Fatalf("got args %q want %q", req.Args, wantArgs)
+	}
+	gotPat := ExpandPathPatterns("@/tmp/.X11-unix/X0")
+	wantPat := []string{`\000/tmp/.X11-unix/X0`}
+	if !reflect.DeepEqual(gotPat, wantPat) {
+		t.Fatalf("got pat %v want %v", gotPat, wantPat)
+	}
+	gotGlob := ExpandPathPatterns("@/tmp/.X11-unix/*")
+	wantGlob := []string{`\000/tmp/.X11-unix/\*`}
+	if !reflect.DeepEqual(gotGlob, wantGlob) {
+		t.Fatalf("got glob %v want %v", gotGlob, wantGlob)
+	}
+}

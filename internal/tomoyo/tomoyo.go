@@ -129,6 +129,32 @@ func ExpandPathPatterns(raw string) []string {
 	if raw == "" {
 		return nil
 	}
+	// Abstract Unix sockets use standard "@name" notation in plain-text policies;
+	// TOMOYO represents the leading NUL byte as \000.
+	if strings.HasPrefix(raw, "@") {
+		rest := raw[1:]
+		var b strings.Builder
+		b.WriteString(`\000`)
+		for i := 0; i < len(rest); i++ {
+			c := rest[i]
+			switch {
+			case c == '*' && i+1 < len(rest) && rest[i+1] == '*':
+				b.WriteString(`\{\*\}`)
+				i++
+			case c == '*':
+				b.WriteString(`\*`)
+			case c == '?':
+				b.WriteString(`\?`)
+			case c == '\\':
+				b.WriteString(`\\`)
+			case c <= ' ' || c >= 127:
+				fmt.Fprintf(&b, `\%03o`, c)
+			default:
+				b.WriteByte(c)
+			}
+		}
+		return []string{b.String()}
+	}
 	if !strings.ContainsAny(raw, "*?") {
 		clean := strings.TrimSuffix(filepath.Clean(raw), "/")
 		if clean == "" {
@@ -833,7 +859,13 @@ func parseQuery(frame string) (Request, bool, error) {
 		req.Operation = fields[3]
 		req.Args = append(req.Args, fields[1], fields[2])
 		for _, a := range fields[4:] {
-			req.Args = append(req.Args, Unescape(a))
+			u := Unescape(a)
+			// TOMOYO encodes abstract Unix sockets with a leading \000 (NUL byte).
+			// Convert to standard "@" notation so argv/config files never contain NULs.
+			if fields[1] == "unix" && strings.HasPrefix(u, "\x00") {
+				u = "@" + u[1:]
+			}
+			req.Args = append(req.Args, u)
 		}
 		if fields[1] == "inet" && len(req.Args) >= 3 {
 			if _, err := netip.ParseAddr(req.Args[2]); err != nil {
