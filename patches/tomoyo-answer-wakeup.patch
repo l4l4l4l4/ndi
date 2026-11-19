@@ -1,0 +1,15 @@
+--- a/security/tomoyo/common.c
++++ b/security/tomoyo/common.c
+@@ -2426,6 +2426,12 @@
+ 		break;
+ 	}
+ 	spin_unlock(&tomoyo_query_list_lock);
++	/*
++	 * The task waiting for this answer sleeps on tomoyo_answer_wait until the
++	 * one-second timeout; without this wakeup every governed access costs a
++	 * full HZ regardless of how fast the supervisor answered.
++	 */
++	wake_up_all(&tomoyo_answer_wait);
+ 	return 0;
+ }
+ 

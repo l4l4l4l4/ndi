@@ -1,0 +1,1357 @@
+// ndi (Nix Desktop Isolation) — single unified CLI for GUI app sandboxing,
+// CLI project isolation, project picking, interactive TOMOYO prompts, and auditing.
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"ndi/internal/config"
+	"ndi/internal/tomoyo"
+)
+
+const (
+	defaultSocket   = "/run/ndi/ctl.sock"
+	wrapperBinDir   = "/run/current-system/ndi/bin"
+	seedsDir        = "/etc/ndi/seeds"
+	tomoyoExecBin   = "ndi-tomoyo-exec"
+	pickPathBin     = "ndi-pick-path"
+)
+
+type envCfg struct {
+	home        string
+	uid         int
+	configDir   string
+	projectsDir string
+	socket      string
+}
+
+func loadEnv() envCfg {
+	home, _ := os.UserHomeDir()
+	cfgDir := os.Getenv("NDI_CONFIG_DIR")
+	if cfgDir == "" {
+		cfgDir = filepath.Join(home, ".config/ndi")
+	}
+	projDir := os.Getenv("NDI_PROJECTS_DIR")
+	if projDir == "" {
+		projDir = filepath.Join(home, "projects")
+	}
+	sock := os.Getenv("NDI_SOCKET")
+	if sock == "" {
+		sock = defaultSocket
+	}
+	return envCfg{
+		home:        home,
+		uid:         os.Getuid(),
+		configDir:   cfgDir,
+		projectsDir: projDir,
+		socket:      sock,
+	}
+}
+
+func notifyError(msg string) {
+	fmt.Fprintln(os.Stderr, msg)
+	if os.Getenv("WAYLAND_DISPLAY") != "" || os.Getenv("DISPLAY") != "" {
+		if bin, err := exec.LookPath("notify-send"); err == nil {
+			_ = exec.Command(bin, "--urgency=critical", "ndi", msg).Run()
+		}
+	}
+}
+
+func ctlClient(sock string, timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+			},
+		},
+	}
+}
+
+func ctlRequest(sock, method, path string, body []byte, timeout time.Duration) ([]byte, error) {
+	req, err := http.NewRequest(method, "http://ndi"+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := ctlClient(sock, timeout).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("%s", strings.TrimSpace(string(data)))
+	}
+	return data, nil
+}
+
+// requireActive fails closed with a clear message if TOMOYO or ndi-daemon isn't active yet.
+func requireActive(cfg envCfg) error {
+	if _, err := os.Stat(tomoyo.SelfDomainPath); err != nil {
+		msg := "ndi: TOMOYO kernel not active yet — reboot into the new NixOS generation."
+		notifyError(msg)
+		return errors.New(msg)
+	}
+	if _, err := ctlRequest(cfg.socket, "POST", "/sync", nil, 5*time.Second); err != nil {
+		msg := fmt.Sprintf("ndi: ndi-daemon is not ready (%v). If you just enabled services.ndi, reboot into the new NixOS generation.", err)
+		notifyError(msg)
+		return errors.New(msg)
+	}
+	return nil
+}
+
+func stripWrapperPath(env []string) []string {
+	var out []string
+	for _, e := range env {
+		if strings.HasPrefix(e, "PATH=") {
+			parts := strings.Split(strings.TrimPrefix(e, "PATH="), ":")
+			var kept []string
+			for _, p := range parts {
+				if p != wrapperBinDir && p != "" {
+					kept = append(kept, p)
+				}
+			}
+			out = append(out, "PATH="+strings.Join(kept, ":"))
+		} else {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func setEnv(env []string, key, val string) []string {
+	prefix := key + "="
+	for i, e := range env {
+		if strings.HasPrefix(e, prefix) {
+			env[i] = prefix + val
+			return env
+		}
+	}
+	return append(env, prefix+val)
+}
+
+func unsetEnv(env []string, key string) []string {
+	prefix := key + "="
+	out := env[:0]
+	for _, e := range env {
+		if !strings.HasPrefix(e, prefix) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// runFuzzel runs fuzzel with a private XDG_RUNTIME_DIR lock namespace so
+// ndi pick, ndi edit, and ndi prompt never block each other, while inheriting
+// the user's existing ~/.config/fuzzel/fuzzel.ini theme.
+func runFuzzel(ctx context.Context, lockName string, args []string, stdin string) (string, error) {
+	fuzzelBin, err := exec.LookPath("fuzzel")
+	if err != nil {
+		return "", err
+	}
+	rt := os.Getenv("XDG_RUNTIME_DIR")
+	if rt == "" {
+		rt = fmt.Sprintf("/run/user/%d", os.Getuid())
+	}
+	privRT := filepath.Join(rt, "ndi-ui-"+lockName)
+	_ = os.MkdirAll(privRT, 0700)
+	// Symlink WAYLAND_DISPLAY socket into the private runtime dir so fuzzel connects to Sway.
+	if wd := os.Getenv("WAYLAND_DISPLAY"); wd != "" && !filepath.IsAbs(wd) {
+		target := filepath.Join(rt, wd)
+		link := filepath.Join(privRT, wd)
+		_ = os.Remove(link)
+		_ = os.Symlink(target, link)
+	}
+	cmd := exec.CommandContext(ctx, fuzzelBin, args...)
+	cmd.Stdin = strings.NewReader(stdin)
+	cmd.Stderr = os.Stderr
+	cmd.Env = setEnv(os.Environ(), "XDG_RUNTIME_DIR", privRT)
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimRight(string(out), "\r\n"), nil
+}
+
+// -----------------------------------------------------------------------------
+// ndi app <name> [-- cmd [args...]]
+// -----------------------------------------------------------------------------
+
+func ensureAppConfig(cfg envCfg, app string) string {
+	path := filepath.Join(cfg.configDir, "apps", app)
+	if _, err := os.Stat(path); err == nil {
+		return path
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0755)
+	// Check for optional Nix-provided starter template first.
+	seed := filepath.Join(seedsDir, app)
+	if data, err := os.ReadFile(seed); err == nil {
+		_ = os.WriteFile(path, data, 0644)
+		return path
+	}
+	starter := fmt.Sprintf(`# ndi policy for GUI app: %s
+# Directives: ro <path>, rw <path>, internet, unix <sock>, dbus talk|own <name>, gpu, audio
+gpu
+audio
+dbus talk org.freedesktop.Notifications
+dbus talk org.freedesktop.portal.*
+`, app)
+	_ = os.WriteFile(path, []byte(starter), 0644)
+	return path
+}
+
+func startDBusProxy(hostBus, outSock string, talk, own []string) (*exec.Cmd, *os.File, error) {
+	proxyBin, err := exec.LookPath("xdg-dbus-proxy")
+	if err != nil {
+		return nil, nil, err
+	}
+	readyR, readyW, err := os.Pipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	args := []string{"unix:path=" + hostBus, outSock, "--filter", "--fd=3"}
+	for _, t := range talk {
+		args = append(args, "--talk="+t)
+	}
+	for _, o := range own {
+		args = append(args, "--own="+o)
+	}
+	cmd := exec.Command(proxyBin, args...)
+	cmd.ExtraFiles = []*os.File{readyW}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	if err := cmd.Start(); err != nil {
+		readyR.Close()
+		readyW.Close()
+		return nil, nil, err
+	}
+	readyW.Close()
+	buf := make([]byte, 1)
+	if _, err := readyR.Read(buf); err != nil {
+		readyR.Close()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return nil, nil, fmt.Errorf("xdg-dbus-proxy failed to start: %w", err)
+	}
+	// Keep readyR open for the lifetime of the proxy!
+	return cmd, readyR, nil
+}
+
+func startWaySecure(app, outSock string) (*exec.Cmd, error) {
+	bin, err := exec.LookPath("way-secure")
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(bin, "--app-id", "ndi."+app, "--socket", outSock)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if st, err := os.Stat(outSock); err == nil && st.Mode()&os.ModeSocket != 0 {
+			return cmd, nil
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	_ = cmd.Process.Kill()
+	_ = cmd.Wait()
+	return nil, errors.New("way-secure socket timeout")
+}
+
+func cmdApp(cfg envCfg, args []string) int {
+	if len(args) < 1 {
+		fmt.Fprintln(os.Stderr, "usage: ndi app <name> [-- command [args...]]")
+		return 2
+	}
+	app := args[0]
+	if !config.ValidName(app) {
+		fmt.Fprintf(os.Stderr, "ndi: invalid app name %q\n", app)
+		return 2
+	}
+	var cmdArgs []string
+	if len(args) > 1 {
+		if args[1] == "--" {
+			cmdArgs = args[2:]
+		} else {
+			cmdArgs = args[1:]
+		}
+	}
+	if len(cmdArgs) == 0 {
+		cmdArgs = []string{app}
+	}
+	// If already inside an ndi sandbox, exec the unwrapped binary directly.
+	if os.Getenv("NDI_SCOPE") != "" {
+		env := stripWrapperPath(os.Environ())
+		bin := cmdArgs[0]
+		if !filepath.IsAbs(bin) {
+			if p, err := lookPathInEnv(bin, env); err == nil {
+				bin = p
+			}
+		}
+		_ = syscall.Exec(bin, cmdArgs, env)
+		fmt.Fprintf(os.Stderr, "ndi: exec %s failed\n", bin)
+		return 127
+	}
+
+	cfgPath := ensureAppConfig(cfg, app)
+	if err := requireActive(cfg); err != nil {
+		return 1
+	}
+	pol, err := config.ParseFile(cfgPath, cfg.home)
+	if err != nil {
+		notifyError(fmt.Sprintf("ndi: parse %s: %v", cfgPath, err))
+		return 1
+	}
+
+	appHome := filepath.Join(cfg.home, ".local/share/ndi/homes", app)
+	if err := os.MkdirAll(appHome, 0700); err != nil {
+		notifyError(fmt.Sprintf("ndi: mkdir %s: %v", appHome, err))
+		return 1
+	}
+
+	rt := os.Getenv("XDG_RUNTIME_DIR")
+	if rt == "" {
+		rt = fmt.Sprintf("/run/user/%d", cfg.uid)
+	}
+	tmpWork, err := os.MkdirTemp(rt, "ndi-app-"+app+"-")
+	if err != nil {
+		tmpWork, err = os.MkdirTemp("", "ndi-app-"+app+"-")
+		if err != nil {
+			notifyError(fmt.Sprintf("ndi: temp dir: %v", err))
+			return 1
+		}
+	}
+	defer os.RemoveAll(tmpWork)
+
+	var cleanups []func()
+	defer func() {
+		for i := len(cleanups) - 1; i >= 0; i-- {
+			cleanups[i]()
+		}
+	}()
+
+	// Optional filtered D-Bus proxy.
+	dbusSock := ""
+	if len(pol.DBusTalk) > 0 || len(pol.DBusOwn) > 0 {
+		hostBus := filepath.Join(rt, "bus")
+		if _, err := os.Stat(hostBus); err == nil {
+			outSock := filepath.Join(tmpWork, "bus")
+			pcmd, keepPipe, err := startDBusProxy(hostBus, outSock, pol.DBusTalk, pol.DBusOwn)
+			if err == nil {
+				dbusSock = outSock
+				cleanups = append(cleanups, func() {
+					keepPipe.Close()
+					_ = pcmd.Process.Kill()
+					_ = pcmd.Wait()
+				})
+			} else {
+				fmt.Fprintf(os.Stderr, "ndi: warning: dbus proxy failed: %v\n", err)
+			}
+		}
+	}
+
+	// Wayland socket (prefer way-secure if available, fall back to host socket).
+	waylandSock := ""
+	if wd := os.Getenv("WAYLAND_DISPLAY"); wd != "" {
+		hostWL := wd
+		if !filepath.IsAbs(hostWL) {
+			hostWL = filepath.Join(rt, wd)
+		}
+		if _, err := os.Stat(hostWL); err == nil {
+			secSock := filepath.Join(tmpWork, "wayland-0")
+			if wcmd, err := startWaySecure(app, secSock); err == nil {
+				waylandSock = secSock
+				cleanups = append(cleanups, func() {
+					_ = wcmd.Process.Kill()
+					_ = wcmd.Wait()
+				})
+			} else {
+				waylandSock = hostWL
+			}
+		}
+	}
+
+	bwrapBin, err := exec.LookPath("bwrap")
+	if err != nil {
+		notifyError("ndi: bwrap not found in PATH")
+		return 1
+	}
+	texecBin, err := exec.LookPath(tomoyoExecBin)
+	if err != nil {
+		notifyError("ndi: ndi-tomoyo-exec not found in PATH")
+		return 1
+	}
+	domainFD, err := os.OpenFile(tomoyo.SelfDomainPath, os.O_RDWR, 0)
+	if err != nil {
+		notifyError(fmt.Sprintf("ndi: open self_domain: %v", err))
+		return 1
+	}
+	defer domainFD.Close()
+
+	sysTarget, _ := filepath.EvalSymlinks("/run/current-system")
+	cleanEnv := stripWrapperPath(os.Environ())
+	shTarget := ""
+	if p, err := lookPathInEnv("sh", cleanEnv); err == nil {
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			shTarget = resolved
+		} else {
+			shTarget = p
+		}
+	}
+	if shTarget == "" {
+		shTarget, _ = filepath.EvalSymlinks("/bin/sh")
+	}
+	uidStr := strconv.Itoa(cfg.uid)
+	runUser := "/run/user/" + uidStr
+
+	bargs := []string{
+		"--die-with-parent",
+		"--unshare-pid",
+		"--unshare-ipc",
+		"--unshare-uts",
+		"--unshare-cgroup",
+		"--cap-drop", "ALL",
+		"--ro-bind", "/nix/store", "/nix/store",
+		"--ro-bind", "/etc", "/etc",
+		"--tmpfs", "/run",
+		"--dir", "/run/user",
+		"--dir", runUser,
+		"--tmpfs", "/tmp", "--chmod", "1777", "/tmp",
+		"--proc", "/proc",
+		"--dev", "/dev",
+		"--tmpfs", "/dev/shm", "--chmod", "1777", "/dev/shm",
+		"--ro-bind", "/sys", "/sys",
+	}
+	if sysTarget != "" {
+		bargs = append(bargs, "--symlink", sysTarget, "/run/current-system")
+	}
+	if shTarget != "" {
+		bargs = append(bargs, "--dir", "/bin", "--symlink", shTarget, "/bin/sh")
+	}
+	bargs = append(bargs, "--dir", "/usr", "--dir", "/usr/bin", "--symlink", "/run/current-system/sw/bin/env", "/usr/bin/env")
+
+	for _, p := range []string{"/run/systemd/resolve", "/run/udev"} {
+		if _, err := os.Stat(p); err == nil {
+			bargs = append(bargs, "--ro-bind", p, p)
+		}
+	}
+	if pol.GPU {
+		if _, err := os.Stat("/dev/dri"); err == nil {
+			bargs = append(bargs, "--dev-bind", "/dev/dri", "/dev/dri")
+		}
+		if matches, _ := filepath.Glob("/dev/nvidia*"); len(matches) > 0 {
+			for _, m := range matches {
+				bargs = append(bargs, "--dev-bind", m, m)
+			}
+		}
+		for _, p := range []string{"/run/opengl-driver", "/run/opengl-driver-32"} {
+			if _, err := os.Stat(p); err == nil {
+				bargs = append(bargs, "--ro-bind", p, p)
+			}
+		}
+	}
+	if pol.Audio {
+		pw := filepath.Join(rt, "pipewire-0")
+		if _, err := os.Stat(pw); err == nil {
+			bargs = append(bargs, "--ro-bind", pw, runUser+"/pipewire-0")
+		}
+		pulse := filepath.Join(rt, "pulse/native")
+		if _, err := os.Stat(pulse); err == nil {
+			bargs = append(bargs, "--dir", runUser+"/pulse", "--ro-bind", pulse, runUser+"/pulse/native")
+		}
+	}
+	if waylandSock != "" {
+		bargs = append(bargs, "--ro-bind", waylandSock, runUser+"/wayland-0")
+	}
+	if dbusSock != "" {
+		bargs = append(bargs, "--ro-bind", dbusSock, runUser+"/bus")
+	}
+
+	// Mount isolated app home at its canonical path so host == sandbox == TOMOYO path.
+	bargs = append(bargs, "--bind", appHome, appHome)
+
+	// Read-only theme/font configs inside the app home (only if not shadowed).
+	themeRel := []string{
+		".config/fontconfig", ".config/gtk-3.0", ".config/gtk-4.0",
+		".config/qt5ct", ".config/qt6ct", ".local/share/fonts",
+		".local/share/icons", ".icons", ".themes", ".gtkrc-2.0",
+	}
+	for _, rel := range themeRel {
+		src := filepath.Join(cfg.home, rel)
+		if _, err := os.Stat(src); err == nil {
+			dst := filepath.Join(appHome, rel)
+			bargs = append(bargs, "--ro-bind", src, dst)
+		}
+	}
+
+	// Bind declared ro / rw / unix paths.
+	bindPath := func(raw, flag string) {
+		p := raw
+		if strings.ContainsAny(p, "*?") {
+			// Bind the longest static ancestor directory so TOMOYO filters the glob inside.
+			for strings.ContainsAny(p, "*?") && p != "/" {
+				p = filepath.Dir(p)
+			}
+		}
+		if p == "/" || p == "" || p == cfg.home || config.IsProtectedWriteTarget(p, cfg.configDir) && flag == "--bind" {
+			return
+		}
+		if _, err := os.Stat(p); err != nil {
+			return
+		}
+		bargs = append(bargs, flag, p, p)
+	}
+	for _, p := range pol.RO {
+		bindPath(p, "--ro-bind")
+	}
+	for _, p := range pol.RW {
+		bindPath(p, "--bind")
+	}
+	for _, u := range pol.Unix {
+		bindPath(u, "--bind")
+	}
+
+	bargs = append(bargs, "--chdir", appHome, "--", texecBin, "3", tomoyo.AppDomain(app), "--")
+	bargs = append(bargs, cmdArgs...)
+
+	env := stripWrapperPath(os.Environ())
+	env = setEnv(env, "HOME", appHome)
+	env = setEnv(env, "XDG_RUNTIME_DIR", runUser)
+	env = setEnv(env, "NDI_SCOPE", "app:"+app)
+	env = unsetEnv(env, "XDG_CONFIG_HOME")
+	env = unsetEnv(env, "XDG_CACHE_HOME")
+	env = unsetEnv(env, "XDG_DATA_HOME")
+	env = unsetEnv(env, "XDG_STATE_HOME")
+	if waylandSock != "" {
+		env = setEnv(env, "WAYLAND_DISPLAY", "wayland-0")
+	}
+	if dbusSock != "" {
+		env = setEnv(env, "DBUS_SESSION_BUS_ADDRESS", "unix:path="+runUser+"/bus")
+	} else {
+		env = unsetEnv(env, "DBUS_SESSION_BUS_ADDRESS")
+	}
+
+	cmd := exec.Command(bwrapBin, bargs...)
+	cmd.Env = env
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	cmd.ExtraFiles = []*os.File{domainFD}
+
+	if err := cmd.Start(); err != nil {
+		notifyError(fmt.Sprintf("ndi: launch %s: %v", app, err))
+		return 1
+	}
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		for s := range sigCh {
+			_ = cmd.Process.Signal(s)
+		}
+	}()
+	err = cmd.Wait()
+	signal.Stop(sigCh)
+	if err != nil {
+		var ee *exec.ExitError
+		if errors.As(err, &ee) {
+			return ee.ExitCode()
+		}
+		return 1
+	}
+	return 0
+}
+
+// -----------------------------------------------------------------------------
+// ndi project <name> [-- cmd [args...]]
+// -----------------------------------------------------------------------------
+
+func ensureProjectConfig(cfg envCfg, name, rootOverride string) (string, string, error) {
+	dir := filepath.Join(cfg.configDir, "projects", name)
+	file := filepath.Join(dir, "_project")
+	if _, err := os.Stat(file); err == nil {
+		pol, err := config.ParseFile(file, cfg.home)
+		if err != nil {
+			return "", "", err
+		}
+		root := pol.Root
+		if root == "" {
+			root = filepath.Join(cfg.projectsDir, name)
+		}
+		_ = os.MkdirAll(root, 0755)
+		return file, root, nil
+	}
+	root := rootOverride
+	if root == "" {
+		root = filepath.Join(cfg.projectsDir, name)
+	}
+	if err := os.MkdirAll(root, 0755); err != nil {
+		return "", "", err
+	}
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return "", "", err
+	}
+	content := fmt.Sprintf("# ndi policy for project: %s\nroot %s\n", name, config.ContractHome(root, cfg.home))
+	if err := os.WriteFile(file, []byte(content), 0644); err != nil {
+		return "", "", err
+	}
+	return file, root, nil
+}
+
+func cmdProject(cfg envCfg, args []string) int {
+	gui := false
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		if args[0] == "--gui" {
+			gui = true
+			args = args[1:]
+		} else {
+			break
+		}
+	}
+	if len(args) < 1 {
+		fmt.Fprintln(os.Stderr, "usage: ndi project [--gui] <name> [-- command [args...]]")
+		return 2
+	}
+	name := args[0]
+	if !config.ValidName(name) {
+		fmt.Fprintf(os.Stderr, "ndi: invalid project name %q\n", name)
+		return 2
+	}
+	var cmdArgs []string
+	if len(args) > 1 {
+		if args[1] == "--" {
+			cmdArgs = args[2:]
+		} else {
+			cmdArgs = args[1:]
+		}
+	}
+
+	cfgFile, root, err := ensureProjectConfig(cfg, name, "")
+	if err != nil {
+		notifyError(fmt.Sprintf("ndi: project %s: %v", name, err))
+		return 1
+	}
+	if err := requireActive(cfg); err != nil {
+		return 1
+	}
+	pol, _ := config.ParseFile(cfgFile, cfg.home)
+
+	projTmp := filepath.Join("/tmp/ndi", "project-"+name)
+	projSubTmp := filepath.Join(projTmp, "tmp")
+	projState := filepath.Join(cfg.home, ".local/state/ndi/projects", name)
+	_ = os.MkdirAll(projSubTmp, 0700)
+	_ = os.MkdirAll(filepath.Join(projState, "cache"), 0700)
+	_ = os.MkdirAll(filepath.Join(projState, "state"), 0700)
+	touchMRU(cfg, name)
+
+	env := stripWrapperPath(os.Environ())
+	env = setEnv(env, "NDI_SCOPE", "project:"+name)
+	env = setEnv(env, "NDI_PROJECT", name)
+	env = setEnv(env, "TMUX_TMPDIR", projTmp)
+	env = setEnv(env, "TMPDIR", projSubTmp)
+	env = setEnv(env, "TMPPREFIX", filepath.Join(projSubTmp, "zsh"))
+	env = setEnv(env, "HISTFILE", filepath.Join(projState, "zsh_history"))
+	env = setEnv(env, "XDG_CACHE_HOME", filepath.Join(projState, "cache"))
+	env = setEnv(env, "XDG_STATE_HOME", filepath.Join(projState, "state"))
+	env = setEnv(env, "ZSH_COMPDUMP", filepath.Join(projState, "cache/zcompdump"))
+	env = unsetEnv(env, "TMUX")
+
+	var proxyClean func()
+	if len(pol.DBusTalk) > 0 || len(pol.DBusOwn) > 0 {
+		rt := os.Getenv("XDG_RUNTIME_DIR")
+		if rt == "" {
+			rt = fmt.Sprintf("/run/user/%d", cfg.uid)
+		}
+		outSock := filepath.Join(projTmp, "bus")
+		if pcmd, pipe, err := startDBusProxy(filepath.Join(rt, "bus"), outSock, pol.DBusTalk, pol.DBusOwn); err == nil {
+			env = setEnv(env, "DBUS_SESSION_BUS_ADDRESS", "unix:path="+outSock)
+			proxyClean = func() {
+				pipe.Close()
+				_ = pcmd.Process.Kill()
+				_ = pcmd.Wait()
+			}
+		} else {
+			env = unsetEnv(env, "DBUS_SESSION_BUS_ADDRESS")
+		}
+	} else {
+		env = unsetEnv(env, "DBUS_SESSION_BUS_ADDRESS")
+	}
+	if proxyClean != nil {
+		defer proxyClean()
+	}
+
+	texecBin, err := exec.LookPath(tomoyoExecBin)
+	if err != nil {
+		notifyError("ndi: ndi-tomoyo-exec not found in PATH")
+		return 1
+	}
+	dom := tomoyo.ProjectDomain(name)
+
+	// Explicit command: exec directly in TOMOYO domain.
+	if len(cmdArgs) > 0 {
+		_ = os.Chdir(root)
+		argv := append([]string{texecBin, tomoyo.SelfDomainPath, dom, "--"}, cmdArgs...)
+		if proxyClean == nil {
+			_ = syscall.Exec(texecBin, argv, env)
+			return 127
+		}
+		cmd := exec.Command(texecBin, argv[1:]...)
+		cmd.Env = env
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		if err := cmd.Run(); err != nil {
+			return 1
+		}
+		return 0
+	}
+
+	tmuxBin, err := exec.LookPath("tmux")
+	if err != nil {
+		notifyError("ndi: tmux not found in PATH")
+		return 1
+	}
+	tmuxArgs := []string{texecBin, tomoyo.SelfDomainPath, dom, "--", tmuxBin, "new-session", "-A", "-s", name, "-c", root}
+
+	// Open host foot (fast, themed) running the TOMOYO-confined tmux session inside it.
+	isTTY := isTerminal(os.Stdin.Fd()) && isTerminal(os.Stdout.Fd())
+	if (gui || !isTTY) && os.Getenv("WAYLAND_DISPLAY") != "" {
+		footBin, err := exec.LookPath("foot")
+		if err != nil {
+			notifyError("ndi: foot not found in PATH")
+			return 1
+		}
+		footArgs := append([]string{
+			"--working-directory=" + root,
+			"--title=ndi: " + name,
+			"-e",
+		}, tmuxArgs...)
+		cmd := exec.Command(footBin, footArgs...)
+		cmd.Env = env
+		if proxyClean == nil {
+			if err := cmd.Start(); err != nil {
+				notifyError(fmt.Sprintf("ndi: launch foot: %v", err))
+				return 1
+			}
+			return 0
+		}
+		if err := cmd.Run(); err != nil {
+			return 1
+		}
+		return 0
+	}
+
+	_ = os.Chdir(root)
+	_ = syscall.Exec(texecBin, tmuxArgs, env)
+	return 127
+}
+
+func isTerminal(fd uintptr) bool {
+	var termios syscall.Termios
+	_, _, errno := syscall.Syscall6(syscall.SYS_IOCTL, fd, syscall.TCGETS, uintptr(0), 0, 0, 0)
+	_ = termios
+	return errno != syscall.ENOTTY
+}
+
+// -----------------------------------------------------------------------------
+// ndi pick (Win+Enter project picker + create new project)
+// -----------------------------------------------------------------------------
+
+type projItem struct {
+	name string
+	root string
+	mru  int64
+}
+
+func mruDir(cfg envCfg) string {
+	return filepath.Join(cfg.home, ".local/state/ndi/mru")
+}
+
+func touchMRU(cfg envCfg, name string) {
+	dir := mruDir(cfg)
+	_ = os.MkdirAll(dir, 0700)
+	p := filepath.Join(dir, name)
+	now := time.Now()
+	if _, err := os.Stat(p); err != nil {
+		_ = os.WriteFile(p, nil, 0600)
+	}
+	_ = os.Chtimes(p, now, now)
+}
+
+func discoverProjects(cfg envCfg) []projItem {
+	byName := make(map[string]projItem)
+	mruTime := func(name string) int64 {
+		if st, err := os.Stat(filepath.Join(mruDir(cfg), name)); err == nil {
+			return st.ModTime().Unix()
+		}
+		return 0
+	}
+
+	// 1. Registered projects in ~/.config/ndi/projects/*
+	if st, err := config.LoadStore(cfg.configDir, cfg.home, cfg.projectsDir); err == nil {
+		for name, p := range st.Projects {
+			byName[name] = projItem{name: name, root: p.Base.Root, mru: mruTime(name)}
+		}
+	}
+
+	// 2. Existing folders in ~/projects (depth 1, or depth 2 if parent has sub-repos like ~/projects/my/*).
+	skip := map[string]bool{"sandbox": true, ".git": true}
+	if entries, err := os.ReadDir(cfg.projectsDir); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || skip[e.Name()] {
+				continue
+			}
+			full := filepath.Join(cfg.projectsDir, e.Name())
+			// If it's a container dir (no .git, contains subdirs with .git), list its children too.
+			hasGit := exists(filepath.Join(full, ".git"))
+			listedChild := false
+			if !hasGit {
+				if subs, err := os.ReadDir(full); err == nil {
+					for _, s := range subs {
+						if !s.IsDir() || strings.HasPrefix(s.Name(), ".") {
+							continue
+						}
+						subFull := filepath.Join(full, s.Name())
+						if exists(filepath.Join(subFull, ".git")) {
+							listedChild = true
+							pname := s.Name()
+							if !config.ValidName(pname) {
+								continue
+							}
+							if _, dup := byName[pname]; !dup {
+								byName[pname] = projItem{name: pname, root: subFull, mru: mruTime(pname)}
+							}
+						}
+					}
+				}
+			}
+			if !listedChild && config.ValidName(e.Name()) {
+				if _, dup := byName[e.Name()]; !dup {
+					byName[e.Name()] = projItem{name: e.Name(), root: full, mru: mruTime(e.Name())}
+				}
+			}
+		}
+	}
+
+	var list []projItem
+	for _, it := range byName {
+		list = append(list, it)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].mru != list[j].mru {
+			return list[i].mru > list[j].mru
+		}
+		return list[i].name < list[j].name
+	})
+	return list
+}
+
+func exists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+func cmdPick(cfg envCfg) int {
+	if err := requireActive(cfg); err != nil {
+		return 1
+	}
+	items := discoverProjects(cfg)
+	var lines []string
+	lines = append(lines, "+ New project")
+	for _, it := range items {
+		lines = append(lines, fmt.Sprintf("%s  (%s)", it.name, config.ContractHome(it.root, cfg.home)))
+	}
+
+	sel, err := runFuzzel(context.Background(), "pick",
+		[]string{"--dmenu", "--prompt", "project> "},
+		strings.Join(lines, "\n")+"\n")
+	if err != nil || strings.TrimSpace(sel) == "" {
+		return 0
+	}
+
+	if sel == "+ New project" {
+		raw, err := runFuzzel(context.Background(), "pick",
+			[]string{"--dmenu", "--lines=0", "--prompt", "new project> "}, "")
+		if err != nil || strings.TrimSpace(raw) == "" {
+			return 0
+		}
+		name := sanitizeName(raw)
+		if !config.ValidName(name) {
+			notifyError(fmt.Sprintf("ndi: invalid project name %q", raw))
+			return 1
+		}
+		if _, _, err := ensureProjectConfig(cfg, name, filepath.Join(cfg.projectsDir, name)); err != nil {
+			notifyError(fmt.Sprintf("ndi: create project %s: %v", name, err))
+			return 1
+		}
+		return cmdProject(cfg, []string{"--gui", name})
+	}
+
+	// Match existing entry or treat custom typed text as a new project name!
+	for _, it := range items {
+		label := fmt.Sprintf("%s  (%s)", it.name, config.ContractHome(it.root, cfg.home))
+		if sel == label || sel == it.name {
+			if _, _, err := ensureProjectConfig(cfg, it.name, it.root); err != nil {
+				notifyError(fmt.Sprintf("ndi: project %s: %v", it.name, err))
+				return 1
+			}
+			return cmdProject(cfg, []string{"--gui", it.name})
+		}
+	}
+
+	// User typed a brand-new project name directly into fuzzel!
+	name := sanitizeName(sel)
+	if !config.ValidName(name) {
+		notifyError(fmt.Sprintf("ndi: invalid project name %q", sel))
+		return 1
+	}
+	if _, _, err := ensureProjectConfig(cfg, name, filepath.Join(cfg.projectsDir, name)); err != nil {
+		notifyError(fmt.Sprintf("ndi: create project %s: %v", name, err))
+		return 1
+	}
+	return cmdProject(cfg, []string{"--gui", name})
+}
+
+func sanitizeName(s string) string {
+	s = strings.TrimSpace(s)
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			b.WriteRune(r)
+		} else if r == ' ' || r == '/' {
+			b.WriteByte('-')
+		}
+	}
+	return b.String()
+}
+
+// -----------------------------------------------------------------------------
+// ndi edit / ndi grant (Win+G quick permission manager)
+// -----------------------------------------------------------------------------
+
+func cmdEdit(cfg envCfg, args []string) int {
+	var files []string
+	_ = filepath.WalkDir(cfg.configDir, func(path string, de os.DirEntry, err error) error {
+		if err != nil || de.IsDir() || strings.HasPrefix(de.Name(), ".") {
+			return nil
+		}
+		rel, _ := filepath.Rel(cfg.configDir, path)
+		files = append(files, rel)
+		return nil
+	})
+	sort.Strings(files)
+	if len(files) == 0 {
+		notifyError("ndi: no policy files in " + cfg.configDir + " yet")
+		return 0
+	}
+
+	var rel string
+	if len(args) > 0 {
+		rel = args[0]
+	} else {
+		sel, err := runFuzzel(context.Background(), "edit",
+			[]string{"--dmenu", "--prompt", "ndi policy> "},
+			strings.Join(files, "\n")+"\n")
+		if err != nil || sel == "" {
+			return 0
+		}
+		rel = sel
+	}
+	target := filepath.Join(cfg.configDir, rel)
+
+	// Quick action menu: open in editor, add folder, or toggle internet.
+	act, err := runFuzzel(context.Background(), "edit",
+		[]string{"--dmenu", "--lines=4", "--prompt", rel + "> "},
+		"Edit file\nAdd folder (ro)\nAdd folder (rw)\nAllow internet\n")
+	if err != nil || act == "" {
+		return 0
+	}
+	switch act {
+	case "Edit file":
+		editor := os.Getenv("EDITOR")
+		if editor == "" {
+			editor = "nvim"
+		}
+		if os.Getenv("WAYLAND_DISPLAY") != "" && !isTerminal(os.Stdin.Fd()) {
+			cmd := exec.Command("foot", "-e", editor, target)
+			_ = cmd.Run()
+		} else {
+			cmd := exec.Command(editor, target)
+			cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+			_ = cmd.Run()
+		}
+	case "Add folder (ro)", "Add folder (rw)":
+		p, err := runPicker(context.Background(), cfg.home, false)
+		if err != nil || p == "" {
+			return 0
+		}
+		verb := "ro"
+		if act == "Add folder (rw)" {
+			if config.IsProtectedWriteTarget(p, cfg.configDir) {
+				notifyError("ndi: refusing write grant to protected path " + p)
+				return 1
+			}
+			verb = "rw"
+		}
+		if err := config.AppendRule(target, verb+" "+config.ContractHome(p, cfg.home), -1, -1); err != nil {
+			notifyError(fmt.Sprintf("ndi: write %s: %v", target, err))
+			return 1
+		}
+	case "Allow internet":
+		_ = config.AppendRule(target, "internet", -1, -1)
+	}
+	_, _ = ctlRequest(cfg.socket, "POST", "/sync", nil, 5*time.Second)
+	return 0
+}
+
+// -----------------------------------------------------------------------------
+// ndi prompt (interactive TOMOYO query UI daemon)
+// -----------------------------------------------------------------------------
+
+type promptEvent struct {
+	Token     string    `json:"token"`
+	Expires   time.Time `json:"expires"`
+	Kind      string    `json:"kind"`
+	Name      string    `json:"name"`
+	Program   string    `json:"program"`
+	Type      string    `json:"type"`
+	Operation string    `json:"operation"`
+	Args      []string  `json:"args"`
+}
+
+func runPicker(ctx context.Context, startOrInit string, textMode bool) (string, error) {
+	bin, err := exec.LookPath(pickPathBin)
+	if err != nil {
+		return "", err
+	}
+	var args []string
+	if textMode {
+		args = []string{"--text", startOrInit}
+	} else {
+		args = []string{startOrInit}
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return "", nil
+	}
+	return strings.TrimRight(string(out), "\r\n"), nil
+}
+
+func formatPromptHeader(ev promptEvent, home string) string {
+	who := fmt.Sprintf("app: %s", ev.Name)
+	if ev.Kind == "project" {
+		who = fmt.Sprintf("project: %s · %s", ev.Name, ev.Program)
+	}
+	what := ev.Operation + ": " + strings.Join(ev.Args, " ")
+	if ev.Type == "network" && len(ev.Args) >= 4 && ev.Args[0] == "inet" {
+		what = fmt.Sprintf("internet: %s:%s (%s)", ev.Args[2], ev.Args[3], ev.Args[1])
+	} else if ev.Type == "network" && len(ev.Args) >= 3 && ev.Args[0] == "unix" {
+		what = fmt.Sprintf("unix socket: %s", config.ContractHome(ev.Args[2], home))
+	} else if ev.Type == "file" && len(ev.Args) >= 1 {
+		what = fmt.Sprintf("%s: %s", ev.Operation, config.ContractHome(ev.Args[0], home))
+	}
+	return who + "\n" + what
+}
+
+func handlePrompt(cfg envCfg, ev promptEvent) {
+	send := func(action, scope, mode, value string) {
+		body, _ := json.Marshal(map[string]string{
+			"token":  ev.Token,
+			"action": action,
+			"scope":  scope,
+			"mode":   mode,
+			"value":  value,
+		})
+		_, _ = ctlRequest(cfg.socket, "POST", "/decide", body, 5*time.Second)
+	}
+
+	var choices []string
+	choices = append(choices, "Deny")
+	if ev.Kind == "project" {
+		choices = append(choices, fmt.Sprintf("Allow (%s/%s)", ev.Name, ev.Program))
+		choices = append(choices, fmt.Sprintf("Allow (project: %s)", ev.Name))
+	} else {
+		choices = append(choices, fmt.Sprintf("Allow (%s)", ev.Name))
+	}
+	if ev.Type == "file" {
+		choices = append(choices, "Folder…")
+	}
+	choices = append(choices, "Pattern…")
+
+	ctx, cancel := context.WithDeadline(context.Background(), ev.Expires)
+	sel, err := runFuzzel(ctx, "prompt",
+		[]string{
+			"--dmenu",
+			"--index",
+			"--no-exit-on-keyboard-focus-loss",
+			"--prompt", "ndi> ",
+			"--mesg", formatPromptHeader(ev, cfg.home),
+			"--lines=" + strconv.Itoa(len(choices)),
+		},
+		strings.Join(choices, "\n")+"\n")
+	cancel()
+	if err != nil {
+		send("deny", "", "", "")
+		return
+	}
+	idx, err := strconv.Atoi(strings.TrimSpace(sel))
+	if err != nil || idx <= 0 || idx >= len(choices) {
+		send("deny", "", "", "")
+		return
+	}
+
+	picked := choices[idx]
+	switch {
+	case strings.HasPrefix(picked, "Allow (project: "):
+		send("allow", "project", "", "")
+	case strings.HasPrefix(picked, "Allow ("):
+		send("allow", "program", "", "")
+	case picked == "Folder…":
+		start := cfg.home
+		if len(ev.Args) > 0 && filepath.IsAbs(ev.Args[0]) {
+			start = filepath.Dir(ev.Args[0])
+		}
+		pctx, pcancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		folder, _ := runPicker(pctx, start, false)
+		pcancel()
+		if folder == "" {
+			send("deny", "", "", "")
+			return
+		}
+		mode, err := runFuzzel(context.Background(), "prompt",
+			[]string{"--dmenu", "--lines=2", "--prompt", "mode> "}, "ro\nrw\n")
+		if err != nil || (mode != "ro" && mode != "rw") {
+			send("deny", "", "", "")
+			return
+		}
+		send("folder", "program", mode, folder)
+	case picked == "Pattern…":
+		initial := "*"
+		if ev.Type == "file" && len(ev.Args) > 0 {
+			initial = config.ContractHome(ev.Args[0], cfg.home)
+		} else if ev.Type == "network" && len(ev.Args) >= 3 && ev.Args[0] == "unix" {
+			initial = config.ContractHome(ev.Args[2], cfg.home)
+		}
+		pctx, pcancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		pat, _ := runPicker(pctx, initial, true)
+		pcancel()
+		if pat == "" {
+			send("deny", "", "", "")
+			return
+		}
+		mode := ""
+		if ev.Type == "file" {
+			m, err := runFuzzel(context.Background(), "prompt",
+				[]string{"--dmenu", "--lines=2", "--prompt", "mode> "}, "ro\nrw\n")
+			if err != nil || (m != "ro" && m != "rw") {
+				send("deny", "", "", "")
+				return
+			}
+			mode = m
+		}
+		send("pattern", "program", mode, pat)
+	default:
+		send("deny", "", "", "")
+	}
+}
+
+func cmdPrompt(cfg envCfg) int {
+	for {
+		data, err := ctlRequest(cfg.socket, "GET", "/pending?wait=1", nil, 15*time.Second)
+		if err != nil {
+			time.Sleep(time.Second)
+			continue
+		}
+		var evs []promptEvent
+		if json.Unmarshal(data, &evs) != nil || len(evs) == 0 {
+			continue
+		}
+		handlePrompt(cfg, evs[0])
+	}
+}
+
+// -----------------------------------------------------------------------------
+// ndi status (TOMOYO + daemon + systemd service hardening audit)
+// -----------------------------------------------------------------------------
+
+func cmdStatus(cfg envCfg) int {
+	fmt.Println("=== ndi status ===")
+	if ver, err := os.ReadFile("/sys/kernel/security/tomoyo/version"); err == nil {
+		fmt.Printf("TOMOYO kernel: active (%s)\n", strings.TrimSpace(string(ver)))
+	} else if _, err := os.Stat(tomoyo.SelfDomainPath); err == nil {
+		fmt.Println("TOMOYO kernel: active")
+	} else {
+		fmt.Println("TOMOYO kernel: NOT ACTIVE (reboot into TOMOYO generation)")
+	}
+	if dom, err := os.ReadFile(tomoyo.SelfDomainPath); err == nil {
+		fmt.Printf("Current domain: %s\n", strings.TrimSpace(string(dom)))
+	}
+	if out, err := ctlRequest(cfg.socket, "GET", "/status", nil, 3*time.Second); err == nil {
+		fmt.Print(string(out))
+	} else {
+		fmt.Printf("ndi-daemon: unreachable (%v)\n", err)
+	}
+
+	fmt.Println("\n=== systemd service hardening audit ===")
+	auditServices(cfg)
+	return 0
+}
+
+func auditServices(cfg envCfg) {
+	out, err := exec.Command("systemctl", "list-units", "--type=service", "--state=running", "--no-legend", "--plain").Output()
+	if err != nil {
+		fmt.Printf("(unable to query systemctl: %v)\n", err)
+		return
+	}
+	coreSkip := map[string]bool{
+		"systemd-journald.service": true, "systemd-udevd.service": true, "systemd-logind.service": true,
+		"systemd-timesyncd.service": true, "systemd-resolved.service": true, "systemd-oomd.service": true,
+		"dbus.service": true, "dbus-broker.service": true, "polkit.service": true,
+		"NetworkManager.service": true, "wpa_supplicant.service": true, "bluetooth.service": true,
+		"getty@tty1.service": true, "user@1000.service": true, "ndi-daemon.service": true,
+		"nix-daemon.service": true, "ModemManager.service": true, "upower.service": true,
+		"rtkit-daemon.service": true, "udisks2.service": true, "accounts-daemon.service": true,
+		"sway.service": true,
+	}
+	userName := os.Getenv("USER")
+	issues := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		unit := fields[0]
+		if coreSkip[unit] || strings.HasPrefix(unit, "systemd-") || strings.HasPrefix(unit, "getty@") || strings.HasPrefix(unit, "user@") {
+			continue
+		}
+		props, err := exec.Command("systemctl", "show", unit, "-p", "User", "-p", "ProtectHome", "-p", "ProtectSystem").Output()
+		if err != nil {
+			continue
+		}
+		kv := map[string]string{}
+		for _, pl := range strings.Split(string(props), "\n") {
+			if k, v, ok := strings.Cut(pl, "="); ok {
+				kv[k] = v
+			}
+		}
+		var warns []string
+		if userName != "" && kv["User"] == userName {
+			warns = append(warns, "runs as desktop user "+userName)
+		}
+		if kv["ProtectHome"] == "no" || kv["ProtectHome"] == "" {
+			warns = append(warns, "ProtectHome=no")
+		}
+		if kv["ProtectSystem"] != "strict" && kv["ProtectSystem"] != "full" {
+			warns = append(warns, "ProtectSystem="+kv["ProtectSystem"])
+		}
+		if len(warns) > 0 {
+			fmt.Printf("  WARN %-34s %s\n", unit, strings.Join(warns, ", "))
+			issues++
+		}
+	}
+	if issues == 0 {
+		fmt.Println("  All non-core running system services look hardened.")
+	}
+}
+
+func lookPathInEnv(file string, env []string) (string, error) {
+	for _, e := range env {
+		if strings.HasPrefix(e, "PATH=") {
+			for _, dir := range strings.Split(strings.TrimPrefix(e, "PATH="), ":") {
+				p := filepath.Join(dir, file)
+				if st, err := os.Stat(p); err == nil && !st.IsDir() && st.Mode()&0111 != 0 {
+					return p, nil
+				}
+			}
+		}
+	}
+	return "", exec.ErrNotFound
+}
+
+func cmdRaw(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: ndi raw <command> [args...]")
+		return 2
+	}
+	env := stripWrapperPath(os.Environ())
+	bin := args[0]
+	if !filepath.IsAbs(bin) {
+		p, err := lookPathInEnv(bin, env)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ndi raw: %s not found\n", bin)
+			return 127
+		}
+		bin = p
+	}
+	_ = syscall.Exec(bin, args, env)
+	return 127
+}
+
+func usage() {
+	fmt.Print(`ndi — Nix Desktop Isolation
+
+Usage:
+  ndi app <name> [-- cmd ...]       Run a GUI app in bubblewrap + TOMOYO
+  ndi project <name> [-- cmd ...]   Open a project terminal (or run cmd) under TOMOYO
+  ndi pick                          Pick or create a project (bind to Win+Enter)
+  ndi edit [policy-rel-path]        Edit or grant permissions in ~/.config/ndi (bind to Win+G)
+  ndi prompt                        Run interactive TOMOYO prompt listener (systemd user service)
+  ndi status                        Show TOMOYO/daemon status and audit systemd services
+  ndi reload                        Sync ~/.config/ndi into kernel TOMOYO immediately
+  ndi raw <cmd> [args...]           Run an auto-wrapped command unsandboxed
+`)
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	cfg := loadEnv()
+	switch os.Args[1] {
+	case "app":
+		os.Exit(cmdApp(cfg, os.Args[2:]))
+	case "project":
+		os.Exit(cmdProject(cfg, os.Args[2:]))
+	case "pick":
+		os.Exit(cmdPick(cfg))
+	case "edit", "grant":
+		os.Exit(cmdEdit(cfg, os.Args[2:]))
+	case "prompt":
+		os.Exit(cmdPrompt(cfg))
+	case "status":
+		os.Exit(cmdStatus(cfg))
+	case "reload":
+		if _, err := ctlRequest(cfg.socket, "POST", "/sync", nil, 5*time.Second); err != nil {
+			fmt.Fprintf(os.Stderr, "ndi reload: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("ok")
+	case "raw":
+		os.Exit(cmdRaw(os.Args[2:]))
+	case "-h", "--help", "help":
+		usage()
+	default:
+		fmt.Fprintf(os.Stderr, "ndi: unknown command %q\n\n", os.Args[1])
+		usage()
+		os.Exit(2)
+	}
+}

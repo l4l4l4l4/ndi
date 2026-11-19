@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# Floating Tab-completing folder & pattern picker for ndi prompts.
+# Inherits the user's foot theme (no hardcoded palette).
+#   ndi-pick-path [START]
+#   ndi-pick-path --text [INITIAL]
+set -euo pipefail
+
+foot=${NDI_PICK_FOOT:-foot}
+self=$(readlink -f -- "${BASH_SOURCE[0]}")
+
+mode=path
+out=
+inside=
+if [[ ${1:-} == --inside ]]; then
+  inside=1
+  out=${2:?missing output file}
+  shift 2
+fi
+if [[ ${1:-} == --text ]]; then
+  mode=text
+  initial=${2:-}
+else
+  initial=${1:-$HOME}
+fi
+
+if [[ -z $inside ]]; then
+  out=$(mktemp "${TMPDIR:-/tmp}/ndi-pick-path.XXXXXX") || exit 1
+  trap 'rm -f -- "$out"' EXIT
+  if [[ -n ${SWAYSOCK:-} ]] && command -v swaymsg >/dev/null 2>&1; then
+    swaymsg -q 'for_window [app_id="ndi-path-picker"] floating enable' >/dev/null 2>&1 || true
+    swaymsg -q 'for_window [app_id="ndi-path-picker"] move position center' >/dev/null 2>&1 || true
+  fi
+  if [[ $mode == text ]]; then
+    size=72x4
+    args=(--text "$initial")
+  else
+    size=72x12
+    args=("$initial")
+  fi
+  "$foot" --app-id=ndi-path-picker --window-size-chars="$size" \
+    -e "$self" --inside "$out" "${args[@]}" || true
+  [[ -s $out ]] || exit 1
+  cat -- "$out"
+  exit 0
+fi
+
+line=
+if [[ $mode == path ]]; then
+  start=$initial
+  [[ -d $start ]] || start=$HOME
+  cd -- "$start" || exit 1
+else
+  line=$initial
+fi
+
+matches=()
+expand() {
+  case $1 in
+    '~') printf '%s' "$HOME" ;;
+    '~/'*) printf '%s/%s' "$HOME" "${1#'~/'}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+complete() {
+  local dir prefix parent listing target name path
+  if [[ $line == '~' ]]; then
+    parent='~/'; listing=$HOME; prefix=
+  elif [[ $line == */* ]]; then
+    dir=${line%/*}; prefix=${line##*/}
+    [[ -z $dir ]] && dir=/
+    parent="${line%/*}/"; listing=$(expand "$dir")
+  else
+    parent=; listing=.; prefix=$line
+  fi
+  target="${listing%/}/$prefix"
+  matches=()
+  while IFS= read -r path; do
+    [[ -d $path ]] || continue
+    name=${path##*/}
+    [[ $prefix == .* || $name != .* ]] && matches+=("$name")
+  done < <(compgen -d -- "$target" 2>/dev/null | LC_ALL=C sort || true)
+  if ((${#matches[@]} == 0)); then printf '\a'; return; fi
+  local lcp=${matches[0]} m
+  for m in "${matches[@]:1}"; do
+    while [[ ${m:0:${#lcp}} != "$lcp" ]]; do lcp=${lcp:0:${#lcp}-1}; done
+  done
+  if ((${#matches[@]} == 1)); then
+    line="$parent${matches[0]}/"; matches=(); return
+  fi
+  ((${#lcp} > ${#prefix})) && line="$parent$lcp"
+}
+
+draw() {
+  printf '\033[H\033[2J\033[1m❯\033[0m %s' "$line"
+  ((${#matches[@]} == 0)) && return 0
+  printf '\033[s\n'
+  local shown=0 m
+  for m in "${matches[@]}"; do
+    ((shown >= 10)) && { printf '  …\n'; break; }
+    printf '  %s/\n' "$m"
+    shown=$((shown + 1))
+  done
+  printf '\033[u'
+}
+
+trap 'exit 1' INT TERM HUP
+while :; do
+  draw
+  ch=
+  IFS= read -rsn1 ch || exit 1
+  case $ch in
+    '')
+      if [[ $mode == text ]]; then
+        [[ -n $line ]] && { printf '%s\n' "$line" >"$out"; exit 0; }
+      else
+        cand=$(expand "${line:-.}")
+        if resolved=$(realpath -e -- "$cand" 2>/dev/null) && [[ -d $resolved && $resolved != / ]]; then
+          printf '%s\n' "$resolved" >"$out"; exit 0
+        fi
+      fi
+      printf '\a'; matches=()
+      ;;
+    $'\t') [[ $mode == path ]] && complete ;;
+    $'\x7f' | $'\b') line=${line%?}; matches=() ;;
+    $'\x15') line=; matches=() ;;
+    $'\x17') line=${line%[[:space:]]}; line=${line%[^[:space:]]*}; matches=() ;;
+    $'\x1b') read -rsn2 -t 0.02 _ || true; matches=() ;;
+    $'\x04') exit 1 ;;
+    [[:cntrl:]]) ;;
+    *) line+=$ch; matches=() ;;
+  esac
+done

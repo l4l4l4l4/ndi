@@ -1,0 +1,333 @@
+// Package config reads and writes plain-text ndi policy files under ~/.config/ndi.
+// Zero JSON: one human-readable directive per line, '#' comments.
+package config
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+var validName = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+
+// Policy represents one plain-text policy file (an app, a project's _project, or a project program).
+type Policy struct {
+	Root     string   // project root directory (projects only)
+	RO       []string // read-only paths or glob patterns
+	RW       []string // read-write paths or glob patterns
+	Unix     []string // allowed unix socket paths/patterns
+	DBusTalk []string // xdg-dbus-proxy --talk=<name>
+	DBusOwn  []string // xdg-dbus-proxy --own=<name>
+	Internet bool
+	Audio    bool
+	GPU      bool
+}
+
+// ProjectSpec holds a project's shared _project policy plus per-program overrides.
+type ProjectSpec struct {
+	Name     string
+	Base     Policy
+	Programs map[string]Policy // program basename -> extra rules
+}
+
+// Store is the parsed snapshot of ~/.config/ndi.
+type Store struct {
+	Apps     map[string]Policy
+	Projects map[string]ProjectSpec
+}
+
+// ValidName reports whether s is a safe app, project, or program identifier.
+func ValidName(s string) bool {
+	return s != "" && s != "." && s != ".." && len(s) <= 128 && validName.MatchString(s)
+}
+
+// ExpandHome replaces a leading "~" or "~/" with home.
+func ExpandHome(p, home string) string {
+	if p == "~" {
+		return home
+	}
+	if strings.HasPrefix(p, "~/") {
+		return filepath.Join(home, p[2:])
+	}
+	return p
+}
+
+// ContractHome replaces a leading home prefix with "~" for readable config files.
+func ContractHome(p, home string) string {
+	if p == home {
+		return "~"
+	}
+	if strings.HasPrefix(p, home+"/") {
+		return "~/" + strings.TrimPrefix(p, home+"/")
+	}
+	return p
+}
+
+// ParseFile parses one plain-text policy file. Missing files return an empty Policy.
+func ParseFile(path, home string) (Policy, error) {
+	var p Policy
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return p, nil
+	}
+	if err != nil {
+		return p, err
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		switch fields[0] {
+		case "internet":
+			p.Internet = true
+		case "audio":
+			p.Audio = true
+		case "gpu":
+			p.GPU = true
+		case "root":
+			if len(fields) >= 2 {
+				p.Root = filepath.Clean(ExpandHome(strings.Join(fields[1:], " "), home))
+			}
+		case "ro":
+			if len(fields) >= 2 {
+				p.RO = appendUnique(p.RO, cleanPattern(ExpandHome(strings.Join(fields[1:], " "), home)))
+			}
+		case "rw":
+			if len(fields) >= 2 {
+				p.RW = appendUnique(p.RW, cleanPattern(ExpandHome(strings.Join(fields[1:], " "), home)))
+			}
+		case "unix":
+			if len(fields) >= 2 {
+				p.Unix = appendUnique(p.Unix, cleanPattern(ExpandHome(strings.Join(fields[1:], " "), home)))
+			}
+		case "dbus":
+			if len(fields) == 3 && fields[1] == "talk" {
+				p.DBusTalk = appendUnique(p.DBusTalk, fields[2])
+			} else if len(fields) == 3 && fields[1] == "own" {
+				p.DBusOwn = appendUnique(p.DBusOwn, fields[2])
+			}
+		}
+	}
+	return p, sc.Err()
+}
+
+func cleanPattern(p string) string {
+	if strings.ContainsAny(p, "*?") {
+		return p
+	}
+	return filepath.Clean(p)
+}
+
+func appendUnique(dst []string, v string) []string {
+	if v == "" {
+		return dst
+	}
+	for _, x := range dst {
+		if x == v {
+			return dst
+		}
+	}
+	return append(dst, v)
+}
+
+// Merge combines a base policy with an overlay policy.
+func Merge(base, extra Policy) Policy {
+	out := Policy{
+		Root:     base.Root,
+		Internet: base.Internet || extra.Internet,
+		Audio:    base.Audio || extra.Audio,
+		GPU:      base.GPU || extra.GPU,
+	}
+	if extra.Root != "" {
+		out.Root = extra.Root
+	}
+	for _, v := range append(append([]string(nil), base.RO...), extra.RO...) {
+		out.RO = appendUnique(out.RO, v)
+	}
+	for _, v := range append(append([]string(nil), base.RW...), extra.RW...) {
+		out.RW = appendUnique(out.RW, v)
+	}
+	for _, v := range append(append([]string(nil), base.Unix...), extra.Unix...) {
+		out.Unix = appendUnique(out.Unix, v)
+	}
+	for _, v := range append(append([]string(nil), base.DBusTalk...), extra.DBusTalk...) {
+		out.DBusTalk = appendUnique(out.DBusTalk, v)
+	}
+	for _, v := range append(append([]string(nil), base.DBusOwn...), extra.DBusOwn...) {
+		out.DBusOwn = appendUnique(out.DBusOwn, v)
+	}
+	return out
+}
+
+// LoadStore scans configDir/{apps,projects} into a Store.
+func LoadStore(configDir, home, projectsDir string) (Store, error) {
+	st := Store{
+		Apps:     make(map[string]Policy),
+		Projects: make(map[string]ProjectSpec),
+	}
+	appsDir := filepath.Join(configDir, "apps")
+	if entries, err := os.ReadDir(appsDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || strings.HasPrefix(e.Name(), ".") || !ValidName(e.Name()) {
+				continue
+			}
+			p, err := ParseFile(filepath.Join(appsDir, e.Name()), home)
+			if err != nil {
+				continue
+			}
+			st.Apps[e.Name()] = p
+		}
+	}
+
+	projRoot := filepath.Join(configDir, "projects")
+	if entries, err := os.ReadDir(projRoot); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || !ValidName(e.Name()) {
+				continue
+			}
+			name := e.Name()
+			dir := filepath.Join(projRoot, name)
+			base, err := ParseFile(filepath.Join(dir, "_project"), home)
+			if err != nil {
+				continue
+			}
+			if base.Root == "" && projectsDir != "" {
+				base.Root = filepath.Join(projectsDir, name)
+			}
+			spec := ProjectSpec{
+				Name:     name,
+				Base:     base,
+				Programs: make(map[string]Policy),
+			}
+			if subs, err := os.ReadDir(dir); err == nil {
+				for _, s := range subs {
+					if s.IsDir() || s.Name() == "_project" || strings.HasPrefix(s.Name(), ".") || !ValidName(s.Name()) {
+						continue
+					}
+					pp, err := ParseFile(filepath.Join(dir, s.Name()), home)
+					if err != nil {
+						continue
+					}
+					spec.Programs[s.Name()] = pp
+				}
+			}
+			st.Projects[name] = spec
+		}
+	}
+	return st, nil
+}
+
+// IsProtectedWriteTarget reports whether granting write access to target would
+// endanger ndi's own config directory or core system trees.
+func IsProtectedWriteTarget(target, configDir string) bool {
+	c := filepath.Clean(target)
+	cfg := filepath.Clean(configDir)
+	if c == "/" || c == cfg || strings.HasPrefix(c, cfg+"/") || strings.HasPrefix(cfg, c+"/") {
+		return true
+	}
+	for _, r := range []string{"/proc", "/sys", "/dev", "/run", "/nix", "/etc", "/usr", "/bin", "/lib", "/lib64", "/boot", "/var/lib", "/var/run"} {
+		if c == r || strings.HasPrefix(c, r+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// AppendRule appends one plain-text line to file if not already present.
+// When uid/gid >= 0, any newly created dirs/files are chowned to uid:gid so
+// the desktop user always owns ~/.config/ndi.
+func AppendRule(file, line string, uid, gid int) error {
+	line = strings.TrimSpace(line)
+	if line == "" || strings.ContainsAny(line, "\r\n") {
+		return errors.New("invalid rule line")
+	}
+	if err := mkdirAllChown(filepath.Dir(file), 0755, uid, gid); err != nil {
+		return err
+	}
+	existing, rerr := os.ReadFile(file)
+	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+		return rerr
+	}
+	for _, l := range strings.Split(string(existing), "\n") {
+		if strings.TrimSpace(l) == line {
+			if uid >= 0 && gid >= 0 {
+				_ = os.Chown(file, uid, gid)
+			}
+			return nil
+		}
+	}
+	f, err := os.OpenFile(file, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	prefix := ""
+	if len(existing) > 0 && existing[len(existing)-1] != '\n' {
+		prefix = "\n"
+	}
+	_, werr := fmt.Fprintf(f, "%s%s\n", prefix, line)
+	cerr := f.Close()
+	if uid >= 0 && gid >= 0 {
+		_ = os.Chown(file, uid, gid)
+	}
+	if werr != nil {
+		return werr
+	}
+	return cerr
+}
+
+// EnsureOwnership repairs any root-owned files/dirs inside configDir so the
+// desktop user can always edit plain-text policies freely.
+func EnsureOwnership(configDir string, uid, gid int) {
+	if uid < 0 || gid < 0 {
+		return
+	}
+	_ = filepath.WalkDir(configDir, func(path string, de os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		_ = os.Chown(path, uid, gid)
+		return nil
+	})
+}
+
+func mkdirAllChown(dir string, perm os.FileMode, uid, gid int) error {
+	var missing []string
+	for cur := filepath.Clean(dir); cur != "/" && cur != "."; cur = filepath.Dir(cur) {
+		if _, err := os.Stat(cur); err == nil {
+			break
+		}
+		missing = append(missing, cur)
+	}
+	if err := os.MkdirAll(dir, perm); err != nil {
+		return err
+	}
+	if uid >= 0 && gid >= 0 {
+		for i := len(missing) - 1; i >= 0; i-- {
+			_ = os.Chown(missing[i], uid, gid)
+		}
+	}
+	return nil
+}
+
+// SortedKeys returns sorted map keys for deterministic policy generation.
+func SortedKeys[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}

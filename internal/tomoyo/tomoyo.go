@@ -1,0 +1,861 @@
+// Package tomoyo compiles ndi plain-text policies into native Linux TOMOYO 2.5
+// kernel policy and reads/answers /sys/kernel/security/tomoyo/query misses.
+package tomoyo
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"ndi/internal/config"
+)
+
+const (
+	BaseDir           = "/sys/kernel/security/tomoyo"
+	QueryPath         = BaseDir + "/query"
+	DomainPolicyPath  = BaseDir + "/domain_policy"
+	ExceptPolicyPath  = BaseDir + "/exception_policy"
+	ProfilePath       = BaseDir + "/profile"
+	SelfDomainPath    = BaseDir + "/self_domain"
+	decisionTimeout   = 30 * time.Second
+	keepaliveInterval = 2 * time.Second
+	burstSlice        = time.Millisecond
+	idleSlice         = 20 * time.Millisecond
+	burstWindow       = time.Second
+	maxInFlight       = 32
+	maxFrame          = 2 << 20
+)
+
+// AppDomain returns the TOMOYO domain for GUI app name.
+func AppDomain(name string) string {
+	return "<kernel> /iso/app/" + name
+}
+
+// ProjectDomain returns the TOMOYO domain for project name.
+func ProjectDomain(name string) string {
+	return "<kernel> /iso/project/" + name
+}
+
+// ProjectProgDomain returns the TOMOYO domain for program prog inside project name.
+func ProjectProgDomain(project, prog string) string {
+	return "<kernel> /iso/project/" + project + " /prog/" + prog
+}
+
+// ParseDomain extracts the scope from a TOMOYO domain string.
+// Returns kind ("app" or "project"), name, and optional program.
+func ParseDomain(domain string) (kind, name, prog string, ok bool) {
+	if strings.HasPrefix(domain, "<kernel> /iso/app/") {
+		rest := strings.TrimPrefix(domain, "<kernel> /iso/app/")
+		name, _, _ = strings.Cut(rest, " ")
+		return "app", name, "", config.ValidName(name)
+	}
+	if strings.HasPrefix(domain, "<kernel> /iso/project/") {
+		rest := strings.TrimPrefix(domain, "<kernel> /iso/project/")
+		parts := strings.Split(rest, " ")
+		name = parts[0]
+		if !config.ValidName(name) {
+			return "", "", "", false
+		}
+		if len(parts) >= 2 && strings.HasPrefix(parts[1], "/prog/") {
+			p := strings.TrimPrefix(parts[1], "/prog/")
+			if config.ValidName(p) {
+				prog = p
+			}
+		}
+		return "project", name, prog, true
+	}
+	return "", "", "", false
+}
+
+// Escape encodes a literal path string using TOMOYO octal escaping.
+func Escape(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\\' {
+			b.WriteString(`\\`)
+		} else if c <= ' ' || c >= 127 {
+			fmt.Fprintf(&b, `\%03o`, c)
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// Unescape decodes TOMOYO octal escapes back to a regular path string.
+func Unescape(s string) string {
+	var out []byte
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 >= len(s) {
+			out = append(out, s[i])
+			continue
+		}
+		next := s[i+1]
+		if next == '\\' {
+			out = append(out, '\\')
+			i++
+		} else if next >= '0' && next <= '3' && i+3 < len(s) {
+			v := (next-'0')*64 + (s[i+2]-'0')*8 + (s[i+3] - '0')
+			out = append(out, v)
+			i += 3
+		} else {
+			out = append(out, '\\', next)
+			i++
+		}
+	}
+	return string(out)
+}
+
+// ExpandPathPatterns converts a plain path or glob pattern into TOMOYO pathname patterns.
+// Plain paths cover the path itself plus any directory subtree at arbitrary depth.
+// Globs support '*' (within or across segments via suffix), '**' (any depth), and '?'.
+func ExpandPathPatterns(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	if !strings.ContainsAny(raw, "*?") {
+		clean := strings.TrimSuffix(filepath.Clean(raw), "/")
+		if clean == "" {
+			clean = "/"
+		}
+		esc := Escape(clean)
+		// If it already exists as a regular file (not dir), still harmless to allow exact only.
+		if st, err := os.Lstat(clean); err == nil && st.Mode().IsRegular() {
+			return []string{esc}
+		}
+		if clean == "/" {
+			return []string{"/", `/\*`, `/\*/`, `/\{\*\}/\*`, `/\{\*\}/\*/`}
+		}
+		return []string{
+			esc,
+			esc + "/",
+			esc + `/\*`,
+			esc + `/\*/`,
+			esc + `/\{\*\}/\*`,
+			esc + `/\{\*\}/\*/`,
+		}
+	}
+	// Convert glob syntax to TOMOYO wildcards.
+	var b strings.Builder
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case c == '*' && i+1 < len(raw) && raw[i+1] == '*':
+			b.WriteString(`\{\*\}`)
+			i++
+		case c == '*':
+			b.WriteString(`\*`)
+		case c == '?':
+			b.WriteString(`\?`)
+		case c == '\\':
+			b.WriteString(`\\`)
+		case c <= ' ' || c >= 127:
+			fmt.Fprintf(&b, `\%03o`, c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	pat := b.String()
+	// If pattern ends with /*, also match nested files/dirs so /dir/* works intuitively.
+	if strings.HasSuffix(pat, `/\*`) {
+		base := strings.TrimSuffix(pat, `/\*`)
+		return []string{
+			base + "/",
+			pat,
+			pat + "/",
+			base + `/\{\*\}/\*`,
+			base + `/\{\*\}/\*/`,
+		}
+	}
+	return []string{pat}
+}
+
+func groupTag(kind, key string) string {
+	h := sha256.Sum256([]byte(kind + "\x00" + key))
+	return "NDI_" + kind + "_" + hex.EncodeToString(h[:8])
+}
+
+// Syncer maintains the exact set of exception & domain lines pushed into the
+// kernel so edits or removals in ~/.config/ndi apply live via incremental diff.
+type Syncer struct {
+	mu       sync.Mutex
+	uid      uint32
+	home     string
+	excepts  map[string]bool
+	domains  map[string]map[string]bool // domain -> set of ACL lines
+}
+
+func NewSyncer(uid uint32, home string) *Syncer {
+	return &Syncer{
+		uid:     uid,
+		home:    home,
+		excepts: make(map[string]bool),
+		domains: make(map[string]map[string]bool),
+	}
+}
+
+// EnsureProfile sets profile 0 (disabled) and profile 1 (enforcing, without
+// ioctl/getattr noise or grant_log spam) live in the kernel.
+func (s *Syncer) EnsureProfile() error {
+	prof := strings.Join([]string{
+		"PROFILE_VERSION=20150505",
+		"0-CONFIG={ mode=disabled grant_log=no reject_log=no }",
+		"1-CONFIG={ mode=disabled grant_log=no reject_log=yes }",
+		"1-CONFIG::file={ mode=enforcing grant_log=no reject_log=yes }",
+		"1-CONFIG::file::ioctl={ mode=disabled grant_log=no reject_log=no }",
+		"1-CONFIG::file::getattr={ mode=disabled grant_log=no reject_log=no }",
+		"1-CONFIG::network={ mode=enforcing grant_log=no reject_log=yes }",
+		"",
+	}, "\n")
+	return writePolicy(ProfilePath, prof)
+}
+
+// Sync compiles the entire Store into TOMOYO exception_policy & domain_policy
+// and applies only the diff (adds + deletes) to the live kernel.
+func (s *Syncer) Sync(st config.Store) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	newExcepts := make(map[string]bool)
+	newDomains := make(map[string]map[string]bool)
+
+	addExcept := func(line string) { newExcepts[line] = true }
+	addDom := func(dom, line string) {
+		if newDomains[dom] == nil {
+			newDomains[dom] = make(map[string]bool)
+		}
+		newDomains[dom][line] = true
+	}
+
+	// 1. Shared baseline path groups (read-only OS & virtual objects).
+	baseRO := []string{
+		"/",
+		"/nix/store",
+		"/etc",
+		"/proc",
+		"/sys",
+		"/run/current-system",
+		"/run/opengl-driver",
+		"/run/opengl-driver-32",
+		"/run/systemd/resolve",
+		"/run/udev",
+		"/bin",
+		"/usr",
+		"/lib",
+		"/lib64",
+	}
+	for _, p := range baseRO {
+		for _, pat := range ExpandPathPatterns(p) {
+			addExcept("path_group NDI_BASE_RO " + pat)
+		}
+	}
+	for _, pat := range []string{
+		`proc:/`, `proc:/\*`, `proc:/\*/`, `proc:/\{\*\}/\*`, `proc:/\{\*\}/\*/`,
+		`sys:/`, `sys:/\*`, `sys:/\*/`, `sys:/\{\*\}/\*`, `sys:/\{\*\}/\*/`,
+	} {
+		addExcept("path_group NDI_BASE_RO " + pat)
+	}
+	// Process-inherent virtual kernel objects and standard devices.
+	baseRW := []string{
+		"/dev/null",
+		"/dev/zero",
+		"/dev/full",
+		"/dev/random",
+		"/dev/urandom",
+		"/dev/tty",
+		"/dev/ptmx",
+		`/dev/pts/\*`,
+		`devpts:/\*`,
+		`devpts:/ptmx`,
+		`/dev/shm/\*`,
+		`pipe:[\*]`,
+		`socket:[\*]`,
+		`anon_inode:[\*]`,
+		`/memfd:\*`,
+		`memfd:\*`,
+		`/memfd:/\*`,
+		`memfd:/\*`,
+		`/memfd:/\{\*\}/\*`,
+		`memfd:/\{\*\}/\*`,
+		`proc:/self/\*`,
+		`proc:/self/\*/`,
+		`proc:/self/\{\*\}/\*`,
+		`proc:/self/\{\*\}/\*/`,
+		`proc:/thread-self/\*`,
+		`proc:/thread-self/\*/`,
+		`proc:/thread-self/\{\*\}/\*`,
+		`proc:/thread-self/\{\*\}/\*/`,
+	}
+	for _, pat := range baseRW {
+		addExcept("path_group NDI_BASE_RW " + pat)
+	}
+	// Shared read-only shell/editor dotfiles for CLI projects so zsh/tmux/nvim work natively.
+	shellRO := []string{
+		filepath.Join(s.home, ".zshrc"),
+		filepath.Join(s.home, ".zshenv"),
+		filepath.Join(s.home, ".zprofile"),
+		filepath.Join(s.home, ".p10k.zsh"),
+		filepath.Join(s.home, ".gitconfig"),
+		filepath.Join(s.home, ".nix-profile"),
+		filepath.Join(s.home, ".local/state/nix"),
+		filepath.Join(s.home, ".config/zsh"),
+		filepath.Join(s.home, ".config/tmux"),
+		filepath.Join(s.home, ".config/nvim"),
+		filepath.Join(s.home, ".config/git"),
+		filepath.Join(s.home, ".config/bat"),
+		filepath.Join(s.home, ".config/eza"),
+		filepath.Join(s.home, ".config/stylix"),
+		filepath.Join(s.home, ".cache/oh-my-zsh"),
+		filepath.Join(s.home, ".cache/p10k-*"),
+	}
+	for _, p := range shellRO {
+		for _, pat := range ExpandPathPatterns(p) {
+			addExcept("path_group NDI_SHELL_RO " + pat)
+		}
+	}
+
+	// Helper to emit file/network rules for a single domain.
+	emitDomain := func(dom, tag string, p config.Policy, extraRO, extraRW, extraUnix []string, isApp bool) {
+		addDom(dom, "use_profile 1")
+		addDom(dom, "file read/execute @NDI_BASE_RO")
+		addDom(dom, "file read/write/append/unlink/rmdir/truncate/execute/symlink @NDI_BASE_RW")
+		addDom(dom, "file create/mkdir/mkfifo/mksock @NDI_BASE_RW 0-07777")
+		addDom(dom, "file chmod @NDI_BASE_RW 0-07777")
+		addDom(dom, "file link/rename @NDI_BASE_RW @NDI_BASE_RW")
+		// glibc NSS on NixOS probes nscd for getpwuid/hostname/getaddrinfo.
+		addDom(dom, "network unix stream connect /var/run/nscd/socket")
+		addDom(dom, "network unix stream connect /run/nscd/socket")
+
+		if !isApp {
+			addDom(dom, "file read/execute @NDI_SHELL_RO")
+		} else {
+			// GUI apps run inside bwrap with private /tmp, private /dev/shm,
+			// private /run/user/<uid> tmpfs, and private PID namespace (--unshare-pid).
+			runUser := fmt.Sprintf("/run/user/%d", s.uid)
+			for _, base := range []string{"/tmp", runUser + "/dconf", runUser + "/pulse"} {
+				for _, pat := range ExpandPathPatterns(base) {
+					addExcept("path_group NDI_APP_TMP " + pat)
+				}
+			}
+			addDom(dom, "file read/write/append/unlink/rmdir/truncate/execute/symlink @NDI_APP_TMP")
+			addDom(dom, "file create/mkdir/mkfifo/mksock @NDI_APP_TMP 0-07777")
+			addDom(dom, "file chmod @NDI_APP_TMP 0-07777")
+			addDom(dom, "file link/rename @NDI_APP_TMP @NDI_APP_TMP")
+			// Inside --unshare-pid, proc:/$/... only exposes the app's own child processes.
+			addDom(dom, `file read/write proc:/\$/oom_score_adj`)
+			addDom(dom, `file read/write proc:/\$/oom_adj`)
+			addDom(dom, `file read/write proc:/\$/clear_refs`)
+			addDom(dom, `file read/write proc:/\$/task/\$/comm`)
+			addDom(dom, `network unix stream bind/listen/connect /tmp/\*`)
+			addDom(dom, `network unix stream bind/listen/connect /tmp/\{\*\}/\*`)
+			addDom(dom, `network unix dgram bind/send /tmp/\*`)
+			addDom(dom, "network unix dgram send /dev/log")
+			addDom(dom, "network unix dgram send /var/run/log")
+			addDom(dom, "network unix dgram send /var/run/syslog")
+			addDom(dom, "network unix dgram send /run/systemd/journal/dev-log")
+			addDom(dom, fmt.Sprintf("network unix stream connect /run/user/%d/wayland-0", s.uid))
+			addDom(dom, fmt.Sprintf("network unix stream connect /run/user/%d/bus", s.uid))
+			addDom(dom, "network unix stream connect /run/udev/control")
+			if p.GPU {
+				addDom(dom, `file read/write/append/truncate /dev/dri/\*`)
+				addDom(dom, `file read/write/append/truncate /dev/dri/\{\*\}/\*`)
+				addDom(dom, `file read/write/append/truncate /dev/nvidia\*`)
+				addDom(dom, `file read/write/append/truncate /dev/nvidia-caps/\*`)
+			}
+			if p.Audio {
+				addDom(dom, fmt.Sprintf("network unix stream connect /run/user/%d/pipewire-0", s.uid))
+				addDom(dom, fmt.Sprintf("network unix stream connect /run/user/%d/pulse/native", s.uid))
+				addDom(dom, "network unix stream connect /var/run/pulse/native")
+			}
+		}
+
+		roGrp := groupTag("RO", tag)
+		hasRO := false
+		for _, r := range append(append([]string(nil), extraRO...), p.RO...) {
+			for _, pat := range ExpandPathPatterns(r) {
+				addExcept("path_group " + roGrp + " " + pat)
+				hasRO = true
+			}
+		}
+		if hasRO {
+			addDom(dom, "file read/execute @"+roGrp)
+		}
+
+		rwGrp := groupTag("RW", tag)
+		hasRW := false
+		for _, r := range append(append([]string(nil), extraRW...), p.RW...) {
+			for _, pat := range ExpandPathPatterns(r) {
+				addExcept("path_group " + rwGrp + " " + pat)
+				hasRW = true
+			}
+		}
+		if hasRW {
+			addDom(dom, "file read/write/append/unlink/rmdir/truncate/execute/symlink @"+rwGrp)
+			addDom(dom, "file create/mkdir/mkfifo/mksock @"+rwGrp+" 0-07777")
+			addDom(dom, "file chmod @"+rwGrp+" 0-07777")
+			addDom(dom, "file chown/chgrp @"+rwGrp+" 0-0xffffffff")
+			addDom(dom, "file link/rename @"+rwGrp+" @"+rwGrp)
+			if isApp {
+				addDom(dom, "file link/rename @NDI_APP_TMP @"+rwGrp)
+				addDom(dom, "file link/rename @"+rwGrp+" @NDI_APP_TMP")
+			}
+		}
+
+		for _, u := range append(append([]string(nil), extraUnix...), p.Unix...) {
+			for _, pat := range ExpandPathPatterns(u) {
+				addDom(dom, "network unix stream bind/listen/connect "+pat)
+				addDom(dom, "network unix dgram bind/send "+pat)
+				addDom(dom, "network unix seqpacket bind/listen/connect "+pat)
+			}
+		}
+		if p.Internet {
+			addDom(dom, "network inet stream bind/listen/connect 0.0.0.0-255.255.255.255 0-65535")
+			addDom(dom, "network inet dgram bind/send 0.0.0.0-255.255.255.255 0-65535")
+			addDom(dom, "network inet stream bind/listen/connect ::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff 0-65535")
+			addDom(dom, "network inet dgram bind/send ::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff 0-65535")
+		}
+	}
+
+	// 2. GUI Apps
+	for _, app := range config.SortedKeys(st.Apps) {
+		p := st.Apps[app]
+		dom := AppDomain(app)
+		addDom("<kernel>", "task manual_domain_transition "+dom)
+		addExcept("keep_domain any from " + dom)
+
+		appHome := filepath.Join(s.home, ".local/share/ndi/homes", app)
+		// Common read-only theme/font directories bound by ndi app.
+		themeRO := []string{
+			filepath.Join(s.home, ".config/fontconfig"),
+			filepath.Join(s.home, ".config/gtk-3.0"),
+			filepath.Join(s.home, ".config/gtk-4.0"),
+			filepath.Join(s.home, ".config/qt5ct"),
+			filepath.Join(s.home, ".config/qt6ct"),
+			filepath.Join(s.home, ".local/share/fonts"),
+			filepath.Join(s.home, ".local/share/icons"),
+			filepath.Join(s.home, ".icons"),
+			filepath.Join(s.home, ".themes"),
+			filepath.Join(s.home, ".gtkrc-2.0"),
+		}
+		// Inside bwrap, appHome is mounted at s.home, so TOMOYO sees paths under appHome (backing mount).
+		emitDomain(dom, "app/"+app, p, themeRO, []string{appHome}, nil, true)
+	}
+
+	// 3. CLI Projects + per-project-program subdomains
+	for _, name := range config.SortedKeys(st.Projects) {
+		proj := st.Projects[name]
+		dom := ProjectDomain(name)
+		addDom("<kernel>", "task manual_domain_transition "+dom)
+		addExcept("keep_domain any from " + dom)
+
+		projTmp := filepath.Join("/tmp/ndi", "project-"+name)
+		projState := filepath.Join(s.home, ".local/state/ndi/projects", name)
+		extraRW := []string{projTmp, projState}
+		if proj.Base.Root != "" {
+			extraRW = append(extraRW, proj.Base.Root)
+		}
+		extraUnix := []string{projTmp + "/*"}
+
+		emitDomain(dom, "proj/"+name, proj.Base, nil, extraRW, extraUnix, false)
+
+		for _, prog := range config.SortedKeys(proj.Programs) {
+			merged := config.Merge(proj.Base, proj.Programs[prog])
+			progDom := ProjectProgDomain(name, prog)
+			// Map any Nix store version of <prog> to /prog/<prog>.
+			addExcept(fmt.Sprintf(`aggregator /nix/store/\*/bin/%s /prog/%s`, Escape(prog), Escape(prog)))
+			addExcept(fmt.Sprintf("no_keep_domain /prog/%s from %s", Escape(prog), dom))
+			addExcept("keep_domain any from " + progDom)
+			emitDomain(progDom, "proj/"+name+"/"+prog, merged, nil, extraRW, extraUnix, false)
+		}
+	}
+
+	// 4. Diff and push exception_policy (adds first, then deletes of stale lines).
+	var exBuf strings.Builder
+	for line := range newExcepts {
+		if !s.excepts[line] {
+			exBuf.WriteString(line)
+			exBuf.WriteByte('\n')
+		}
+	}
+	for line := range s.excepts {
+		if !newExcepts[line] {
+			exBuf.WriteString("delete ")
+			exBuf.WriteString(line)
+			exBuf.WriteByte('\n')
+		}
+	}
+	if exBuf.Len() > 0 {
+		if err := writePolicy(ExceptPolicyPath, exBuf.String()); err != nil {
+			return fmt.Errorf("write exception_policy: %w", err)
+		}
+	}
+	s.excepts = newExcepts
+
+	// 5. Diff and push domain_policy.
+	var domBuf strings.Builder
+	allDoms := make(map[string]bool)
+	for d := range newDomains {
+		allDoms[d] = true
+	}
+	for d := range s.domains {
+		allDoms[d] = true
+	}
+	for _, d := range config.SortedKeys(allDoms) {
+		oldSet := s.domains[d]
+		newSet := newDomains[d]
+		var ops []string
+		// Write use_profile first for new domains.
+		if newSet["use_profile 1"] && !oldSet["use_profile 1"] {
+			ops = append(ops, "use_profile 1")
+		}
+		for line := range newSet {
+			if line == "use_profile 1" {
+				continue
+			}
+			if !oldSet[line] {
+				ops = append(ops, line)
+			}
+		}
+		for line := range oldSet {
+			if !newSet[line] && !strings.HasPrefix(line, "use_profile ") {
+				ops = append(ops, "delete "+line)
+			}
+		}
+		if len(ops) == 0 {
+			continue
+		}
+		domBuf.WriteString(d)
+		domBuf.WriteByte('\n')
+		for _, op := range ops {
+			domBuf.WriteString(op)
+			domBuf.WriteByte('\n')
+		}
+		domBuf.WriteByte('\n')
+	}
+	if domBuf.Len() > 0 {
+		if err := writePolicy(DomainPolicyPath, domBuf.String()); err != nil {
+			return fmt.Errorf("write domain_policy: %w", err)
+		}
+	}
+	s.domains = newDomains
+	return nil
+}
+
+func writePolicy(path, body string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	_, werr := f.WriteString(body)
+	cerr := f.Close()
+	if werr != nil {
+		return werr
+	}
+	return cerr
+}
+
+// Request represents one kernel query from /sys/kernel/security/tomoyo/query.
+type Request struct {
+	ID        uint32
+	Domain    string
+	PID       uint32
+	UID       uint32
+	Type      string // "file" or "network"
+	Operation string
+	Args      []string // unescaped paths or network fields
+}
+
+type qPending struct {
+	cancel   context.CancelFunc
+	deadline time.Time
+}
+
+type qResult struct {
+	id      uint32
+	pending *qPending
+	allow   bool
+}
+
+func waitReadable(fd int, timeout time.Duration) (bool, error) {
+	var set syscall.FdSet
+	if fd < 0 || fd >= len(set.Bits)*64 {
+		return false, errors.New("tomoyo: query fd out of select range")
+	}
+	set.Bits[fd/64] |= 1 << (uint(fd) % 64)
+	tv := syscall.NsecToTimeval(timeout.Nanoseconds())
+	n, err := syscall.Select(fd+1, &set, nil, nil, &tv)
+	if err == syscall.EINTR {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
+func writeLine(fd int, line string) error {
+	b := []byte(line)
+	for len(b) > 0 {
+		n, err := syscall.Write(fd, b)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		b = b[n:]
+	}
+	return nil
+}
+
+// RunQueryLoop opens /sys/kernel/security/tomoyo/query and dispatches every
+// kernel policy miss concurrently to decide.
+func RunQueryLoop(ctx context.Context, decide func(context.Context, Request) bool) error {
+	fd, err := syscall.Open(QueryPath, syscall.O_RDWR|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", QueryPath, err)
+	}
+	defer syscall.Close(fd)
+
+	if err := writeLine(fd, "\n"); err != nil {
+		return fmt.Errorf("authorize query manager: %w", err)
+	}
+
+	pending := make(map[uint32]*qPending)
+	defer func() {
+		for _, p := range pending {
+			p.cancel()
+		}
+	}()
+	results := make(chan qResult, maxInFlight)
+	active := 0
+	keepalive := time.NewTicker(keepaliveInterval)
+	defer keepalive.Stop()
+	buf := make([]byte, 65536)
+	var frame []byte
+	lastActivity := time.Now()
+
+	answer := func(id uint32, allow bool) error {
+		code := 2
+		if allow {
+			code = 1
+		}
+		return writeLine(fd, fmt.Sprintf("A%d=%d\n", id, code))
+	}
+
+	expire := func() error {
+		now := time.Now()
+		for id, p := range pending {
+			if !now.Before(p.deadline) {
+				delete(pending, id)
+				p.cancel()
+				if err := answer(id, false); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	drain := func() (int, error) {
+		added := 0
+		for range 64 {
+			n, rerr := syscall.Read(fd, buf)
+			if rerr == syscall.EINTR {
+				continue
+			}
+			if rerr == syscall.EAGAIN {
+				break
+			}
+			if rerr != nil {
+				return added, rerr
+			}
+			if n == 0 {
+				break
+			}
+			frame = append(frame, buf[:n]...)
+			for {
+				end := bytes.IndexByte(frame, 0)
+				if end < 0 {
+					if len(frame) > maxFrame {
+						return added, errors.New("query frame too large")
+					}
+					break
+				}
+				req, idOK, perr := parseQuery(string(frame[:end]))
+				frame = frame[end+1:]
+				if !idOK {
+					continue
+				}
+				if _, dup := pending[req.ID]; dup {
+					continue
+				}
+				if perr != nil || active >= maxInFlight || ctx.Err() != nil {
+					if err := answer(req.ID, false); err != nil {
+						return added, err
+					}
+					continue
+				}
+				dl := time.Now().Add(decisionTimeout)
+				rctx, cancel := context.WithDeadline(ctx, dl)
+				p := &qPending{cancel: cancel, deadline: dl}
+				pending[req.ID] = p
+				active++
+				added++
+				go func(req Request, p *qPending) {
+					ok := false
+					defer func() {
+						if recover() != nil {
+							ok = false
+						}
+						results <- qResult{id: req.ID, pending: p, allow: ok}
+					}()
+					ok = decide(rctx, req) && rctx.Err() == nil
+				}(req, p)
+			}
+		}
+		return added, nil
+	}
+
+	for {
+		if active == 0 {
+			slice := idleSlice
+			if time.Since(lastActivity) < burstWindow {
+				slice = burstSlice
+			}
+			ready, err := waitReadable(fd, slice)
+			if err != nil {
+				return err
+			}
+			if ready {
+				n, err := drain()
+				if err != nil {
+					return err
+				}
+				if n > 0 {
+					lastActivity = time.Now()
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-keepalive.C:
+				if err := expire(); err != nil {
+					return err
+				}
+				if err := writeLine(fd, "\n"); err != nil {
+					return err
+				}
+			default:
+			}
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-keepalive.C:
+			if err := expire(); err != nil {
+				return err
+			}
+			if err := writeLine(fd, "\n"); err != nil {
+				return err
+			}
+			if _, err := drain(); err != nil {
+				return err
+			}
+		case r := <-results:
+			active--
+			p := pending[r.id]
+			if p != r.pending {
+				continue
+			}
+			delete(pending, r.id)
+			p.cancel()
+			allow := r.allow && ctx.Err() == nil && time.Now().Before(p.deadline)
+			if err := answer(r.id, allow); err != nil {
+				return err
+			}
+			lastActivity = time.Now()
+		case <-time.After(burstSlice):
+			if _, err := drain(); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+var headerRe = regexp.MustCompile(`\(global-pid=([0-9]+)\) task=\{[^}]*\buid=([0-9]+)\b`)
+
+func parseQuery(frame string) (Request, bool, error) {
+	var req Request
+	lines := strings.Split(frame, "\n")
+	if len(lines) < 4 || !strings.HasPrefix(lines[0], "Q") {
+		return req, false, errors.New("malformed query")
+	}
+	idStr, _, ok := strings.Cut(strings.TrimPrefix(lines[0], "Q"), "-")
+	if !ok {
+		return req, false, errors.New("missing query id")
+	}
+	id, err := strconv.ParseUint(idStr, 10, 32)
+	if err != nil {
+		return req, false, err
+	}
+	req.ID = uint32(id)
+
+	m := headerRe.FindStringSubmatch(lines[1])
+	if m == nil {
+		return req, true, errors.New("malformed header")
+	}
+	pid, err1 := strconv.ParseUint(m[1], 10, 32)
+	uid, err2 := strconv.ParseUint(m[2], 10, 32)
+	if err1 != nil || err2 != nil {
+		return req, true, errors.New("bad pid/uid")
+	}
+	req.PID, req.UID = uint32(pid), uint32(uid)
+	req.Domain = lines[2]
+
+	fields := strings.Fields(lines[3])
+	if len(fields) < 3 {
+		return req, true, errors.New("short op")
+	}
+	req.Type = fields[0]
+	switch req.Type {
+	case "file":
+		req.Operation = fields[1]
+		for _, a := range fields[2:] {
+			req.Args = append(req.Args, Unescape(a))
+		}
+	case "network":
+		if len(fields) < 5 {
+			return req, true, errors.New("short network op")
+		}
+		req.Operation = fields[3]
+		req.Args = append(req.Args, fields[1], fields[2])
+		for _, a := range fields[4:] {
+			req.Args = append(req.Args, Unescape(a))
+		}
+		if fields[1] == "inet" && len(req.Args) >= 3 {
+			if _, err := netip.ParseAddr(req.Args[2]); err != nil {
+				log.Printf("tomoyo: weird inet addr %q", req.Args[2])
+			}
+		}
+	default:
+		return req, true, errors.New("unsupported type")
+	}
+	return req, true, nil
+}
