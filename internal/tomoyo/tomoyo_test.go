@@ -68,6 +68,9 @@ func TestCompileIsolationAndDefaults(t *testing.T) {
 		Apps: map[string]config.Policy{
 			"chromium": {},
 		},
+		Programs: map[string]config.Policy{
+			"nvim": {Internet: true},
+		},
 		Projects: map[string]config.ProjectSpec{
 			"demo": {
 				Name: "demo",
@@ -121,6 +124,15 @@ func TestCompileIsolationAndDefaults(t *testing.T) {
 	}
 	if !ex[`aggregator /nix/store/\{\*\}/.wl-copy-wrapped /prog/wl-copy`] {
 		t.Fatalf("missing wrapped nix store aggregator for wl-copy")
+	}
+
+	// Global program rule (programs/nvim) must be applied to every project's /prog/nvim subdomain.
+	nvimDom := doms[ProjectProgDomain("demo", "nvim")]
+	if nvimDom == nil {
+		t.Fatalf("missing global program subdomain %s", ProjectProgDomain("demo", "nvim"))
+	}
+	if !nvimDom["network inet stream bind/listen/connect 0.0.0.0-255.255.255.255 0-65535"] {
+		t.Fatalf("global programs/nvim internet rule not applied to demo/nvim")
 	}
 }
 

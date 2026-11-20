@@ -38,6 +38,7 @@ type ProjectSpec struct {
 // Store is the parsed snapshot of ~/.config/ndi.
 type Store struct {
 	Apps     map[string]Policy
+	Programs map[string]Policy // global per-program rules applied across all projects
 	Projects map[string]ProjectSpec
 }
 
@@ -172,10 +173,11 @@ func Merge(base, extra Policy) Policy {
 	return out
 }
 
-// LoadStore scans configDir/{apps,projects} into a Store.
+// LoadStore scans configDir/{apps,programs,projects} into a Store.
 func LoadStore(configDir, home, projectsDir string) (Store, error) {
 	st := Store{
 		Apps:     make(map[string]Policy),
+		Programs: make(map[string]Policy),
 		Projects: make(map[string]ProjectSpec),
 	}
 	appsDir := filepath.Join(configDir, "apps")
@@ -189,6 +191,20 @@ func LoadStore(configDir, home, projectsDir string) (Store, error) {
 				continue
 			}
 			st.Apps[e.Name()] = p
+		}
+	}
+
+	progsDir := filepath.Join(configDir, "programs")
+	if entries, err := os.ReadDir(progsDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() || strings.HasPrefix(e.Name(), ".") || !ValidName(e.Name()) {
+				continue
+			}
+			p, err := ParseFile(filepath.Join(progsDir, e.Name()), home)
+			if err != nil {
+				continue
+			}
+			st.Programs[e.Name()] = p
 		}
 	}
 

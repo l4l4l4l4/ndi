@@ -472,8 +472,16 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 
 		emitDomain(dom, "proj/"+name, base, nil, extraRW, extraUnix, false)
 
-		for _, prog := range config.SortedKeys(proj.Programs) {
-			merged := config.Merge(base, proj.Programs[prog])
+		progSet := make(map[string]bool, len(proj.Programs)+len(st.Programs))
+		for prog := range proj.Programs {
+			progSet[prog] = true
+		}
+		for prog := range st.Programs {
+			progSet[prog] = true
+		}
+		for _, prog := range config.SortedKeys(progSet) {
+			merged := config.Merge(base, st.Programs[prog])
+			merged = config.Merge(merged, proj.Programs[prog])
 			progDom := ProjectProgDomain(name, prog)
 			// Map any Nix store version of <prog> (bin/, libexec/, or .<prog>-wrapped) to /prog/<prog>.
 			addExcept(fmt.Sprintf(`aggregator /nix/store/\{\*\}/%s /prog/%s`, Escape(prog), Escape(prog)))

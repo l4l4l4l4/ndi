@@ -52,6 +52,7 @@ func TestLoadStore(t *testing.T) {
 	dir := t.TempDir()
 	home := "/home/alice"
 	_ = AppendRule(filepath.Join(dir, "apps", "chromium"), "internet", -1, -1)
+	_ = AppendRule(filepath.Join(dir, "programs", "nvim"), "rw ~/.local/share/nvim", -1, -1)
 	_ = AppendRule(filepath.Join(dir, "projects", "demo", "_project"), "root ~/projects/demo", -1, -1)
 	_ = AppendRule(filepath.Join(dir, "projects", "demo", "git"), "internet", -1, -1)
 
@@ -61,6 +62,9 @@ func TestLoadStore(t *testing.T) {
 	}
 	if !st.Apps["chromium"].Internet {
 		t.Fatalf("missing chromium internet")
+	}
+	if !reflect.DeepEqual(st.Programs["nvim"].RW, []string{"/home/alice/.local/share/nvim"}) {
+		t.Fatalf("missing global nvim rule: %+v", st.Programs["nvim"])
 	}
 	proj := st.Projects["demo"]
 	if proj.Base.Root != "/home/alice/projects/demo" {

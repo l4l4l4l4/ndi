@@ -40,7 +40,7 @@ type PromptEvent struct {
 type Decision struct {
 	Token  string `json:"token"`
 	Action string `json:"action"` // "deny", "allow", "folder", "pattern"
-	Scope  string `json:"scope"`  // "program" or "project" (ignored for apps)
+	Scope  string `json:"scope"`  // "program", "global" (program across all projects), or "project" (ignored for apps)
 	Mode   string `json:"mode"`   // "ro" or "rw"
 	Value  string `json:"value"`  // folder path or wildcard pattern
 }
@@ -125,6 +125,9 @@ func (d *daemon) storeAllows(kind, name, prog string, q tomoyo.Request) bool {
 		proj := d.store.Projects[name]
 		pol = config.Merge(d.defs.Project, proj.Base)
 		if prog != "" {
+			if gp, ok := d.store.Programs[prog]; ok {
+				pol = config.Merge(pol, gp)
+			}
 			if pp, ok := proj.Programs[prog]; ok {
 				pol = config.Merge(pol, pp)
 			}
@@ -304,7 +307,9 @@ func (d *daemon) applyDecision(dec Decision) error {
 	if ev.Kind == "app" {
 		targetFile = filepath.Join(d.configDir, "apps", ev.Name)
 	} else {
-		if dec.Scope == "project" || !config.ValidName(ev.Program) {
+		if dec.Scope == "global" && config.ValidName(ev.Program) {
+			targetFile = filepath.Join(d.configDir, "programs", ev.Program)
+		} else if dec.Scope == "project" || !config.ValidName(ev.Program) {
 			targetFile = filepath.Join(d.configDir, "projects", ev.Name, "_project")
 		} else {
 			targetFile = filepath.Join(d.configDir, "projects", ev.Name, ev.Program)
@@ -397,8 +402,15 @@ func (d *daemon) applyDecision(dec Decision) error {
 	// Release any other pending queries now covered by this grant.
 	d.mu.Lock()
 	for tok, other := range d.pending {
-		sameScope := other.event.Kind == ev.Kind && other.event.Name == ev.Name &&
-			(ev.Kind == "app" || dec.Scope == "project" || other.event.Program == ev.Program)
+		sameScope := false
+		if ev.Kind == "app" {
+			sameScope = other.event.Kind == "app" && other.event.Name == ev.Name
+		} else if dec.Scope == "global" {
+			sameScope = other.event.Kind == "project" && other.event.Program == ev.Program
+		} else {
+			sameScope = other.event.Kind == "project" && other.event.Name == ev.Name &&
+				(dec.Scope == "project" || other.event.Program == ev.Program)
+		}
 		if sameScope && matchLive(lr, other.req) {
 			delete(d.pending, tok)
 			other.result <- true
@@ -502,6 +514,7 @@ func (d *daemon) handler() http.Handler {
 		}
 		d.syncMu.Lock()
 		apps := config.SortedKeys(d.store.Apps)
+		progs := config.SortedKeys(d.store.Programs)
 		projs := config.SortedKeys(d.store.Projects)
 		d.syncMu.Unlock()
 		d.mu.Lock()
@@ -510,8 +523,9 @@ func (d *daemon) handler() http.Handler {
 		if ver != "" {
 			fmt.Fprintf(w, "tomoyo: %s\n", ver)
 		}
-		fmt.Fprintf(w, "config: %s\napps (%d): %s\nprojects (%d): %s\npending: %d\n",
+		fmt.Fprintf(w, "config: %s\napps (%d): %s\nprograms (%d): %s\nprojects (%d): %s\npending: %d\n",
 			d.configDir, len(apps), strings.Join(apps, ", "),
+			len(progs), strings.Join(progs, ", "),
 			len(projs), strings.Join(projs, ", "), nPending)
 	})
 

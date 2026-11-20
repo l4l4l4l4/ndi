@@ -1225,11 +1225,13 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 				opts := []string{
 					fmt.Sprintf("ro (%s/%s)", ev.Name, ev.Program),
 					fmt.Sprintf("rw (%s/%s)", ev.Name, ev.Program),
+					fmt.Sprintf("ro (%s in all projects)", ev.Program),
+					fmt.Sprintf("rw (%s in all projects)", ev.Program),
 					fmt.Sprintf("ro (project: %s)", ev.Name),
 					fmt.Sprintf("rw (project: %s)", ev.Name),
 				}
 				sel, err := runFuzzel(ctx, "prompt",
-					[]string{"--dmenu", "--index", "--lines=4", "--prompt", "mode> "},
+					[]string{"--dmenu", "--index", "--lines=6", "--prompt", "mode> "},
 					strings.Join(opts, "\n")+"\n")
 				if err != nil {
 					return "", "", false
@@ -1240,8 +1242,12 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 				case "1":
 					return "program", "rw", true
 				case "2":
-					return "project", "ro", true
+					return "global", "ro", true
 				case "3":
+					return "global", "rw", true
+				case "4":
+					return "project", "ro", true
+				case "5":
 					return "project", "rw", true
 				default:
 					return "", "", false
@@ -1257,10 +1263,11 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 		if ev.Kind == "project" {
 			opts := []string{
 				fmt.Sprintf("%s/%s", ev.Name, ev.Program),
+				fmt.Sprintf("%s in all projects", ev.Program),
 				fmt.Sprintf("project: %s", ev.Name),
 			}
 			sel, err := runFuzzel(ctx, "prompt",
-				[]string{"--dmenu", "--index", "--lines=2", "--prompt", "scope> "},
+				[]string{"--dmenu", "--index", "--lines=3", "--prompt", "scope> "},
 				strings.Join(opts, "\n")+"\n")
 			if err != nil {
 				return "", "", false
@@ -1269,6 +1276,8 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 			case "0":
 				return "program", "", true
 			case "1":
+				return "global", "", true
+			case "2":
 				return "project", "", true
 			default:
 				return "", "", false
@@ -1281,6 +1290,7 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 	choices = append(choices, "Deny")
 	if ev.Kind == "project" {
 		choices = append(choices, fmt.Sprintf("Allow (%s/%s)", ev.Name, ev.Program))
+		choices = append(choices, fmt.Sprintf("Allow (%s in all projects)", ev.Program))
 		choices = append(choices, fmt.Sprintf("Allow (project: %s)", ev.Name))
 	} else {
 		choices = append(choices, fmt.Sprintf("Allow (%s)", ev.Name))
@@ -1314,6 +1324,8 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 
 	picked := choices[idx]
 	switch {
+	case strings.HasSuffix(picked, " in all projects)"):
+		send("allow", "global", "", "")
 	case strings.HasPrefix(picked, "Allow (project: "):
 		send("allow", "project", "", "")
 	case strings.HasPrefix(picked, "Allow ("):
