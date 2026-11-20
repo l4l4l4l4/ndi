@@ -203,6 +203,14 @@ func exeName(pid uint32) string {
 	return base
 }
 
+func isDirMutatingOp(op string) bool {
+	switch op {
+	case "create", "mkdir", "mkfifo", "mksock", "unlink", "rmdir", "rename", "link", "symlink":
+		return true
+	}
+	return false
+}
+
 func (d *daemon) decide(ctx context.Context, q tomoyo.Request) bool {
 	if q.UID != d.uid {
 		return false
@@ -217,6 +225,18 @@ func (d *daemon) decide(ctx context.Context, q tomoyo.Request) bool {
 	}
 	if d.storeAllows(kind, name, prog, q) {
 		return true
+	}
+	// Deadlock guard: the kernel holds inode_lock(parent_dir) during directory-mutating
+	// ops while sleeping in tomoyo_supervisor. Sleeping on a mutation directly inside
+	// /run/user/<uid> deadlocks fuzzel/Wayland (lookup_open on /run/user/<uid>).
+	if q.Type == "file" && isDirMutatingOp(q.Operation) && len(q.Args) > 0 {
+		hostRT := fmt.Sprintf("/run/user/%d", d.uid)
+		for _, a := range q.Args {
+			if filepath.Dir(filepath.Clean(a)) == hostRT {
+				log.Printf("ndi-daemon: fast-denied %s on %q from %s/%s (%s) to prevent /run/user VFS deadlock", q.Operation, a, kind, name, prog)
+				return false
+			}
+		}
 	}
 
 	var raw [12]byte

@@ -772,11 +772,34 @@ func cmdProject(cfg envCfg, args []string) int {
 
 	projTmp := filepath.Join("/tmp/ndi", "project-"+name)
 	projSubTmp := filepath.Join(projTmp, "tmp")
+	projRT := filepath.Join(projTmp, "run")
 	projState := filepath.Join(cfg.home, ".local/state/ndi/projects", name)
 	_ = os.MkdirAll(projSubTmp, 0700)
+	_ = os.MkdirAll(projRT, 0700)
 	_ = os.MkdirAll(filepath.Join(projState, "cache"), 0700)
 	_ = os.MkdirAll(filepath.Join(projState, "state"), 0700)
 	touchMRU(cfg, name)
+
+	// Isolate XDG_RUNTIME_DIR per project so tools like nvim create their RPC
+	// sockets inside projTmp/run instead of locking host /run/user/<uid>.
+	// Symlink Wayland/audio sockets from host runtime dir so clipboard/audio work.
+	hostRT := os.Getenv("XDG_RUNTIME_DIR")
+	if hostRT == "" {
+		hostRT = fmt.Sprintf("/run/user/%d", cfg.uid)
+	}
+	if wd := os.Getenv("WAYLAND_DISPLAY"); wd != "" && !filepath.IsAbs(wd) {
+		link := filepath.Join(projRT, wd)
+		_ = os.Remove(link)
+		_ = os.Symlink(filepath.Join(hostRT, wd), link)
+	}
+	for _, name := range []string{"pipewire-0", "pulse"} {
+		src := filepath.Join(hostRT, name)
+		if _, err := os.Stat(src); err == nil {
+			link := filepath.Join(projRT, name)
+			_ = os.Remove(link)
+			_ = os.Symlink(src, link)
+		}
+	}
 
 	env := stripWrapperPath(os.Environ())
 	env = setEnv(env, "NDI_SCOPE", "project:"+name)
@@ -784,6 +807,7 @@ func cmdProject(cfg envCfg, args []string) int {
 	env = setEnv(env, "TMUX_TMPDIR", projTmp)
 	env = setEnv(env, "TMPDIR", projSubTmp)
 	env = setEnv(env, "TMPPREFIX", filepath.Join(projSubTmp, "zsh"))
+	env = setEnv(env, "XDG_RUNTIME_DIR", projRT)
 	env = setEnv(env, "HISTFILE", filepath.Join(projState, "zsh_history"))
 	env = setEnv(env, "XDG_CACHE_HOME", filepath.Join(projState, "cache"))
 	env = setEnv(env, "XDG_STATE_HOME", filepath.Join(projState, "state"))
@@ -792,12 +816,8 @@ func cmdProject(cfg envCfg, args []string) int {
 
 	var proxyClean func()
 	if len(pol.DBusTalk) > 0 || len(pol.DBusOwn) > 0 {
-		rt := os.Getenv("XDG_RUNTIME_DIR")
-		if rt == "" {
-			rt = fmt.Sprintf("/run/user/%d", cfg.uid)
-		}
 		outSock := filepath.Join(projTmp, "bus")
-		if pcmd, pipe, err := startDBusProxy(filepath.Join(rt, "bus"), outSock, pol.DBusTalk, pol.DBusOwn); err == nil {
+		if pcmd, pipe, err := startDBusProxy(filepath.Join(hostRT, "bus"), outSock, pol.DBusTalk, pol.DBusOwn); err == nil {
 			env = setEnv(env, "DBUS_SESSION_BUS_ADDRESS", "unix:path="+outSock)
 			proxyClean = func() {
 				pipe.Close()
