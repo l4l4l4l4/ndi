@@ -351,7 +351,7 @@ in
         };
         unix = mkOption {
           type = types.listOf types.str;
-          default = [ "/tmp/*" ];
+          default = [ "/tmp/*" "@*/bus/*/*" ];
           description = "Default unix socket paths/globs granted to all CLI projects.";
         };
         internet = mkOption {

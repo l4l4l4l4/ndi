@@ -144,4 +144,9 @@ func TestAbstractUnixSocket(t *testing.T) {
 	if !reflect.DeepEqual(gotGlob, wantGlob) {
 		t.Fatalf("got glob %v want %v", gotGlob, wantGlob)
 	}
+	gotBus := ExpandPathPatterns("@*/bus/*/*")
+	wantBus := []string{`\000\*/bus/\*/\*`}
+	if !reflect.DeepEqual(gotBus, wantBus) {
+		t.Fatalf("got bus %v want %v", gotBus, wantBus)
+	}
 }
