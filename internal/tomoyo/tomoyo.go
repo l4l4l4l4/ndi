@@ -357,7 +357,7 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 			// private /run/user/<uid> tmpfs, and private PID namespace (--unshare-pid).
 			// /newroot and /oldroot only exist inside nested bwrap (NixOS buildFHSEnv / AppImage).
 			runUser := fmt.Sprintf("/run/user/%d", s.uid)
-			for _, base := range []string{"/tmp", "/newroot", "/oldroot", runUser + "/dconf", runUser + "/pulse"} {
+			for _, base := range []string{"/tmp", "/newroot", "/oldroot", "/etc/ld.so.*", runUser + "/dconf", runUser + "/pulse"} {
 				for _, pat := range ExpandPathPatterns(base) {
 					addExcept("path_group NDI_APP_TMP " + pat)
 				}
@@ -380,6 +380,7 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 			addDom(dom, "network unix dgram send /run/systemd/journal/dev-log")
 			addDom(dom, fmt.Sprintf("network unix stream connect /run/user/%d/wayland-0", s.uid))
 			addDom(dom, fmt.Sprintf("network unix stream connect /run/user/%d/bus", s.uid))
+			addDom(dom, fmt.Sprintf(`network unix stream connect /run/user/%d/ndi-app-\*/\*`, s.uid))
 			addDom(dom, "network unix stream connect /run/udev/control")
 			if p.GPU {
 				addDom(dom, `file read/write/append/truncate /dev/dri/\*`)

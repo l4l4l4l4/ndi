@@ -264,6 +264,61 @@ func startDBusProxy(hostBus, outSock string, talk, own []string) (*exec.Cmd, *os
 	return cmd, readyR, nil
 }
 
+// usesOwnBwrap reports whether cmdArgs invokes a NixOS buildFHSEnv / bubblewrap
+// wrapper script so ndi can skip outer bwrap nesting while keeping TOMOYO MAC,
+// isolated HOME, way-secure, and xdg-dbus-proxy.
+func usesOwnBwrap(cmdArgs, env []string) bool {
+	if len(cmdArgs) == 0 {
+		return false
+	}
+	idx := 0
+	if filepath.Base(cmdArgs[0]) == "env" {
+		idx++
+		for idx < len(cmdArgs) && (strings.Contains(cmdArgs[idx], "=") || strings.HasPrefix(cmdArgs[idx], "-")) {
+			idx++
+		}
+	}
+	if idx >= len(cmdArgs) {
+		return false
+	}
+	bin := cmdArgs[idx]
+	if !filepath.IsAbs(bin) {
+		p, err := lookPathInEnv(bin, env)
+		if err != nil {
+			return false
+		}
+		bin = p
+	}
+	checkScript := func(path string) (bool, string) {
+		f, err := os.Open(path)
+		if err != nil {
+			return false, ""
+		}
+		defer f.Close()
+		buf := make([]byte, 16384)
+		n, _ := f.Read(buf)
+		data := string(buf[:n])
+		if !strings.HasPrefix(data, "#!") {
+			return false, ""
+		}
+		if strings.Contains(data, "/bin/bwrap") || strings.Contains(data, "bubblewrap-") {
+			return true, ""
+		}
+		wrapped := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+"-wrapped")
+		if strings.Contains(data, wrapped) {
+			return false, wrapped
+		}
+		return false, ""
+	}
+	if ok, next := checkScript(bin); ok {
+		return true
+	} else if next != "" {
+		ok2, _ := checkScript(next)
+		return ok2
+	}
+	return false
+}
+
 func startWaySecure(app, outSock string) (*exec.Cmd, error) {
 	bin, err := exec.LookPath("way-secure")
 	if err != nil {
@@ -401,14 +456,65 @@ func cmdApp(cfg envCfg, args []string) int {
 		}
 	}
 
-	bwrapBin, err := exec.LookPath("bwrap")
-	if err != nil {
-		notifyError("ndi: bwrap not found in PATH")
-		return 1
-	}
 	texecBin, err := exec.LookPath(tomoyoExecBin)
 	if err != nil {
 		notifyError("ndi: ndi-tomoyo-exec not found in PATH")
+		return 1
+	}
+
+	// If the target is already a NixOS buildFHSEnv/bwrap wrapper (e.g. osu!,
+	// Steam, AppImages), skip outer bwrap to avoid double-bwrap failures while
+	// keeping TOMOYO MAC, isolated HOME, way-secure, and xdg-dbus-proxy.
+	cleanEnv := stripWrapperPath(os.Environ())
+	if usesOwnBwrap(cmdArgs, cleanEnv) {
+		env := cleanEnv
+		env = setEnv(env, "HOME", appHome)
+		env = setEnv(env, "NDI_SCOPE", "app:"+app)
+		env = unsetEnv(env, "XDG_CONFIG_HOME")
+		env = unsetEnv(env, "XDG_CACHE_HOME")
+		env = unsetEnv(env, "XDG_DATA_HOME")
+		env = unsetEnv(env, "XDG_STATE_HOME")
+		if waylandSock != "" {
+			env = setEnv(env, "WAYLAND_DISPLAY", waylandSock)
+		}
+		if dbusSock != "" {
+			env = setEnv(env, "DBUS_SESSION_BUS_ADDRESS", "unix:path="+dbusSock)
+		} else {
+			env = unsetEnv(env, "DBUS_SESSION_BUS_ADDRESS")
+		}
+		targs := append([]string{tomoyo.SelfDomainPath, tomoyo.AppDomain(app), "--"}, cmdArgs...)
+		cmd := exec.Command(texecBin, targs...)
+		cmd.Dir = appHome
+		cmd.Env = env
+		cmd.Stdin = os.Stdin
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Start(); err != nil {
+			notifyError(fmt.Sprintf("ndi: launch %s: %v", app, err))
+			return 1
+		}
+		sigCh := make(chan os.Signal, 2)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		go func() {
+			for s := range sigCh {
+				_ = cmd.Process.Signal(s)
+			}
+		}()
+		err = cmd.Wait()
+		signal.Stop(sigCh)
+		if err != nil {
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				return ee.ExitCode()
+			}
+			return 1
+		}
+		return 0
+	}
+
+	bwrapBin, err := exec.LookPath("bwrap")
+	if err != nil {
+		notifyError("ndi: bwrap not found in PATH")
 		return 1
 	}
 	domainFD, err := os.OpenFile(tomoyo.SelfDomainPath, os.O_RDWR, 0)
@@ -419,7 +525,6 @@ func cmdApp(cfg envCfg, args []string) int {
 	defer domainFD.Close()
 
 	sysTarget, _ := filepath.EvalSymlinks("/run/current-system")
-	cleanEnv := stripWrapperPath(os.Environ())
 	shTarget := ""
 	if p, err := lookPathInEnv("sh", cleanEnv); err == nil {
 		if resolved, err := filepath.EvalSymlinks(p); err == nil {
