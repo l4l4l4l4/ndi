@@ -294,6 +294,7 @@ in
           "network-addresses-"
           "initrd-"
           "plymouth-"
+          "nixos-"
         ];
         description = "Systemd dash-separated prefixes and templates exempted from wildcard hardening via <prefix>.service.d/20-ndi-exempt.conf.";
       };
@@ -344,7 +345,6 @@ in
           "mkswap-swapfile"
           "fstrim"
           "linger-users"
-          "nixos-activation"
         ];
         description = "Core system, session, and hypervisor services exempted from wildcard hardening.";
       };
