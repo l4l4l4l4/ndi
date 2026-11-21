@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -216,17 +217,50 @@ func isReadOnlyOp(op string) bool {
 	return op == "read" || op == "getattr" || op == "execute"
 }
 
+func matchGlob(pat, s string) bool {
+	var b strings.Builder
+	b.WriteByte('^')
+	for i := 0; i < len(pat); i++ {
+		if strings.HasPrefix(pat[i:], "/**/") {
+			b.WriteString(`(?:/|/.+/)`)
+			i += 3
+			continue
+		}
+		if strings.HasPrefix(pat[i:], "**") {
+			b.WriteString(`.*`)
+			i++
+			continue
+		}
+		switch pat[i] {
+		case '*':
+			b.WriteString(`[^/]*`)
+		case '?':
+			b.WriteString(`[^/]`)
+		default:
+			b.WriteString(regexp.QuoteMeta(pat[i : i+1]))
+		}
+	}
+	b.WriteByte('$')
+	re, err := regexp.Compile(b.String())
+	if err != nil {
+		return false
+	}
+	return re.MatchString(s)
+}
+
 func matchSimple(rulePath, target string) bool {
 	if strings.ContainsAny(rulePath, "*?") {
-		ok, _ := filepath.Match(rulePath, target)
-		if ok {
-			return true
+		for _, suf := range []string{"/**/*", "/**/", "/**", "/*"} {
+			if strings.HasSuffix(rulePath, suf) {
+				base := strings.TrimSuffix(rulePath, suf)
+				if !strings.ContainsAny(base, "*?") {
+					c := strings.TrimSuffix(base, "/")
+					return target == c || strings.HasPrefix(target, c+"/")
+				}
+				return matchGlob(base, strings.TrimSuffix(target, "/")) || matchGlob(base+"/**", target)
+			}
 		}
-		if strings.HasSuffix(rulePath, "/*") {
-			base := strings.TrimSuffix(rulePath, "/*")
-			return target == base || strings.HasPrefix(target, base+"/")
-		}
-		return false
+		return matchGlob(rulePath, target) || (strings.HasSuffix(target, "/") && matchGlob(rulePath, strings.TrimSuffix(target, "/")))
 	}
 	c := strings.TrimSuffix(filepath.Clean(rulePath), "/")
 	return target == c || strings.HasPrefix(target, c+"/")
@@ -436,9 +470,11 @@ func (d *daemon) applyDecision(dec Decision) error {
 		lr.rw = rw
 	}
 
+	var persistErr error
 	if ruleLine != "" {
 		if err := config.AppendRule(targetFile, ruleLine, int(d.uid), int(d.gid)); err != nil {
 			log.Printf("ndi-daemon: persist rule %q to %s: %v", ruleLine, targetFile, err)
+			persistErr = err
 		} else {
 			// Reload in-memory store immediately so storeAllows covers follow-up
 			// misses right away, then push the kernel TOMOYO diff asynchronously
@@ -472,6 +508,9 @@ func (d *daemon) applyDecision(dec Decision) error {
 	d.mu.Unlock()
 
 	pq.result <- true
+	if persistErr != nil {
+		return fmt.Errorf("allowed once, but failed to persist rule: %w", persistErr)
+	}
 	return nil
 }
 

@@ -238,15 +238,28 @@ func ExpandPathPatterns(raw string) []string {
 		}
 	}
 	pat := b.String()
-	// If pattern ends with /*, also match nested files/dirs so /dir/* works intuitively.
-	if strings.HasSuffix(pat, `/\*`) {
-		base := strings.TrimSuffix(pat, `/\*`)
+	// Recursive trailing globs (/**, /**/, /**/*, /*) expand to cover the directory
+	// itself plus direct children and arbitrarily nested files/dirs in TOMOYO syntax.
+	for _, suf := range []string{`/\{\*\}/\*`, `/\{\*\}/`, `/\{\*\}`, `/\*`} {
+		if strings.HasSuffix(pat, suf) {
+			base := strings.TrimSuffix(pat, suf)
+			if base == "" {
+				return []string{"/", `/\*`, `/\*/`, `/\{\*\}/\*`, `/\{\*\}/\*/`}
+			}
+			return []string{
+				base,
+				base + "/",
+				base + `/\*`,
+				base + `/\*/`,
+				base + `/\{\*\}/\*`,
+				base + `/\{\*\}/\*/`,
+			}
+		}
+	}
+	if strings.Contains(pat, `/\{\*\}/`) {
 		return []string{
-			base + "/",
+			strings.ReplaceAll(pat, `/\{\*\}/`, "/"),
 			pat,
-			pat + "/",
-			base + `/\{\*\}/\*`,
-			base + `/\{\*\}/\*/`,
 		}
 	}
 	return []string{pat}

@@ -60,6 +60,16 @@ func TestExpandPathPatterns(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v want %v", got, want)
 	}
+	for _, pat := range []string{"/nonexistent/dir/*", "/nonexistent/dir/**", "/nonexistent/dir/**/", "/nonexistent/dir/**/*"} {
+		if g := ExpandPathPatterns(pat); !reflect.DeepEqual(g, want) {
+			t.Fatalf("ExpandPathPatterns(%q) = %v, want %v", pat, g, want)
+		}
+	}
+	mid := ExpandPathPatterns("/a/**/b.txt")
+	wantMid := []string{"/a/b.txt", `/a/\{\*\}/b.txt`}
+	if !reflect.DeepEqual(mid, wantMid) {
+		t.Fatalf("ExpandPathPatterns(/a/**/b.txt) = %v, want %v", mid, wantMid)
+	}
 }
 
 func TestCompileIsolationAndDefaults(t *testing.T) {

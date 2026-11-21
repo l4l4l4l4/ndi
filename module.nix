@@ -153,7 +153,7 @@ let
 
     ${lib.concatMapStringsSep "\n" (target: ''
       mkdir -p "$out/etc/systemd/system/${target}.service.d"
-      cat > "$out/etc/systemd/system/${target}.service.d/05-ndi-exempt.conf" <<'EOF'
+      cat > "$out/etc/systemd/system/${target}.service.d/20-ndi-exempt.conf" <<'EOF'
       ${renderSystemdDropin exemptResetAttrs}EOF
     '') allExemptTargets}
 
@@ -295,7 +295,7 @@ in
           "initrd-"
           "plymouth-"
         ];
-        description = "Systemd dash-separated prefixes and templates exempted from wildcard hardening via <prefix>.service.d/zz-ndi-exempt.conf.";
+        description = "Systemd dash-separated prefixes and templates exempted from wildcard hardening via <prefix>.service.d/20-ndi-exempt.conf.";
       };
 
       exemptServices = mkOption {
