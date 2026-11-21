@@ -62,9 +62,11 @@ type daemon struct {
 	appDefaults     string
 	syncer          *tomoyo.Syncer
 
-	syncMu sync.Mutex
-	store  config.Store
-	defs   tomoyo.Defaults
+	syncMu  sync.Mutex    // serializes kernel TOMOYO Sync calls
+	storeMu sync.RWMutex  // protects in-memory store & defs (never held during I/O)
+	store   config.Store
+	defs    tomoyo.Defaults
+	syncCh  chan struct{} // buffered(1), coalesces async kernel sync requests
 
 	mu      sync.Mutex
 	pending map[string]*pendingQuery
@@ -99,9 +101,31 @@ func (d *daemon) syncPolicy() error {
 	if err := d.syncer.Sync(st, defs); err != nil {
 		return err
 	}
+	d.storeMu.Lock()
 	d.store = st
 	d.defs = defs
+	d.storeMu.Unlock()
 	return nil
+}
+
+func (d *daemon) triggerAsyncSync() {
+	select {
+	case d.syncCh <- struct{}{}:
+	default:
+	}
+}
+
+func (d *daemon) runAsyncSyncer(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-d.syncCh:
+			if err := d.syncPolicy(); err != nil {
+				log.Printf("ndi-daemon: sync after grant: %v", err)
+			}
+		}
+	}
 }
 
 func (d *daemon) wakeWaiters() {
@@ -116,7 +140,7 @@ func (d *daemon) wakeWaiters() {
 // before their per-program TOMOYO subdomain existed, while staying strictly
 // in sync with edits/removals in ~/.config/ndi.
 func (d *daemon) storeAllows(kind, name, prog string, q tomoyo.Request) bool {
-	d.syncMu.Lock()
+	d.storeMu.RLock()
 	var pol config.Policy
 	switch kind {
 	case "app":
@@ -133,10 +157,10 @@ func (d *daemon) storeAllows(kind, name, prog string, q tomoyo.Request) bool {
 			}
 		}
 	default:
-		d.syncMu.Unlock()
+		d.storeMu.RUnlock()
 		return false
 	}
-	d.syncMu.Unlock()
+	d.storeMu.RUnlock()
 
 	if q.Type == "network" && len(q.Args) > 0 {
 		if q.Args[0] == "inet" {
@@ -387,15 +411,11 @@ func (d *daemon) applyDecision(dec Decision) error {
 			// misses right away, then push the kernel TOMOYO diff asynchronously
 			// so /decide never times out under heavy I/O or watchConfig contention.
 			if st, err := config.LoadStore(d.configDir, d.home, d.projectsDir); err == nil {
-				d.syncMu.Lock()
+				d.storeMu.Lock()
 				d.store = st
-				d.syncMu.Unlock()
+				d.storeMu.Unlock()
 			}
-			go func() {
-				if err := d.syncPolicy(); err != nil {
-					log.Printf("ndi-daemon: sync after grant: %v", err)
-				}
-			}()
+			d.triggerAsyncSync()
 		}
 	}
 
@@ -512,11 +532,11 @@ func (d *daemon) handler() http.Handler {
 		if b, err := os.ReadFile(tomoyo.BaseDir + "/version"); err == nil {
 			ver = strings.TrimSpace(string(b))
 		}
-		d.syncMu.Lock()
+		d.storeMu.RLock()
 		apps := config.SortedKeys(d.store.Apps)
 		progs := config.SortedKeys(d.store.Programs)
 		projs := config.SortedKeys(d.store.Projects)
-		d.syncMu.Unlock()
+		d.storeMu.RUnlock()
 		d.mu.Lock()
 		nPending := len(d.pending)
 		d.mu.Unlock()
@@ -611,6 +631,7 @@ func main() {
 		projectDefaults: *projDef,
 		appDefaults:     *appDef,
 		syncer:          tomoyo.NewSyncer(uint32(*uid), *home),
+		syncCh:          make(chan struct{}, 1),
 		pending:         make(map[string]*pendingQuery),
 		notify:          make(chan struct{}),
 	}
@@ -664,6 +685,7 @@ func main() {
 			log.Printf("ndi-daemon: http server: %v", err)
 		}
 	}()
+	go d.runAsyncSyncer(ctx)
 	go d.watchConfig(ctx)
 
 	log.Printf("ndi-daemon: active (config=%s, socket=%s)", d.configDir, *sockPath)
