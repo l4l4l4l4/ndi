@@ -375,6 +375,7 @@ in
             "~/.config/gtk-4.0"
             "~/.config/qt5ct"
             "~/.config/qt6ct"
+            "~/.config/Kvantum"
             "~/.local/share/fonts"
             "~/.local/share/icons"
             "~/.icons"
