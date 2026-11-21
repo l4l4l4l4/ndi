@@ -792,13 +792,22 @@ func cmdProject(cfg envCfg, args []string) int {
 		_ = os.Remove(link)
 		_ = os.Symlink(filepath.Join(hostRT, wd), link)
 	}
-	for _, name := range []string{"pipewire-0", "pulse"} {
-		src := filepath.Join(hostRT, name)
-		if _, err := os.Stat(src); err == nil {
-			link := filepath.Join(projRT, name)
-			_ = os.Remove(link)
-			_ = os.Symlink(src, link)
+	if src := filepath.Join(hostRT, "pipewire-0"); func() bool { _, err := os.Stat(src); return err == nil }() {
+		link := filepath.Join(projRT, "pipewire-0")
+		_ = os.Remove(link)
+		_ = os.Symlink(src, link)
+	}
+	// libpulse calls pa_make_secure_dir(XDG_RUNTIME_DIR/pulse) with O_NOFOLLOW,
+	// so pulse itself must be a real 0700 dir with only its native socket symlinked.
+	if src := filepath.Join(hostRT, "pulse", "native"); func() bool { _, err := os.Stat(src); return err == nil }() {
+		pulseDir := filepath.Join(projRT, "pulse")
+		if fi, err := os.Lstat(pulseDir); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			_ = os.Remove(pulseDir)
 		}
+		_ = os.MkdirAll(pulseDir, 0700)
+		link := filepath.Join(pulseDir, "native")
+		_ = os.Remove(link)
+		_ = os.Symlink(src, link)
 	}
 
 	env := stripWrapperPath(os.Environ())
