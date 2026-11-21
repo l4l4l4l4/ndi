@@ -341,6 +341,97 @@ func startWaySecure(app, outSock string) (*exec.Cmd, error) {
 	return nil, errors.New("way-secure socket timeout")
 }
 
+// isProtectedSandboxRoot returns true for mount roots managed by ndi's base
+// bwrap setup (--dev /dev, --proc /proc, --tmpfs /run, --tmpfs /tmp, etc.).
+// Overwriting them with --bind/--ro-bind destroys private tmpfs/devpts mounts
+// or applies MS_NODEV over /dev (breaking /dev/null, /dev/dri, etc.).
+func isProtectedSandboxRoot(p, home, runUser string) bool {
+	switch p {
+	case "", "/", home, "/dev", "/proc", "/run", "/run/user", runUser, "/tmp":
+		return true
+	}
+	return false
+}
+
+// isManagedDevPath returns true for standard device nodes and virtual subtrees
+// already provisioned by bwrap's --dev /dev and --tmpfs /dev/shm.
+func isManagedDevPath(p string) bool {
+	switch p {
+	case "/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom",
+		"/dev/tty", "/dev/ptmx", "/dev/pts", "/dev/shm",
+		"/dev/fd", "/dev/stdin", "/dev/stdout", "/dev/stderr":
+		return true
+	}
+	return strings.HasPrefix(p, "/dev/pts/")
+}
+
+func appendPolicyBinds(bargs []string, pol config.Policy, home, runUser string) []string {
+	bound := map[string]bool{}
+	bindOne := func(p, flag string) {
+		p = filepath.Clean(p)
+		if !filepath.IsAbs(p) || isProtectedSandboxRoot(p, home, runUser) || isManagedDevPath(p) {
+			return
+		}
+		if _, err := os.Stat(p); err != nil {
+			return
+		}
+		// Avoid "bwrap: Can't mount on symlink destination" (e.g. /dev/log -> /run/systemd/journal/dev-log).
+		// Keep Nix store symlinks (e.g. HM-managed configs) at their original path.
+		if fi, err := os.Lstat(p); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			if real, err := filepath.EvalSymlinks(p); err == nil && !strings.HasPrefix(real, "/nix/") {
+				p = real
+			}
+		}
+		if isProtectedSandboxRoot(p, home, runUser) || isManagedDevPath(p) {
+			return
+		}
+		// Device nodes cannot be opened on MS_NODEV mounts (--bind / --ro-bind).
+		// Use --dev-bind for paths under /dev/ and let TOMOYO enforce RO vs RW.
+		if strings.HasPrefix(p, "/dev/") {
+			flag = "--dev-bind"
+		}
+		key := flag + ":" + p
+		if bound[key] {
+			return
+		}
+		bound[key] = true
+		bargs = append(bargs, flag, p, p)
+	}
+	bindPattern := func(raw, flag string) {
+		if strings.ContainsAny(raw, "*?") {
+			anc := raw
+			for strings.ContainsAny(anc, "*?") && anc != "/" {
+				anc = filepath.Dir(anc)
+			}
+			if isProtectedSandboxRoot(anc, home, runUser) {
+				base := filepath.Base(raw)
+				if base == "*" || base == "**" {
+					return
+				}
+				if matches, err := filepath.Glob(raw); err == nil {
+					for _, m := range matches {
+						bindOne(m, flag)
+					}
+				}
+				return
+			}
+			bindOne(anc, flag)
+			return
+		}
+		bindOne(raw, flag)
+	}
+	for _, p := range pol.RO {
+		bindPattern(p, "--ro-bind")
+	}
+	for _, p := range pol.RW {
+		bindPattern(p, "--bind")
+	}
+	for _, u := range pol.Unix {
+		bindPattern(u, "--bind")
+	}
+	return bargs
+}
+
 func cmdApp(cfg envCfg, args []string) int {
 	if len(args) < 1 {
 		fmt.Fprintln(os.Stderr, "usage: ndi app <name> [-- command [args...]]")
@@ -617,44 +708,7 @@ func cmdApp(cfg envCfg, args []string) int {
 	}
 
 	// Bind declared ro / rw / unix paths.
-	bound := map[string]bool{}
-	bindPath := func(raw, flag string) {
-		p := raw
-		if strings.ContainsAny(p, "*?") {
-			// Bind the longest static ancestor directory so TOMOYO filters the glob inside.
-			for strings.ContainsAny(p, "*?") && p != "/" {
-				p = filepath.Dir(p)
-			}
-		}
-		if p == "/" || p == "" || p == cfg.home || !filepath.IsAbs(p) {
-			return
-		}
-		if _, err := os.Stat(p); err != nil {
-			return
-		}
-		// Avoid "bwrap: Can't mount on symlink destination" (e.g. /dev/log -> /run/systemd/journal/dev-log
-		// when /dev is also bound). Keep Nix store symlinks (e.g. HM-managed configs) at their original path.
-		if fi, err := os.Lstat(p); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-			if real, err := filepath.EvalSymlinks(p); err == nil && !strings.HasPrefix(real, "/nix/") {
-				p = real
-			}
-		}
-		key := flag + ":" + p
-		if bound[key] {
-			return
-		}
-		bound[key] = true
-		bargs = append(bargs, flag, p, p)
-	}
-	for _, p := range pol.RO {
-		bindPath(p, "--ro-bind")
-	}
-	for _, p := range pol.RW {
-		bindPath(p, "--bind")
-	}
-	for _, u := range pol.Unix {
-		bindPath(u, "--bind")
-	}
+	bargs = appendPolicyBinds(bargs, pol, cfg.home, runUser)
 
 	bargs = append(bargs, "--chdir", appHome, "--", texecBin, "3", tomoyo.AppDomain(app), "--")
 	bargs = append(bargs, cmdArgs...)
