@@ -255,6 +255,25 @@ in
       description = "Global per-program Nix policies rendered to /etc/ndi/defaults/programs/<name> and applied across all projects.";
     };
 
+    appHooks = mkOption {
+      type = types.attrsOf (types.submodule {
+        options = {
+          preStart = mkOption {
+            type = types.nullOr (types.either types.path types.package);
+            default = null;
+            description = "Executable run on the host before launching the app sandbox (receives NDI_APP, NDI_APP_HOME, NDI_HOOK_PHASE and phase arg).";
+          };
+          postStop = mkOption {
+            type = types.nullOr (types.either types.path types.package);
+            default = null;
+            description = "Executable run on the host after the app sandbox exits (receives NDI_APP, NDI_APP_HOME, NDI_HOOK_PHASE and phase arg).";
+          };
+        };
+      });
+      default = { };
+      description = "Host-side lifecycle hooks installed to /etc/ndi/hooks/<app>/{pre-start,post-stop}.";
+    };
+
     hardenServices = {
       enable = mkOption {
         type = types.bool;
@@ -498,6 +517,7 @@ in
       NDI_PROJECTS_DIR = projectsDir;
       NDI_PROJECT_DEFAULTS = "/etc/ndi/defaults/project";
       NDI_APP_DEFAULTS = "/etc/ndi/defaults/app";
+      NDI_HOOKS_DIR = "/etc/ndi/hooks";
     };
 
     system.systemBuilderCommands = mkIf cfg.autoWrapGuiApps ''
@@ -516,7 +536,15 @@ in
       ) cfg.programs
       // lib.mapAttrs' (name: text:
         lib.nameValuePair "ndi/seeds/${name}" { inherit text; }
-      ) cfg.seedApps;
+      ) cfg.seedApps
+      // lib.concatMapAttrs (name: hooks:
+        lib.optionalAttrs (hooks.preStart != null) {
+          "ndi/hooks/${name}/pre-start".source = hooks.preStart;
+        }
+        // lib.optionalAttrs (hooks.postStop != null) {
+          "ndi/hooks/${name}/post-stop".source = hooks.postStop;
+        }
+      ) cfg.appHooks;
 
     systemd.packages = lib.optional cfg.hardenServices.enable systemdHardeningPkg;
 

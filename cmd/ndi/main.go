@@ -40,6 +40,7 @@ type envCfg struct {
 	projectsDir     string
 	projectDefaults string
 	appDefaults     string
+	hooksDir        string
 	socket          string
 }
 
@@ -61,6 +62,10 @@ func loadEnv() envCfg {
 	if appDef == "" {
 		appDef = "/etc/ndi/defaults/app"
 	}
+	hooksDir := os.Getenv("NDI_HOOKS_DIR")
+	if hooksDir == "" {
+		hooksDir = "/etc/ndi/hooks"
+	}
 	sock := os.Getenv("NDI_SOCKET")
 	if sock == "" {
 		sock = defaultSocket
@@ -72,6 +77,7 @@ func loadEnv() envCfg {
 		projectsDir:     projDir,
 		projectDefaults: projDef,
 		appDefaults:     appDef,
+		hooksDir:        hooksDir,
 		socket:          sock,
 	}
 }
@@ -432,6 +438,28 @@ func appendPolicyBinds(bargs []string, pol config.Policy, home, runUser string) 
 	return bargs
 }
 
+func runAppHook(cfg envCfg, app, appHome, phase string) {
+	if cfg.hooksDir == "" {
+		return
+	}
+	hook := filepath.Join(cfg.hooksDir, app, phase)
+	st, err := os.Stat(hook)
+	if err != nil || st.IsDir() || st.Mode()&0111 == 0 {
+		return
+	}
+	cmd := exec.Command(hook, phase)
+	env := stripWrapperPath(os.Environ())
+	env = setEnv(env, "HOME", cfg.home)
+	env = setEnv(env, "NDI_APP", app)
+	env = setEnv(env, "NDI_APP_HOME", appHome)
+	env = setEnv(env, "NDI_HOOK_PHASE", phase)
+	cmd.Env = env
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "ndi: hook %s/%s: %v\n", app, phase, err)
+	}
+}
+
 func cmdApp(cfg envCfg, args []string) int {
 	if len(args) < 1 {
 		fmt.Fprintln(os.Stderr, "usage: ndi app <name> [-- command [args...]]")
@@ -484,6 +512,9 @@ func cmdApp(cfg envCfg, args []string) int {
 		notifyError(fmt.Sprintf("ndi: mkdir %s: %v", appHome, err))
 		return 1
 	}
+
+	runAppHook(cfg, app, appHome, "pre-start")
+	defer runAppHook(cfg, app, appHome, "post-stop")
 
 	rt := os.Getenv("XDG_RUNTIME_DIR")
 	if rt == "" {
