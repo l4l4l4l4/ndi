@@ -59,7 +59,15 @@ func ProjectProgDomain(project, prog string) string {
 // that spawns arbitrary user programs. Giving such binaries a keep_domain
 // /prog/<prog> subdomain traps every child process inside /prog/<prog> and
 // blocks per-program transitions (e.g. /prog/agy, /prog/nvim).
-func IsSessionShell(prog string) bool {
+func IsSessionShell(prog string, configured []string) bool {
+	if len(configured) > 0 {
+		for _, s := range configured {
+			if s == prog {
+				return true
+			}
+		}
+		return false
+	}
 	switch prog {
 	case "tmux", "zsh", "bash", "sh", "dash", "fish", "nu", "env":
 		return true
@@ -167,6 +175,26 @@ func ExpandPathPatterns(raw string) []string {
 		}
 		return []string{b.String()}
 	}
+	// Pass through TOMOYO virtual-fs patterns (e.g. proc:/$/oom_score_adj -> proc:/\$/oom_score_adj).
+	if strings.HasPrefix(raw, "proc:/") || strings.HasPrefix(raw, "sys:/") {
+		var b strings.Builder
+		for i := 0; i < len(raw); i++ {
+			switch raw[i] {
+			case '$':
+				b.WriteString(`\$`)
+			case '*':
+				if i+1 < len(raw) && raw[i+1] == '*' {
+					b.WriteString(`\{\*\}`)
+					i++
+				} else {
+					b.WriteString(`\*`)
+				}
+			default:
+				b.WriteByte(raw[i])
+			}
+		}
+		return []string{b.String()}
+	}
 	if !strings.ContainsAny(raw, "*?") {
 		clean := strings.TrimSuffix(filepath.Clean(raw), "/")
 		if clean == "" {
@@ -231,8 +259,10 @@ func groupTag(kind, key string) string {
 
 // Defaults holds Nix-configured baseline policies merged into every app/project.
 type Defaults struct {
-	App     config.Policy
-	Project config.Policy
+	Base     config.Policy
+	App      config.Policy
+	Project  config.Policy
+	Programs map[string]config.Policy
 }
 
 // Syncer maintains the exact set of exception & domain lines pushed into the
@@ -291,23 +321,20 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 	// NOTE: Never expand "/" recursively — only allow literal "/" so
 	// readdir("/") works without exposing /home or other user directories.
 	addExcept("path_group NDI_BASE_RO /")
-	baseRO := []string{
-		"/nix/store",
-		"/etc",
-		"/proc",
-		"/sys",
-		"/run/current-system",
-		"/run/wrappers",
-		"/run/opengl-driver",
-		"/run/opengl-driver-32",
-		"/run/systemd/resolve",
-		"/run/udev",
-		"/bin",
-		"/usr",
-		"/lib",
-		"/lib64",
+	baseRO := defs.Base.RO
+	if len(baseRO) == 0 {
+		baseRO = []string{
+			"/nix/store", "/etc", "/proc", "/sys",
+			"/run/current-system", "/run/wrappers",
+			"/run/opengl-driver", "/run/opengl-driver-32",
+			"/run/systemd/resolve", "/run/udev",
+			"/bin", "/usr", "/lib", "/lib64",
+		}
 	}
 	for _, p := range baseRO {
+		if p == "/" {
+			continue
+		}
 		for _, pat := range ExpandPathPatterns(p) {
 			addExcept("path_group NDI_BASE_RO " + pat)
 		}
@@ -318,48 +345,35 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 	} {
 		addExcept("path_group NDI_BASE_RO " + pat)
 	}
-	// Process-inherent virtual kernel objects and standard devices.
-	baseRW := []string{
-		"/dev/null",
-		"/dev/zero",
-		"/dev/full",
-		"/dev/random",
-		"/dev/urandom",
-		"/dev/tty",
-		"/dev/ptmx",
-		`/dev/pts/\*`,
-		`devpts:/\*`,
-		`devpts:/ptmx`,
-		`/dev/shm/\*`,
-		`pipe:[\*]`,
-		`socket:[\*]`,
-		`anon_inode:[\*]`,
-		`/memfd:\*`,
-		`memfd:\*`,
-		`/memfd:/\*`,
-		`memfd:/\*`,
-		`/memfd:/\{\*\}/\*`,
-		`memfd:/\{\*\}/\*`,
-		`proc:/self/\*`,
-		`proc:/self/\*/`,
-		`proc:/self/\{\*\}/\*`,
-		`proc:/self/\{\*\}/\*/`,
-		`proc:/thread-self/\*`,
-		`proc:/thread-self/\*/`,
-		`proc:/thread-self/\{\*\}/\*`,
-		`proc:/thread-self/\{\*\}/\*/`,
-		// User-namespace setup (bwrap/sandboxed helpers) and per-child OOM/comm knobs;
-		// the kernel itself restricts these to owned/newly-created child processes.
-		`proc:/\$/uid_map`,
-		`proc:/\$/gid_map`,
-		`proc:/\$/setgroups`,
-		`proc:/\$/oom_score_adj`,
-		`proc:/\$/oom_adj`,
-		`proc:/\$/clear_refs`,
-		`proc:/\$/task/\$/comm`,
-	}
-	for _, pat := range baseRW {
+	// Process-inherent virtual kernel objects + configured base RW devices/proc knobs.
+	for _, pat := range []string{
+		`devpts:/\*`, `devpts:/ptmx`,
+		`pipe:[\*]`, `socket:[\*]`, `anon_inode:[\*]`,
+		`/memfd:\*`, `memfd:\*`, `/memfd:/\*`, `memfd:/\*`,
+		`/memfd:/\{\*\}/\*`, `memfd:/\{\*\}/\*`,
+		`proc:/self/\*`, `proc:/self/\*/`, `proc:/self/\{\*\}/\*`, `proc:/self/\{\*\}/\*/`,
+		`proc:/thread-self/\*`, `proc:/thread-self/\*/`, `proc:/thread-self/\{\*\}/\*`, `proc:/thread-self/\{\*\}/\*/`,
+	} {
 		addExcept("path_group NDI_BASE_RW " + pat)
+	}
+	baseRW := defs.Base.RW
+	if len(baseRW) == 0 {
+		baseRW = []string{
+			"/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom",
+			"/dev/tty", "/dev/ptmx", "/dev/pts/*", "/dev/shm/*",
+			"proc:/$/uid_map", "proc:/$/gid_map", "proc:/$/setgroups",
+			"proc:/$/oom_score_adj", "proc:/$/oom_adj", "proc:/$/clear_refs",
+			"proc:/$/task/$/comm",
+		}
+	}
+	for _, p := range baseRW {
+		for _, pat := range ExpandPathPatterns(p) {
+			addExcept("path_group NDI_BASE_RW " + pat)
+		}
+	}
+	baseUnix := defs.Base.Unix
+	if len(baseUnix) == 0 {
+		baseUnix = []string{"/var/run/nscd/socket", "/run/nscd/socket"}
 	}
 
 	// Helper to emit file/network rules for a single domain.
@@ -370,9 +384,12 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 		addDom(dom, "file create/mkdir/mkfifo/mksock @NDI_BASE_RW 0-07777")
 		addDom(dom, "file chmod @NDI_BASE_RW 0-07777")
 		addDom(dom, "file link/rename @NDI_BASE_RW @NDI_BASE_RW")
-		// glibc NSS on NixOS probes nscd for getpwuid/hostname/getaddrinfo.
-		addDom(dom, "network unix stream connect /var/run/nscd/socket")
-		addDom(dom, "network unix stream connect /run/nscd/socket")
+		for _, u := range baseUnix {
+			for _, pat := range ExpandPathPatterns(u) {
+				addDom(dom, "network unix stream connect "+pat)
+				addDom(dom, "network unix dgram send "+pat)
+			}
+		}
 
 		if isApp {
 			// GUI apps run inside bwrap with private /tmp, private /dev/shm,
@@ -456,6 +473,11 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 			addDom(dom, "network inet dgram bind/send 0.0.0.0-255.255.255.255 0-65535")
 			addDom(dom, "network inet stream bind/listen/connect ::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff 0-65535")
 			addDom(dom, "network inet dgram bind/send ::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff 0-65535")
+		} else if p.Localhost {
+			addDom(dom, "network inet stream bind/listen/connect 127.0.0.1 0-65535")
+			addDom(dom, "network inet dgram bind/send 127.0.0.1 0-65535")
+			addDom(dom, "network inet stream bind/listen/connect ::1 0-65535")
+			addDom(dom, "network inet dgram bind/send ::1 0-65535")
 		}
 	}
 
@@ -487,17 +509,21 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 		}
 		extraUnix := []string{projTmp + "/*", projState + "/*"}
 
-		progSet := make(map[string]bool, len(proj.Programs)+len(st.Programs))
-		for prog := range proj.Programs {
+		progSet := make(map[string]bool, len(proj.Programs)+len(st.Programs)+len(defs.Programs))
+		for prog := range defs.Programs {
 			progSet[prog] = true
 		}
 		for prog := range st.Programs {
 			progSet[prog] = true
 		}
+		for prog := range proj.Programs {
+			progSet[prog] = true
+		}
 		// Fold any legacy tmux/shell program rules into the project base domain
 		// instead of creating a /prog/<shell> subdomain that would trap all children.
 		for _, prog := range config.SortedKeys(progSet) {
-			if IsSessionShell(prog) {
+			if IsSessionShell(prog, defs.Base.SessionShells) {
+				base = config.Merge(base, defs.Programs[prog])
 				base = config.Merge(base, st.Programs[prog])
 				base = config.Merge(base, proj.Programs[prog])
 			}
@@ -506,10 +532,11 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 		emitDomain(dom, "proj/"+name, base, nil, extraRW, extraUnix, false)
 
 		for _, prog := range config.SortedKeys(progSet) {
-			if IsSessionShell(prog) {
+			if IsSessionShell(prog, defs.Base.SessionShells) {
 				continue
 			}
-			merged := config.Merge(base, st.Programs[prog])
+			merged := config.Merge(base, defs.Programs[prog])
+			merged = config.Merge(merged, st.Programs[prog])
 			merged = config.Merge(merged, proj.Programs[prog])
 			progDom := ProjectProgDomain(name, prog)
 			// Map any Nix store version of <prog> (bin/, libexec/, or .<prog>-wrapped) to /prog/<prog>.

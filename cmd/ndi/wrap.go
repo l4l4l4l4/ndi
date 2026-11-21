@@ -1,0 +1,360 @@
+package main
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+type wrapPkg struct {
+	Out string `json:"out"`
+	Bin string `json:"bin"`
+}
+
+func cmdWrapGui(args []string) int {
+	fs := flag.NewFlagSet("wrap-gui", flag.ExitOnError)
+	manifestPath := fs.String("manifest", "", "JSON array of {out,bin} packages")
+	excludePath := fs.String("exclude", "", "JSON array of excluded app/stem names")
+	neverWrapPath := fs.String("never-wrap", "", "JSON array of forbidden bin shim names")
+	ndiBin := fs.String("ndi-bin", "", "absolute path to ndi binary")
+	shellBin := fs.String("shell", "/bin/sh", "runtime shell for bin shims")
+	outDir := fs.String("out", "", "output directory")
+	_ = fs.Parse(args)
+
+	if *manifestPath == "" || *ndiBin == "" || *outDir == "" {
+		fmt.Fprintln(os.Stderr, "usage: ndi wrap-gui --manifest=... --ndi-bin=... --out=... [--exclude=...] [--never-wrap=...] [--shell=...]")
+		return 2
+	}
+	if err := generateGuiWrappers(*manifestPath, *excludePath, *neverWrapPath, *ndiBin, *shellBin, *outDir); err != nil {
+		fmt.Fprintf(os.Stderr, "ndi wrap-gui: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func readJSONStrings(path string) (map[string]bool, error) {
+	out := map[string]bool{}
+	if path == "" {
+		return out, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var list []string
+	if err := json.Unmarshal(data, &list); err != nil {
+		return nil, err
+	}
+	for _, s := range list {
+		out[s] = true
+	}
+	return out, nil
+}
+
+func generateGuiWrappers(manifestPath, excludePath, neverWrapPath, ndiBin, shellBin, outDir string) error {
+	rawManifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return err
+	}
+	var manifest []wrapPkg
+	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
+		return err
+	}
+	excludes, err := readJSONStrings(excludePath)
+	if err != nil {
+		return err
+	}
+	neverWrap, err := readJSONStrings(neverWrapPath)
+	if err != nil {
+		return err
+	}
+
+	shellBins := map[string]bool{
+		"sh": true, "bash": true, "zsh": true, "dash": true,
+		"fish": true, "ash": true, "ksh": true, "csh": true, "tcsh": true,
+	}
+	skipDesktopBins := map[string]bool{
+		"xdg-open": true, "gio": true, "dbus-send": true, "dbus-launch": true,
+		"systemd-run": true, "systemctl": true, "su": true, "sudo": true,
+		"doas": true, "pkexec": true, "true": true, "false": true,
+	}
+	for k := range shellBins {
+		neverWrap[k] = true
+	}
+	for k := range skipDesktopBins {
+		neverWrap[k] = true
+	}
+
+	appsOut := filepath.Join(outDir, "share", "applications")
+	binOut := filepath.Join(outDir, "bin")
+	if err := os.MkdirAll(appsOut, 0755); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(binOut, 0755); err != nil {
+		return err
+	}
+
+	binMap := map[string]string{}
+	for _, entry := range manifest {
+		bdir := filepath.Join(entry.Bin, "bin")
+		entries, err := os.ReadDir(bdir)
+		if err != nil {
+			continue
+		}
+		for _, child := range entries {
+			if _, ok := binMap[child.Name()]; !ok {
+				binMap[child.Name()] = filepath.Join(bdir, child.Name())
+			}
+		}
+	}
+
+	resolveExec := func(cmd, pkgBin string) string {
+		if filepath.IsAbs(cmd) {
+			return cmd
+		}
+		local := filepath.Join(pkgBin, "bin", cmd)
+		if _, err := os.Stat(local); err == nil {
+			return local
+		}
+		if p, ok := binMap[cmd]; ok {
+			return p
+		}
+		return cmd
+	}
+
+	wrappedBins := map[string]bool{}
+	seenDesktop := map[string]bool{}
+
+	for _, entry := range manifest {
+		appDir := filepath.Join(entry.Out, "share", "applications")
+		entries, err := os.ReadDir(appDir)
+		if err != nil {
+			continue
+		}
+		var names []string
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".desktop") {
+				names = append(names, e.Name())
+			}
+		}
+		sort.Strings(names)
+
+		for _, name := range names {
+			if seenDesktop[name] {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join(appDir, name))
+			if err != nil {
+				continue
+			}
+			lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+			dtype, mainExec, terminal, noDisplay, hidden := parseDesktopHeader(lines)
+			if dtype != "Application" || terminal || noDisplay || hidden || mainExec == "" {
+				continue
+			}
+			cmd, _ := extractDesktopCmd(mainExec)
+			if cmd == "" {
+				continue
+			}
+			binName := filepath.Base(cmd)
+			if skipDesktopBins[binName] {
+				continue
+			}
+			stem := strings.TrimSuffix(name, ".desktop")
+			appName := safeWrapName(binName)
+			if shellBins[binName] {
+				appName = safeWrapName(stem)
+			}
+			if excludes[binName] || excludes[stem] || excludes[appName] {
+				continue
+			}
+
+			seenDesktop[name] = true
+			var outLines []string
+			for _, line := range lines {
+				switch {
+				case strings.HasPrefix(line, "Exec="):
+					val := strings.TrimPrefix(line, "Exec=")
+					outLines = append(outLines, "Exec="+rewriteDesktopExec(val, appName, ndiBin, entry.Bin, resolveExec))
+				case strings.HasPrefix(line, "TryExec="), strings.HasPrefix(line, "DBusActivatable="):
+					continue
+				default:
+					outLines = append(outLines, line)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(appsOut, name), []byte(strings.Join(outLines, "\n")), 0644); err != nil {
+				return err
+			}
+
+			realBin := resolveExec(cmd, entry.Bin)
+			if !neverWrap[binName] && !wrappedBins[binName] && filepath.IsAbs(realBin) && !strings.Contains(binName, "/") {
+				wrappedBins[binName] = true
+				shim := fmt.Sprintf("#!%s\nif [ -n \"${NDI_SCOPE:-}\" ]; then exec %s \"$@\"; fi\nexec %s app %s -- %s \"$@\"\n",
+					shellBin, shQuote(realBin), shQuote(ndiBin), shQuote(appName), shQuote(realBin))
+				if err := os.WriteFile(filepath.Join(binOut, binName), []byte(shim), 0755); err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	// Hard safety assertion: never allow shells or plumbing shims into ndi/bin.
+	binEntries, _ := os.ReadDir(binOut)
+	for _, e := range binEntries {
+		if neverWrap[e.Name()] {
+			return fmt.Errorf("refused forbidden bin shim: %s", e.Name())
+		}
+	}
+	return nil
+}
+
+func parseDesktopHeader(lines []string) (dtype, mainExec string, terminal, noDisplay, hidden bool) {
+	inMain := false
+	for _, raw := range lines {
+		s := strings.TrimSpace(raw)
+		if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+			inMain = (s == "[Desktop Entry]")
+			continue
+		}
+		if !inMain || strings.HasPrefix(s, "#") {
+			continue
+		}
+		k, v, ok := strings.Cut(raw, "=")
+		if !ok {
+			continue
+		}
+		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+		switch k {
+		case "Type":
+			dtype = v
+		case "Terminal":
+			terminal = strings.EqualFold(v, "true")
+		case "NoDisplay":
+			noDisplay = strings.EqualFold(v, "true")
+		case "Hidden":
+			hidden = strings.EqualFold(v, "true")
+		case "Exec":
+			if mainExec == "" {
+				mainExec = v
+			}
+		}
+	}
+	return
+}
+
+func splitExecTokens(s string) []string {
+	var out []string
+	var cur strings.Builder
+	var quote byte
+	esc := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if esc {
+			cur.WriteByte(c)
+			esc = false
+			continue
+		}
+		if c == '\\' && quote != '\'' {
+			esc = true
+			continue
+		}
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			} else {
+				cur.WriteByte(c)
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			continue
+		}
+		if c == ' ' || c == '\t' {
+			if cur.Len() > 0 {
+				out = append(out, cur.String())
+				cur.Reset()
+			}
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	if cur.Len() > 0 {
+		out = append(out, cur.String())
+	}
+	return out
+}
+
+func extractDesktopCmd(execVal string) (string, []string) {
+	toks := splitExecTokens(execVal)
+	idx := 0
+	if idx < len(toks) && filepath.Base(toks[idx]) == "env" {
+		idx++
+		for idx < len(toks) && (strings.Contains(toks[idx], "=") || strings.HasPrefix(toks[idx], "-")) {
+			idx++
+		}
+	}
+	if idx >= len(toks) {
+		return "", toks
+	}
+	return toks[idx], toks
+}
+
+func rewriteDesktopExec(val, appName, ndiBin, pkgBin string, resolve func(string, string) string) string {
+	cmd, toks := extractDesktopCmd(val)
+	if cmd == "" {
+		return val
+	}
+	resolved := resolve(cmd, pkgBin)
+	if len(toks) > 0 && toks[0] == cmd {
+		after := ""
+		if strings.HasPrefix(val, cmd) {
+			after = strings.TrimLeft(val[len(cmd):], " \t")
+		} else if len(toks) > 1 {
+			after = strings.Join(toks[1:], " ")
+		}
+		if after != "" {
+			return fmt.Sprintf("%s app %s -- %s %s", ndiBin, appName, resolved, after)
+		}
+		return fmt.Sprintf("%s app %s -- %s", ndiBin, appName, resolved)
+	}
+	if len(toks) > 0 && filepath.Base(toks[0]) == "env" {
+		idx := 1
+		for idx < len(toks) && (strings.Contains(toks[idx], "=") || strings.HasPrefix(toks[idx], "-")) {
+			idx++
+		}
+		if idx < len(toks) {
+			parts := make([]string, 0, len(toks))
+			parts = append(parts, resolve(toks[0], pkgBin))
+			parts = append(parts, toks[1:idx]...)
+			parts = append(parts, resolved)
+			parts = append(parts, toks[idx+1:]...)
+			return fmt.Sprintf("%s app %s -- %s", ndiBin, appName, strings.Join(parts, " "))
+		}
+	}
+	return fmt.Sprintf("%s app %s -- %s", ndiBin, appName, val)
+}
+
+func safeWrapName(name string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(name) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	s := strings.Trim(b.String(), "-")
+	if s == "" {
+		return "app"
+	}
+	return s
+}
+
+func shQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}

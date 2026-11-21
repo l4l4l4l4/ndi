@@ -59,8 +59,6 @@ let
     '';
   };
 
-  # Auto-wrap all GUI applications found in systemPackages and user packages
-  # without mutating those lists (zero infinite recursion, clean off-switch).
   allPkgs =
     (config.environment.systemPackages or [ ])
     ++ (config.users.users.${cfg.user}.packages or [ ]);
@@ -73,189 +71,43 @@ let
   ));
 
   excludeFile = pkgs.writeText "ndi-exclude.json" (builtins.toJSON cfg.excludeApps);
+  neverWrapFile = pkgs.writeText "ndi-never-wrap.json" (builtins.toJSON cfg.neverWrapBins);
 
-  guiWrappers = pkgs.runCommand "ndi-gui-wrappers" {
-    nativeBuildInputs = [ pkgs.python3 ];
-  } ''
-    python3 - "${pkgManifest}" "${excludeFile}" "${ndiPackage}/bin/ndi" "${pkgs.runtimeShell}" "$out" <<'PY'
-    import json, os, shlex, stat, sys
-    from pathlib import Path
-
-    manifest = json.loads(Path(sys.argv[1]).read_text())
-    excludes = set(json.loads(Path(sys.argv[2]).read_text()))
-    ndi_bin = sys.argv[3]
-    runtime_shell = sys.argv[4]
-    out_dir = Path(sys.argv[5])
-    apps_out = out_dir / "share" / "applications"
-    bin_out = out_dir / "bin"
-    apps_out.mkdir(parents=True, exist_ok=True)
-    bin_out.mkdir(parents=True, exist_ok=True)
-
-    # Generic shells, interpreters, desktop plumbing, and WM tools must NEVER
-    # get bin/ shims in /run/current-system/ndi/bin (otherwise PATH + envfs
-    # breaks /bin/sh with ELOOP or wraps session infrastructure).
-    SHELL_BINS = {"sh", "bash", "zsh", "dash", "fish", "ash", "ksh", "csh", "tcsh"}
-    SKIP_DESKTOP_BINS = {
-        "xdg-open", "gio", "dbus-send", "dbus-launch", "systemd-run",
-        "systemctl", "su", "sudo", "doas", "pkexec", "true", "false",
-    }
-    NEVER_WRAP_BINS = SHELL_BINS | SKIP_DESKTOP_BINS | {
-        "env", "python", "python3", "perl", "ruby", "node", "awk", "sed",
-        "sway", "swaybg", "swaybar", "swayidle", "swaylock", "swaymsg",
-        "Hyprland", "hyprctl", "eww", "i3status", "fuzzel", "foot",
-        "footclient", "tmux", "ndi",
-    }
-
-    # Index available package binaries for resolving bare Exec= names.
-    bin_map = {}
-    for entry in manifest:
-        bdir = Path(entry["bin"]) / "bin"
-        if bdir.is_dir():
-            for child in bdir.iterdir():
-                bin_map.setdefault(child.name, str(child))
-
-    wrapped_bins = set()
-    seen_desktop = set()
-
-    def safe_app_name(name: str) -> str:
-        out = []
-        for ch in name.lower():
-            if ch.isalnum() or ch in "._-":
-                out.append(ch)
-            else:
-                out.append("-")
-        return "".join(out).strip("-") or "app"
-
-    def parse_desktop(path: Path):
-        lines = path.read_text(errors="replace").splitlines()
-        in_main = False
-        terminal = False
-        nodisplay = False
-        hidden = False
-        dtype = ""
-        main_exec = ""
-        for raw in lines:
-            s = raw.strip()
-            if s.startswith("[") and s.endswith("]"):
-                in_main = (s == "[Desktop Entry]")
-                continue
-            if not in_main or "=" not in raw or s.startswith("#"):
-                continue
-            k, v = raw.split("=", 1)
-            k, v = k.strip(), v.strip()
-            if k == "Type":
-                dtype = v
-            elif k == "Terminal" and v.lower() == "true":
-                terminal = True
-            elif k == "NoDisplay" and v.lower() == "true":
-                nodisplay = True
-            elif k == "Hidden" and v.lower() == "true":
-                hidden = True
-            elif k == "Exec" and not main_exec:
-                main_exec = v
-        return lines, dtype, terminal, nodisplay, hidden, main_exec
-
-    def extract_cmd(exec_val: str):
-        try:
-            tokens = shlex.split(exec_val)
-        except ValueError:
-            tokens = exec_val.split()
-        idx = 0
-        # Skip leading env VAR=val prefixes
-        if idx < len(tokens) and os.path.basename(tokens[idx]) == "env":
-            idx += 1
-            while idx < len(tokens) and ("=" in tokens[idx] or tokens[idx].startswith("-")):
-                idx += 1
-        if idx >= len(tokens):
-            return None, None
-        return tokens[idx], tokens
-
-    def resolve_exec(cmd: str, pkg_bin: Path):
-        if os.path.isabs(cmd):
-            return cmd
-        local = pkg_bin / "bin" / cmd
-        if local.exists():
-            return str(local)
-        return bin_map.get(cmd, cmd)
-
-    def rewrite_exec_line(val: str, app_name: str, pkg_bin: Path) -> str:
-        cmd, tokens = extract_cmd(val)
-        if not cmd:
-            return val
-        resolved = resolve_exec(cmd, pkg_bin)
-        # Preserve desktop field codes (%u, %U, %f, %F, etc.) verbatim.
-        if tokens and tokens[0] == cmd:
-            after = val[len(cmd):].lstrip() if val.startswith(cmd) else " ".join(tokens[1:])
-            return f"{ndi_bin} app {app_name} -- {resolved}" + (f" {after}" if after else "")
-        if tokens and os.path.basename(tokens[0]) == "env":
-            # Replace bare command after `env VAR=val ...` with its resolved store path.
-            idx = 1
-            while idx < len(tokens) and ("=" in tokens[idx] or tokens[idx].startswith("-")):
-                idx += 1
-            if idx < len(tokens):
-                new_toks = [resolve_exec(tokens[0], pkg_bin)] + tokens[1:idx] + [resolved] + tokens[idx+1:]
-                return f"{ndi_bin} app {app_name} -- " + " ".join(new_toks)
-        return f"{ndi_bin} app {app_name} -- {val}"
-
-    for entry in manifest:
-        out_p = Path(entry["out"])
-        bin_p = Path(entry["bin"])
-        app_dir = out_p / "share" / "applications"
-        if not app_dir.is_dir():
-            continue
-        for desktop in sorted(app_dir.glob("*.desktop")):
-            if desktop.name in seen_desktop:
-                continue
-            stem = desktop.stem
-            lines, dtype, terminal, nodisplay, hidden, main_exec = parse_desktop(desktop)
-            if dtype != "Application" or terminal or nodisplay or hidden or not main_exec:
-                continue
-            cmd, _ = extract_cmd(main_exec)
-            if not cmd:
-                continue
-            bin_name = os.path.basename(cmd)
-            if bin_name in SKIP_DESKTOP_BINS:
-                continue
-            # If a .desktop entry invokes a shell (e.g. emacsclient.desktop -> sh -c ...),
-            # name the sandbox after the .desktop stem and never create a bin/<shell> shim.
-            app_name = safe_app_name(stem if bin_name in SHELL_BINS else bin_name)
-            if bin_name in excludes or stem in excludes or app_name in excludes:
-                continue
-
-            seen_desktop.add(desktop.name)
-            new_lines = []
-            for raw in lines:
-                if raw.startswith("Exec="):
-                    val = raw[len("Exec="):]
-                    new_lines.append("Exec=" + rewrite_exec_line(val, app_name, bin_p))
-                elif raw.startswith("TryExec=") or raw.startswith("DBusActivatable="):
-                    continue
-                else:
-                    new_lines.append(raw)
-            (apps_out / desktop.name).write_text("\n".join(new_lines) + "\n")
-
-            real_bin = resolve_exec(cmd, bin_p)
-            if (
-                bin_name not in NEVER_WRAP_BINS
-                and bin_name not in wrapped_bins
-                and os.path.isabs(real_bin)
-                and "/" not in bin_name
-            ):
-                wrapped_bins.add(bin_name)
-                shim = bin_out / bin_name
-                shim.write_text(
-                    f"#!{runtime_shell}\n"
-                    f'if [ -n "''${{NDI_SCOPE:-}}" ]; then exec {shlex.quote(real_bin)} "$@"; fi\n'
-                    f'exec {shlex.quote(ndi_bin)} app {shlex.quote(app_name)} -- {shlex.quote(real_bin)} "$@"\n'
-                )
-                shim.chmod(0o755)
-
-    # Hard safety assertion: never allow shells or plumbing shims into ndi/bin.
-    bad = sorted(NEVER_WRAP_BINS.intersection(p.name for p in bin_out.iterdir()))
-    if bad:
-        raise SystemExit(f"ndi-gui-wrappers: refused forbidden bin shims: {bad}")
-    PY
+  guiWrappers = pkgs.runCommand "ndi-gui-wrappers" { } ''
+    ${ndiPackage}/bin/ndi wrap-gui \
+      --manifest="${pkgManifest}" \
+      --exclude="${excludeFile}" \
+      --never-wrap="${neverWrapFile}" \
+      --ndi-bin="${ndiPackage}/bin/ndi" \
+      --shell="${pkgs.runtimeShell}" \
+      --out="$out"
   '';
+
+  renderPolicy = p:
+    lib.concatStringsSep "\n" (
+      lib.optional (p.gpu or false) "gpu"
+      ++ lib.optional (p.audio or false) "audio"
+      ++ lib.optional (p.internet or false) "internet"
+      ++ lib.optional (p.localhost or false) "localhost"
+      ++ map (x: "ro ${x}") (p.ro or [ ])
+      ++ map (x: "rw ${x}") (p.rw or [ ])
+      ++ map (x: "unix ${x}") (p.unix or [ ])
+      ++ map (x: "dbus talk ${x}") (p.dbusTalk or [ ])
+      ++ map (x: "dbus own ${x}") (p.dbusOwn or [ ])
+      ++ map (x: "session-shell ${x}") (p.sessionShells or [ ])
+      ++ lib.optional ((p.extraConfig or "") != "") p.extraConfig
+    ) + "\n";
+
+  programPolicySubmodule = types.submodule {
+    options = {
+      ro = mkOption { type = types.listOf types.str; default = [ ]; };
+      rw = mkOption { type = types.listOf types.str; default = [ ]; };
+      unix = mkOption { type = types.listOf types.str; default = [ ]; };
+      internet = mkOption { type = types.bool; default = false; };
+      localhost = mkOption { type = types.bool; default = false; };
+      extraConfig = mkOption { type = types.lines; default = ""; };
+    };
+  };
 in
 {
   options.services.ndi = {
@@ -307,28 +159,27 @@ in
     excludeApps = mkOption {
       type = types.listOf types.str;
       default = [
-        "foot"
-        "footclient"
-        "foot-server"
-        "org.freedesktop.Xwayland"
-        "Xwayland"
+        "foot" "footclient" "foot-server"
+        "org.freedesktop.Xwayland" "Xwayland"
         "xdg-desktop-portal-gtk"
-        "gammastep"
-        "gammastep-indicator"
-        "networkmanager_dmenu"
-        "nm-applet"
-        "nm-connection-editor"
-        "blueman-manager"
-        "blueman-adapters"
-        "nixos-manual"
-        "arandr"
-        "qt5ct"
-        "qt6ct"
-        "kvantummanager"
-        "nvidia-settings"
-        "auto-cpufreq-gtk"
+        "gammastep" "gammastep-indicator"
+        "networkmanager_dmenu" "nm-applet" "nm-connection-editor"
+        "blueman-manager" "blueman-adapters"
+        "nixos-manual" "arandr" "qt5ct" "qt6ct" "kvantummanager"
+        "nvidia-settings" "auto-cpufreq-gtk"
       ];
-      description = "GUI app names or .desktop stems to exclude from automatic ndi wrapping (session infrastructure).";
+      description = "GUI app names or .desktop stems to exclude from automatic ndi wrapping.";
+    };
+
+    neverWrapBins = mkOption {
+      type = types.listOf types.str;
+      default = [
+        "env" "python" "python3" "perl" "ruby" "node" "awk" "sed"
+        "sway" "swaybg" "swaybar" "swayidle" "swaylock" "swaymsg"
+        "Hyprland" "hyprctl" "eww" "i3status" "fuzzel" "foot"
+        "footclient" "tmux" "ndi"
+      ];
+      description = "Executable basenames that must never receive bin/ shims in /run/current-system/ndi/bin.";
     };
 
     seedApps = mkOption {
@@ -337,33 +188,55 @@ in
       description = "Optional starter plain-text policies seeded to ~/.config/ndi/apps/<name> on first launch if missing.";
     };
 
+    programs = mkOption {
+      type = types.attrsOf programPolicySubmodule;
+      default = { };
+      description = "Global per-program Nix policies rendered to /etc/ndi/defaults/programs/<name> and applied across all projects.";
+    };
+
     defaults = {
-      project = {
+      base = {
         ro = mkOption {
           type = types.listOf types.str;
-          default = [ ];
-          description = "Default read-only paths/globs granted to all CLI projects.";
+          default = [
+            "/nix/store" "/etc" "/proc" "/sys"
+            "/run/current-system" "/run/wrappers"
+            "/run/opengl-driver" "/run/opengl-driver-32"
+            "/run/systemd/resolve" "/run/udev"
+            "/bin" "/usr" "/lib" "/lib64"
+          ];
+          description = "Shared baseline read-only OS paths allowed across all ndi domains.";
         };
         rw = mkOption {
           type = types.listOf types.str;
-          default = [ "~/Downloads" "/tmp" ];
-          description = "Default read-write paths/globs granted to all CLI projects (in addition to project root and per-project tmp/state).";
+          default = [
+            "/dev/null" "/dev/zero" "/dev/full" "/dev/random" "/dev/urandom"
+            "/dev/tty" "/dev/ptmx" "/dev/pts/*" "/dev/shm/*"
+            "proc:/$/uid_map" "proc:/$/gid_map" "proc:/$/setgroups"
+            "proc:/$/oom_score_adj" "proc:/$/oom_adj" "proc:/$/clear_refs"
+            "proc:/$/task/$/comm"
+          ];
+          description = "Shared baseline read-write devices and per-child proc knobs allowed across all ndi domains.";
         };
         unix = mkOption {
           type = types.listOf types.str;
-          default = [ "/tmp/*" "@*/bus/*/*" ];
-          description = "Default unix socket paths/globs granted to all CLI projects.";
+          default = [ "/var/run/nscd/socket" "/run/nscd/socket" ];
+          description = "Shared baseline unix sockets allowed across all ndi domains.";
         };
-        internet = mkOption {
-          type = types.bool;
-          default = false;
-          description = "Whether CLI projects have internet access by default.";
+        sessionShells = mkOption {
+          type = types.listOf types.str;
+          default = [ "tmux" "zsh" "bash" "sh" "dash" "fish" "nu" "env" ];
+          description = "Session containers/shells folded into the project base domain instead of creating trapping /prog/<name> subdomains.";
         };
-        extraConfig = mkOption {
-          type = types.lines;
-          default = "";
-          description = "Extra plain-text ndi policy lines applied to all CLI projects by default.";
-        };
+      };
+
+      project = {
+        ro = mkOption { type = types.listOf types.str; default = [ ]; };
+        rw = mkOption { type = types.listOf types.str; default = [ "~/Downloads" "/tmp" ]; };
+        unix = mkOption { type = types.listOf types.str; default = [ "/tmp/*" "@*/bus/*/*" ]; };
+        internet = mkOption { type = types.bool; default = false; };
+        localhost = mkOption { type = types.bool; default = false; };
+        extraConfig = mkOption { type = types.lines; default = ""; };
       };
 
       app = {
@@ -382,69 +255,19 @@ in
             "~/.themes"
             "~/.gtkrc-2.0"
           ];
-          description = "Default read-only paths/globs granted to all sandboxed GUI apps.";
         };
-        rw = mkOption {
-          type = types.listOf types.str;
-          default = [ ];
-          description = "Default read-write paths/globs granted to all sandboxed GUI apps (in addition to isolated app home and private /tmp).";
-        };
-        unix = mkOption {
-          type = types.listOf types.str;
-          default = [ ];
-          description = "Default unix socket paths/globs granted to all sandboxed GUI apps.";
-        };
+        rw = mkOption { type = types.listOf types.str; default = [ ]; };
+        unix = mkOption { type = types.listOf types.str; default = [ ]; };
         dbusTalk = mkOption {
           type = types.listOf types.str;
-          default = [
-            "org.freedesktop.Notifications"
-            "org.freedesktop.portal.*"
-          ];
-          description = "Default D-Bus --talk names granted to all sandboxed GUI apps.";
+          default = [ "org.freedesktop.Notifications" "org.freedesktop.portal.*" ];
         };
-        dbusOwn = mkOption {
-          type = types.listOf types.str;
-          default = [ ];
-          description = "Default D-Bus --own names granted to all sandboxed GUI apps.";
-        };
-        gpu = mkOption {
-          type = types.bool;
-          default = true;
-          description = "Whether sandboxed GUI apps get GPU access by default.";
-        };
-        audio = mkOption {
-          type = types.bool;
-          default = true;
-          description = "Whether sandboxed GUI apps get audio (PipeWire/Pulse) access by default.";
-        };
-        internet = mkOption {
-          type = types.bool;
-          default = false;
-          description = "Whether sandboxed GUI apps have internet access by default.";
-        };
-        extraConfig = mkOption {
-          type = types.lines;
-          default = "";
-          description = "Extra plain-text ndi policy lines applied to all sandboxed GUI apps by default.";
-        };
-      };
-    };
-
-    hardenServices = {
-      enable = mkOption {
-        type = types.bool;
-        default = false;
-        description = "Apply safe baseline systemd hardening (ProtectHome, PrivateTmp, NoNewPrivileges, ProtectKernel*, etc.) to enabled non-core services.";
-      };
-      extraServices = mkOption {
-        type = types.listOf types.str;
-        default = [ ];
-        description = "Additional systemd service unit names (without .service) to harden with the baseline profile.";
-      };
-      excludeServices = mkOption {
-        type = types.listOf types.str;
-        default = [ ];
-        description = "Systemd service names (without .service) to skip when hardenServices.enable is true.";
+        dbusOwn = mkOption { type = types.listOf types.str; default = [ ]; };
+        gpu = mkOption { type = types.bool; default = true; };
+        audio = mkOption { type = types.bool; default = true; };
+        internet = mkOption { type = types.bool; default = false; };
+        localhost = mkOption { type = types.bool; default = false; };
+        extraConfig = mkOption { type = types.lines; default = ""; };
       };
     };
   };
@@ -500,32 +323,20 @@ in
       NDI_APP_DEFAULTS = "/etc/ndi/defaults/app";
     };
 
-    # Expose auto-wrapped GUI apps ahead of /etc/profiles/per-user and /run/current-system/sw.
     system.systemBuilderCommands = mkIf cfg.autoWrapGuiApps ''
       ln -s ${guiWrappers} $out/ndi
     '';
     environment.profiles = mkIf cfg.autoWrapGuiApps (lib.mkBefore [ "/run/current-system/ndi" ]);
 
-    # Generated default policies + optional starter templates for first-run seeding.
     environment.etc =
-      let
-        renderPolicy = p:
-          lib.concatStringsSep "\n" (
-            lib.optional (p.gpu or false) "gpu"
-            ++ lib.optional (p.audio or false) "audio"
-            ++ lib.optional (p.internet or false) "internet"
-            ++ map (x: "ro ${x}") (p.ro or [ ])
-            ++ map (x: "rw ${x}") (p.rw or [ ])
-            ++ map (x: "unix ${x}") (p.unix or [ ])
-            ++ map (x: "dbus talk ${x}") (p.dbusTalk or [ ])
-            ++ map (x: "dbus own ${x}") (p.dbusOwn or [ ])
-            ++ lib.optional ((p.extraConfig or "") != "") p.extraConfig
-          ) + "\n";
-      in
       {
+        "ndi/defaults/base".text = renderPolicy cfg.defaults.base;
         "ndi/defaults/project".text = renderPolicy cfg.defaults.project;
         "ndi/defaults/app".text = renderPolicy cfg.defaults.app;
       }
+      // lib.mapAttrs' (name: pol:
+        lib.nameValuePair "ndi/defaults/programs/${name}" { text = renderPolicy pol; }
+      ) cfg.programs
       // lib.mapAttrs' (name: text:
         lib.nameValuePair "ndi/seeds/${name}" { inherit text; }
       ) cfg.seedApps;
@@ -535,64 +346,28 @@ in
       "d /tmp/ndi 1777 root root - -"
     ];
 
-    # Root policy syncer + interactive TOMOYO query broker.
-    # Copied to fixed path /run/ndi/ndi-daemon so switches never require rebooting.
-    systemd.services =
-      let
-        # Common non-core daemons checked via their NixOS enable flags (avoids
-        # reading config.systemd.services, so zero infinite recursion).
-        autoHardened = builtins.filter (name: !(builtins.elem name cfg.hardenServices.excludeServices)) (
-          lib.optionals (config.services.transmission.enable or false) [ "transmission" ]
-          ++ lib.optionals (config.services.avahi.enable or false) [ "avahi-daemon" ]
-          ++ lib.optionals (config.services.slskd.enable or false) [ "slskd" ]
-          ++ lib.optionals (config.services.acpid.enable or false) [ "acpid" ]
-          ++ lib.optionals (config.services.atd.enable or false) [ "atd" ]
-          ++ lib.optionals (config.services.yggdrasil.enable or false) [ "yggdrasil" ]
-          ++ cfg.hardenServices.extraServices
-        );
-        baselineHardening = {
-          serviceConfig = {
-            ProtectHome = lib.mkDefault true;
-            ProtectSystem = lib.mkDefault "full";
-            PrivateTmp = lib.mkDefault true;
-            NoNewPrivileges = lib.mkDefault true;
-            ProtectKernelTunables = lib.mkDefault true;
-            ProtectKernelModules = lib.mkDefault true;
-            ProtectKernelLogs = lib.mkDefault true;
-            ProtectControlGroups = lib.mkDefault true;
-            LockPersonality = lib.mkDefault true;
-            RestrictSUIDSGID = lib.mkDefault true;
-          };
-        };
-        hardenedUnits = lib.optionalAttrs cfg.hardenServices.enable (
-          lib.genAttrs autoHardened (_: baselineHardening)
-        );
-      in
-      hardenedUnits
-      // {
-        ndi-daemon = {
-          description = "ndi TOMOYO policy syncer and query broker";
-          wantedBy = [ "multi-user.target" ];
-          after = [ "systemd-tmpfiles-setup.service" ];
-          restartTriggers = [
-            ndiPackage
-            config.environment.etc."ndi/defaults/project".source
-            config.environment.etc."ndi/defaults/app".source
-          ];
-          serviceConfig = {
-            ExecStartPre = [
-              "${pkgs.coreutils}/bin/install -d -m 0755 -o root -g root /run/ndi"
-              "${pkgs.coreutils}/bin/install -m 0755 -o root -g root ${ndiPackage}/bin/ndi-daemon /run/ndi/ndi-daemon"
-              "${pkgs.coreutils}/bin/rm -f /run/ndi/ctl.sock"
-            ];
-            ExecStart = "/run/ndi/ndi-daemon --uid ${toString uid} --gid ${toString gid} --home ${home} --config ${configDir} --projects ${projectsDir} --project-defaults /etc/ndi/defaults/project --app-defaults /etc/ndi/defaults/app --socket /run/ndi/ctl.sock";
-            Restart = "on-failure";
-            RestartSec = 2;
-          };
-        };
+    systemd.services.ndi-daemon = {
+      description = "ndi TOMOYO policy syncer and query broker";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "systemd-tmpfiles-setup.service" ];
+      restartTriggers = [
+        ndiPackage
+        config.environment.etc."ndi/defaults/base".source
+        config.environment.etc."ndi/defaults/project".source
+        config.environment.etc."ndi/defaults/app".source
+      ] ++ map (name: config.environment.etc."ndi/defaults/programs/${name}".source) (builtins.attrNames cfg.programs);
+      serviceConfig = {
+        ExecStartPre = [
+          "${pkgs.coreutils}/bin/install -d -m 0755 -o root -g root /run/ndi"
+          "${pkgs.coreutils}/bin/install -m 0755 -o root -g root ${ndiPackage}/bin/ndi-daemon /run/ndi/ndi-daemon"
+          "${pkgs.coreutils}/bin/rm -f /run/ndi/ctl.sock"
+        ];
+        ExecStart = "/run/ndi/ndi-daemon --uid ${toString uid} --gid ${toString gid} --home ${home} --config ${configDir} --projects ${projectsDir} --base-defaults /etc/ndi/defaults/base --project-defaults /etc/ndi/defaults/project --app-defaults /etc/ndi/defaults/app --program-defaults /etc/ndi/defaults/programs --socket /run/ndi/ctl.sock";
+        Restart = "on-failure";
+        RestartSec = 2;
       };
+    };
 
-    # User-session fuzzel prompt listener.
     systemd.user.services.ndi-prompt = {
       description = "ndi interactive permission prompt UI";
       partOf = [ "graphical-session.target" ];
@@ -603,7 +378,7 @@ in
         Environment = [
           "NDI_CONFIG_DIR=${configDir}"
           "NDI_PROJECTS_DIR=${projectsDir}"
-          "PATH=${lib.makeBinPath [ ndiPackage pkgs.fuzzel pkgs.foot pkgs.bash pkgs.coreutils pkgs.libnotify ]}:/etc/profiles/per-user/${user}/bin:/run/current-system/sw/bin"
+          "PATH=${lib.makeBinPath [ ndiPackage pkgs.fuzzel pkgs.foot pkgs.bash pkgs.coreutils pkgs.libnotify ]}:/etc/profiles/per-user/${user.name}/bin:/run/current-system/sw/bin"
         ];
         Restart = "on-failure";
         RestartSec = 2;

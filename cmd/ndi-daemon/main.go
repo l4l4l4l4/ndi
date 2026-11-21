@@ -58,8 +58,10 @@ type daemon struct {
 	home            string
 	configDir       string
 	projectsDir     string
+	baseDefaults    string
 	projectDefaults string
 	appDefaults     string
+	programDefaults string
 	syncer          *tomoyo.Syncer
 
 	syncMu  sync.Mutex    // serializes kernel TOMOYO Sync calls
@@ -88,6 +90,11 @@ func (d *daemon) syncPolicy() error {
 		return err
 	}
 	var defs tomoyo.Defaults
+	if d.baseDefaults != "" {
+		if p, err := config.ParseFile(d.baseDefaults, d.home); err == nil {
+			defs.Base = p
+		}
+	}
 	if d.projectDefaults != "" {
 		if p, err := config.ParseFile(d.projectDefaults, d.home); err == nil {
 			defs.Project = p
@@ -97,6 +104,9 @@ func (d *daemon) syncPolicy() error {
 		if p, err := config.ParseFile(d.appDefaults, d.home); err == nil {
 			defs.App = p
 		}
+	}
+	if d.programDefaults != "" {
+		defs.Programs = config.LoadPolicyDir(d.programDefaults, d.home)
 	}
 	if err := d.syncer.Sync(st, defs); err != nil {
 		return err
@@ -149,6 +159,9 @@ func (d *daemon) storeAllows(kind, name, prog string, q tomoyo.Request) bool {
 		proj := d.store.Projects[name]
 		pol = config.Merge(d.defs.Project, proj.Base)
 		if prog != "" {
+			if dp, ok := d.defs.Programs[prog]; ok {
+				pol = config.Merge(pol, dp)
+			}
 			if gp, ok := d.store.Programs[prog]; ok {
 				pol = config.Merge(pol, gp)
 			}
@@ -164,7 +177,13 @@ func (d *daemon) storeAllows(kind, name, prog string, q tomoyo.Request) bool {
 
 	if q.Type == "network" && len(q.Args) > 0 {
 		if q.Args[0] == "inet" {
-			return pol.Internet
+			if pol.Internet {
+				return true
+			}
+			if pol.Localhost && len(q.Args) >= 3 && (q.Args[2] == "127.0.0.1" || q.Args[2] == "::1") {
+				return true
+			}
+			return false
 		}
 		if q.Args[0] == "unix" && len(q.Args) >= 3 {
 			for _, u := range pol.Unix {
@@ -246,11 +265,14 @@ func (d *daemon) decide(ctx context.Context, q tomoyo.Request) bool {
 	if !ok {
 		return false
 	}
+	d.storeMu.RLock()
+	shells := d.defs.Base.SessionShells
+	d.storeMu.RUnlock()
 	prog := domProg
-	if prog == "" || tomoyo.IsSessionShell(prog) {
+	if prog == "" || tomoyo.IsSessionShell(prog, shells) {
 		prog = exeName(q.PID)
 	}
-	if tomoyo.IsSessionShell(prog) {
+	if tomoyo.IsSessionShell(prog, shells) {
 		prog = ""
 	}
 	if d.storeAllows(kind, name, prog, q) {
@@ -618,8 +640,10 @@ func main() {
 	home := flag.String("home", "", "desktop user home directory")
 	cfgDir := flag.String("config", "", "plain-text config directory (default ~/.config/ndi)")
 	projDir := flag.String("projects", "", "projects root directory (default ~/projects)")
+	baseDef := flag.String("base-defaults", "/etc/ndi/defaults/base", "shared baseline policy file")
 	projDef := flag.String("project-defaults", "/etc/ndi/defaults/project", "default policy file for projects")
 	appDef := flag.String("app-defaults", "/etc/ndi/defaults/app", "default policy file for GUI apps")
+	progDef := flag.String("program-defaults", "/etc/ndi/defaults/programs", "default per-program policy directory")
 	sockPath := flag.String("socket", "/run/ndi/ctl.sock", "control unix socket path")
 	flag.Parse()
 
@@ -639,8 +663,10 @@ func main() {
 		home:            *home,
 		configDir:       *cfgDir,
 		projectsDir:     *projDir,
+		baseDefaults:    *baseDef,
 		projectDefaults: *projDef,
 		appDefaults:     *appDef,
+		programDefaults: *progDef,
 		syncer:          tomoyo.NewSyncer(uint32(*uid), *home),
 		syncCh:          make(chan struct{}, 1),
 		pending:         make(map[string]*pendingQuery),

@@ -215,3 +215,38 @@ func TestSessionShellFoldedIntoProject(t *testing.T) {
 		t.Fatalf("expected tmux policy to be merged into project base domain")
 	}
 }
+
+func TestLocalhostAndProgramDefaults(t *testing.T) {
+	s := NewSyncer(1000, "/home/u")
+	st := config.Store{
+		Projects: map[string]config.ProjectSpec{
+			"demo": {
+				Name: "demo",
+				Base: config.Policy{Root: "/home/u/projects/demo"},
+			},
+		},
+	}
+	defs := Defaults{
+		Programs: map[string]config.Policy{
+			"nvim": {
+				RO:        []string{"/home/u/.config/nvim"},
+				RW:        []string{"/home/u/.local/state/nvim"},
+				Localhost: true,
+			},
+		},
+	}
+	_, doms := s.Compile(st, defs)
+	nvimDom := doms[ProjectProgDomain("demo", "nvim")]
+	if nvimDom == nil {
+		t.Fatalf("expected Nix-configured default program subdomain for nvim")
+	}
+	if !nvimDom["network inet stream bind/listen/connect 127.0.0.1 0-65535"] {
+		t.Fatalf("missing IPv4 localhost rule on nvim domain")
+	}
+	if !nvimDom["network inet stream bind/listen/connect ::1 0-65535"] {
+		t.Fatalf("missing IPv6 localhost rule on nvim domain")
+	}
+	if nvimDom["network inet stream bind/listen/connect 0.0.0.0-255.255.255.255 0-65535"] {
+		t.Fatalf("localhost must not grant full internet")
+	}
+}

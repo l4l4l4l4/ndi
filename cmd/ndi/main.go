@@ -1212,7 +1212,11 @@ func runPicker(ctx context.Context, startOrInit string, textMode bool) (string, 
 func formatPromptHeader(ev promptEvent, home string) string {
 	who := fmt.Sprintf("app: %s", ev.Name)
 	if ev.Kind == "project" {
-		who = fmt.Sprintf("project: %s · %s", ev.Name, ev.Program)
+		if ev.Program != "" {
+			who = fmt.Sprintf("project: %s · %s", ev.Name, ev.Program)
+		} else {
+			who = fmt.Sprintf("project: %s", ev.Name)
+		}
 	}
 	what := ev.Operation + ": " + strings.Join(ev.Args, " ")
 	if ev.Type == "network" && len(ev.Args) >= 4 && ev.Args[0] == "inet" {
@@ -1505,60 +1509,21 @@ func cmdStatus(cfg envCfg) int {
 	return 0
 }
 
-func auditServices(cfg envCfg) {
-	out, err := exec.Command("systemctl", "list-units", "--type=service", "--state=running", "--no-legend", "--plain").Output()
+func auditServices(_ envCfg) {
+	out, err := exec.Command("systemd-analyze", "security", "--no-pager").Output()
 	if err != nil {
-		fmt.Printf("(unable to query systemctl: %v)\n", err)
+		fmt.Printf("(unable to run systemd-analyze security: %v)\n", err)
 		return
 	}
-	coreSkip := map[string]bool{
-		"systemd-journald.service": true, "systemd-udevd.service": true, "systemd-logind.service": true,
-		"systemd-timesyncd.service": true, "systemd-resolved.service": true, "systemd-oomd.service": true,
-		"dbus.service": true, "dbus-broker.service": true, "polkit.service": true,
-		"NetworkManager.service": true, "wpa_supplicant.service": true, "bluetooth.service": true,
-		"getty@tty1.service": true, "user@1000.service": true, "ndi-daemon.service": true,
-		"nix-daemon.service": true, "ModemManager.service": true, "upower.service": true,
-		"rtkit-daemon.service": true, "udisks2.service": true, "accounts-daemon.service": true,
-		"sway.service": true,
-	}
-	userName := os.Getenv("USER")
 	issues := 0
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
-		}
-		unit := fields[0]
-		if coreSkip[unit] || strings.HasPrefix(unit, "systemd-") || strings.HasPrefix(unit, "getty@") || strings.HasPrefix(unit, "user@") {
-			continue
-		}
-		props, err := exec.Command("systemctl", "show", unit, "-p", "User", "-p", "ProtectHome", "-p", "ProtectSystem").Output()
-		if err != nil {
-			continue
-		}
-		kv := map[string]string{}
-		for _, pl := range strings.Split(string(props), "\n") {
-			if k, v, ok := strings.Cut(pl, "="); ok {
-				kv[k] = v
-			}
-		}
-		var warns []string
-		if userName != "" && kv["User"] == userName {
-			warns = append(warns, "runs as desktop user "+userName)
-		}
-		if kv["ProtectHome"] == "no" || kv["ProtectHome"] == "" {
-			warns = append(warns, "ProtectHome=no")
-		}
-		if kv["ProtectSystem"] != "strict" && kv["ProtectSystem"] != "full" {
-			warns = append(warns, "ProtectSystem="+kv["ProtectSystem"])
-		}
-		if len(warns) > 0 {
-			fmt.Printf("  WARN %-34s %s\n", unit, strings.Join(warns, ", "))
+		if strings.Contains(line, "UNSAFE") || strings.Contains(line, "EXPOSED") {
+			fmt.Println(" ", line)
 			issues++
 		}
 	}
 	if issues == 0 {
-		fmt.Println("  All non-core running system services look hardened.")
+		fmt.Println("  No UNSAFE/EXPOSED services reported by systemd-analyze security.")
 	}
 }
 
@@ -1637,6 +1602,8 @@ func main() {
 		fmt.Println("ok")
 	case "raw":
 		os.Exit(cmdRaw(os.Args[2:]))
+	case "wrap-gui":
+		os.Exit(cmdWrapGui(os.Args[2:]))
 	case "-h", "--help", "help":
 		usage()
 	default:

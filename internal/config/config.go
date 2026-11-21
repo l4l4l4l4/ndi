@@ -17,15 +17,17 @@ var validName = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
 // Policy represents one plain-text policy file (an app, a project's _project, or a project program).
 type Policy struct {
-	Root     string   // project root directory (projects only)
-	RO       []string // read-only paths or glob patterns
-	RW       []string // read-write paths or glob patterns
-	Unix     []string // allowed unix socket paths/patterns
-	DBusTalk []string // xdg-dbus-proxy --talk=<name>
-	DBusOwn  []string // xdg-dbus-proxy --own=<name>
-	Internet bool
-	Audio    bool
-	GPU      bool
+	Root          string   // project root directory (projects only)
+	RO            []string // read-only paths or glob patterns
+	RW            []string // read-write paths or glob patterns
+	Unix          []string // allowed unix socket paths/patterns
+	DBusTalk      []string // xdg-dbus-proxy --talk=<name>
+	DBusOwn       []string // xdg-dbus-proxy --own=<name>
+	SessionShells []string // binaries folded into project base instead of /prog/<name>
+	Internet      bool
+	Localhost     bool
+	Audio         bool
+	GPU           bool
 }
 
 // ProjectSpec holds a project's shared _project policy plus per-program overrides.
@@ -94,10 +96,16 @@ func ParseFile(path, home string) (Policy, error) {
 		switch fields[0] {
 		case "internet":
 			p.Internet = true
+		case "localhost":
+			p.Localhost = true
 		case "audio":
 			p.Audio = true
 		case "gpu":
 			p.GPU = true
+		case "session-shell":
+			if len(fields) >= 2 && ValidName(fields[1]) {
+				p.SessionShells = appendUnique(p.SessionShells, fields[1])
+			}
 		case "root":
 			if len(fields) >= 2 {
 				p.Root = filepath.Clean(ExpandHome(strings.Join(fields[1:], " "), home))
@@ -147,28 +155,48 @@ func appendUnique(dst []string, v string) []string {
 // Merge combines a base policy with an overlay policy.
 func Merge(base, extra Policy) Policy {
 	out := Policy{
-		Root:     base.Root,
-		Internet: base.Internet || extra.Internet,
-		Audio:    base.Audio || extra.Audio,
-		GPU:      base.GPU || extra.GPU,
+		Root:      base.Root,
+		Internet:  base.Internet || extra.Internet,
+		Localhost: base.Localhost || extra.Localhost,
+		Audio:     base.Audio || extra.Audio,
+		GPU:       base.GPU || extra.GPU,
 	}
 	if extra.Root != "" {
 		out.Root = extra.Root
 	}
-	for _, v := range append(append([]string(nil), base.RO...), extra.RO...) {
-		out.RO = appendUnique(out.RO, v)
+	mergeSlice := func(a, b []string) []string {
+		var dst []string
+		for _, v := range a {
+			dst = appendUnique(dst, v)
+		}
+		for _, v := range b {
+			dst = appendUnique(dst, v)
+		}
+		return dst
 	}
-	for _, v := range append(append([]string(nil), base.RW...), extra.RW...) {
-		out.RW = appendUnique(out.RW, v)
+	out.RO = mergeSlice(base.RO, extra.RO)
+	out.RW = mergeSlice(base.RW, extra.RW)
+	out.Unix = mergeSlice(base.Unix, extra.Unix)
+	out.DBusTalk = mergeSlice(base.DBusTalk, extra.DBusTalk)
+	out.DBusOwn = mergeSlice(base.DBusOwn, extra.DBusOwn)
+	out.SessionShells = mergeSlice(base.SessionShells, extra.SessionShells)
+	return out
+}
+
+// LoadPolicyDir loads every valid policy file directly inside dir.
+func LoadPolicyDir(dir, home string) map[string]Policy {
+	out := make(map[string]Policy)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return out
 	}
-	for _, v := range append(append([]string(nil), base.Unix...), extra.Unix...) {
-		out.Unix = appendUnique(out.Unix, v)
-	}
-	for _, v := range append(append([]string(nil), base.DBusTalk...), extra.DBusTalk...) {
-		out.DBusTalk = appendUnique(out.DBusTalk, v)
-	}
-	for _, v := range append(append([]string(nil), base.DBusOwn...), extra.DBusOwn...) {
-		out.DBusOwn = appendUnique(out.DBusOwn, v)
+	for _, e := range entries {
+		if e.IsDir() || strings.HasPrefix(e.Name(), ".") || !ValidName(e.Name()) {
+			continue
+		}
+		if p, err := ParseFile(filepath.Join(dir, e.Name()), home); err == nil {
+			out[e.Name()] = p
+		}
 	}
 	return out
 }
@@ -176,36 +204,9 @@ func Merge(base, extra Policy) Policy {
 // LoadStore scans configDir/{apps,programs,projects} into a Store.
 func LoadStore(configDir, home, projectsDir string) (Store, error) {
 	st := Store{
-		Apps:     make(map[string]Policy),
-		Programs: make(map[string]Policy),
+		Apps:     LoadPolicyDir(filepath.Join(configDir, "apps"), home),
+		Programs: LoadPolicyDir(filepath.Join(configDir, "programs"), home),
 		Projects: make(map[string]ProjectSpec),
-	}
-	appsDir := filepath.Join(configDir, "apps")
-	if entries, err := os.ReadDir(appsDir); err == nil {
-		for _, e := range entries {
-			if e.IsDir() || strings.HasPrefix(e.Name(), ".") || !ValidName(e.Name()) {
-				continue
-			}
-			p, err := ParseFile(filepath.Join(appsDir, e.Name()), home)
-			if err != nil {
-				continue
-			}
-			st.Apps[e.Name()] = p
-		}
-	}
-
-	progsDir := filepath.Join(configDir, "programs")
-	if entries, err := os.ReadDir(progsDir); err == nil {
-		for _, e := range entries {
-			if e.IsDir() || strings.HasPrefix(e.Name(), ".") || !ValidName(e.Name()) {
-				continue
-			}
-			p, err := ParseFile(filepath.Join(progsDir, e.Name()), home)
-			if err != nil {
-				continue
-			}
-			st.Programs[e.Name()] = p
-		}
 	}
 
 	projRoot := filepath.Join(configDir, "projects")
