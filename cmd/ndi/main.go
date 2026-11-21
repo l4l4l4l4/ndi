@@ -617,6 +617,7 @@ func cmdApp(cfg envCfg, args []string) int {
 	}
 
 	// Bind declared ro / rw / unix paths.
+	bound := map[string]bool{}
 	bindPath := func(raw, flag string) {
 		p := raw
 		if strings.ContainsAny(p, "*?") {
@@ -625,12 +626,24 @@ func cmdApp(cfg envCfg, args []string) int {
 				p = filepath.Dir(p)
 			}
 		}
-		if p == "/" || p == "" || p == cfg.home {
+		if p == "/" || p == "" || p == cfg.home || !filepath.IsAbs(p) {
 			return
 		}
 		if _, err := os.Stat(p); err != nil {
 			return
 		}
+		// Avoid "bwrap: Can't mount on symlink destination" (e.g. /dev/log -> /run/systemd/journal/dev-log
+		// when /dev is also bound). Keep Nix store symlinks (e.g. HM-managed configs) at their original path.
+		if fi, err := os.Lstat(p); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			if real, err := filepath.EvalSymlinks(p); err == nil && !strings.HasPrefix(real, "/nix/") {
+				p = real
+			}
+		}
+		key := flag + ":" + p
+		if bound[key] {
+			return
+		}
+		bound[key] = true
 		bargs = append(bargs, flag, p, p)
 	}
 	for _, p := range pol.RO {
