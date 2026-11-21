@@ -108,6 +108,67 @@ let
       extraConfig = mkOption { type = types.lines; default = ""; };
     };
   };
+
+  renderSystemdVal = v:
+    if builtins.isBool v then (if v then "yes" else "no") else toString v;
+
+  renderSystemdDropin = attrs:
+    "[Service]\n"
+    + lib.concatStringsSep "\n" (
+      lib.mapAttrsToList (k: v: "${k}=${renderSystemdVal v}") attrs
+    ) + "\n";
+
+  allExemptTargets =
+    cfg.hardenServices.exemptPrefixes
+    ++ cfg.hardenServices.exemptServices
+    ++ cfg.hardenServices.extraExemptServices;
+
+  exemptResetAttrs = lib.mapAttrs (_: _: "no") cfg.hardenServices.defaults;
+
+  isExemptService = name:
+    builtins.elem name (cfg.hardenServices.exemptServices ++ cfg.hardenServices.extraExemptServices)
+    || lib.any (p: lib.hasPrefix p name) cfg.hardenServices.exemptPrefixes;
+
+  # Preserve stronger per-unit ProtectSystem / ProtectHome settings from
+  # config.systemd.services so service.d/10-ndi-hardening.conf never downgrades them.
+  preservedServiceDropins =
+    let
+      extractStronger = _name: svc:
+        let
+          sc = svc.serviceConfig or { };
+          ps = sc.ProtectSystem or null;
+          ph = sc.ProtectHome or null;
+        in
+        (lib.optionalAttrs (ps == "strict") { ProtectSystem = "strict"; })
+        // (lib.optionalAttrs (ph == "read-only" || ph == "tmpfs") { ProtectHome = ph; });
+    in
+    lib.filterAttrs
+      (name: attrs: attrs != { } && !(isExemptService name))
+      (lib.mapAttrs extractStronger config.systemd.services);
+
+  systemdHardeningPkg = pkgs.runCommand "ndi-systemd-hardening" { } ''
+    mkdir -p "$out/etc/systemd/system/service.d"
+    cat > "$out/etc/systemd/system/service.d/10-ndi-hardening.conf" <<'EOF'
+    ${renderSystemdDropin cfg.hardenServices.defaults}EOF
+
+    ${lib.concatMapStringsSep "\n" (target: ''
+      mkdir -p "$out/etc/systemd/system/${target}.service.d"
+      cat > "$out/etc/systemd/system/${target}.service.d/05-ndi-exempt.conf" <<'EOF'
+      ${renderSystemdDropin exemptResetAttrs}EOF
+    '') allExemptTargets}
+
+    ${lib.concatStringsSep "\n" (lib.mapAttrsToList (name: attrs: ''
+      mkdir -p "$out/etc/systemd/system/${name}.service.d"
+      cat > "$out/etc/systemd/system/${name}.service.d/15-ndi-preserve.conf" <<'EOF'
+      ${renderSystemdDropin attrs}EOF
+    '') preservedServiceDropins)}
+
+    ${lib.concatStringsSep "\n" (lib.mapAttrsToList (name: attrs: ''
+      mkdir -p "$out/etc/systemd/system/${name}.service.d"
+      cat > "$out/etc/systemd/system/${name}.service.d/zz-ndi-override.conf" <<'EOF'
+      ${renderSystemdDropin attrs}EOF
+    '') cfg.hardenServices.serviceOverrides)}
+  '';
 in
 {
   options.services.ndi = {
@@ -192,6 +253,122 @@ in
       type = types.attrsOf programPolicySubmodule;
       default = { };
       description = "Global per-program Nix policies rendered to /etc/ndi/defaults/programs/<name> and applied across all projects.";
+    };
+
+    hardenServices = {
+      enable = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Apply wildcard default systemd hardening to all .service units via /etc/systemd/system/service.d/10-ndi-hardening.conf.";
+      };
+
+      defaults = mkOption {
+        type = types.attrsOf (types.oneOf [ types.bool types.str ]);
+        default = {
+          ProtectHome = true;
+          ProtectSystem = "full";
+          PrivateTmp = true;
+          NoNewPrivileges = true;
+          ProtectKernelTunables = true;
+          ProtectKernelModules = true;
+          ProtectKernelLogs = true;
+          ProtectControlGroups = true;
+          LockPersonality = true;
+          RestrictSUIDSGID = true;
+        };
+        description = "Default [Service] hardening directives installed in /etc/systemd/system/service.d/10-ndi-hardening.conf.";
+      };
+
+      exemptPrefixes = mkOption {
+        type = types.listOf types.str;
+        default = [
+          "systemd-"
+          "user@"
+          "user-runtime-dir@"
+          "getty@"
+          "autovt@"
+          "serial-getty@"
+          "container-getty@"
+          "modprobe@"
+          "home-manager-"
+          "network-addresses-"
+          "initrd-"
+          "plymouth-"
+        ];
+        description = "Systemd dash-separated prefixes and templates exempted from wildcard hardening via <prefix>.service.d/zz-ndi-exempt.conf.";
+      };
+
+      exemptServices = mkOption {
+        type = types.listOf types.str;
+        default = [
+          "nix-daemon"
+          "ndi-daemon"
+          "suid-sgid-wrappers"
+          "dbus-broker"
+          "dbus"
+          "polkit"
+          "rtkit-daemon"
+          "udisks2"
+          "NetworkManager"
+          "NetworkManager-dispatcher"
+          "NetworkManager-wait-online"
+          "wpa_supplicant"
+          "firewall"
+          "sway"
+          "display-manager"
+          "cpufreq"
+          "auto-cpufreq"
+          "libvirtd"
+          "libvirtd-config"
+          "libvirt-guests"
+          "virtqemud"
+          "virtlockd"
+          "virtlogd"
+          "virtlxcd"
+          "virtsecretd"
+          "virtvboxd"
+          "virtxend"
+          "vboxnet0"
+          "podman"
+          "docker"
+          "waydroid-container"
+          "nvidia-container-toolkit-cdi-generator"
+          "nh-clean"
+          "post-boot"
+          "prepare-kexec"
+          "generate-shutdown-ramfs"
+          "kmod-static-nodes"
+          "reload-systemd-vconsole-setup"
+          "rescue"
+          "emergency"
+          "mkswap-swapfile"
+          "fstrim"
+          "linger-users"
+          "nixos-activation"
+        ];
+        description = "Core system, session, and hypervisor services exempted from wildcard hardening.";
+      };
+
+      extraExemptServices = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        description = "Additional service names (without .service) to exempt from wildcard hardening.";
+      };
+
+      serviceOverrides = mkOption {
+        type = types.attrsOf (types.attrsOf (types.oneOf [ types.bool types.str ]));
+        default =
+          let
+            strictVendor = cfg.hardenServices.defaults // { ProtectSystem = "strict"; };
+          in
+          {
+            systemd-resolved = strictVendor;
+            systemd-timesyncd = strictVendor;
+            systemd-oomd = strictVendor;
+            systemd-hostnamed = strictVendor;
+          };
+        description = "Per-service [Service] drop-in overrides written to <name>.service.d/zz-ndi-override.conf.";
+      };
     };
 
     defaults = {
@@ -340,6 +517,8 @@ in
       // lib.mapAttrs' (name: text:
         lib.nameValuePair "ndi/seeds/${name}" { inherit text; }
       ) cfg.seedApps;
+
+    systemd.packages = lib.optional cfg.hardenServices.enable systemdHardeningPkg;
 
     systemd.tmpfiles.rules = [
       "d /run/ndi 0755 root root - -"
