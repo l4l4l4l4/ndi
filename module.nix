@@ -603,7 +603,7 @@ in
         Environment = [
           "NDI_CONFIG_DIR=${configDir}"
           "NDI_PROJECTS_DIR=${projectsDir}"
-          "PATH=${lib.makeBinPath [ ndiPackage pkgs.fuzzel pkgs.foot pkgs.bash pkgs.coreutils pkgs.libnotify ]}:/run/current-system/sw/bin"
+          "PATH=${lib.makeBinPath [ ndiPackage pkgs.fuzzel pkgs.foot pkgs.bash pkgs.coreutils pkgs.libnotify ]}:/etc/profiles/per-user/${user}/bin:/run/current-system/sw/bin"
         ];
         Restart = "on-failure";
         RestartSec = 2;

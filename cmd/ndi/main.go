@@ -1239,11 +1239,12 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 		}
 	}
 
+	hasProg := ev.Kind == "project" && ev.Program != ""
 	pickModeAndScope := func(needMode bool) (scope, mode string, ok bool) {
 		ctx, cancel := context.WithDeadline(context.Background(), ev.Expires)
 		defer cancel()
 		if needMode {
-			if ev.Kind == "project" {
+			if hasProg {
 				opts := []string{
 					fmt.Sprintf("ro (%s/%s)", ev.Name, ev.Program),
 					fmt.Sprintf("rw (%s/%s)", ev.Name, ev.Program),
@@ -1280,9 +1281,12 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 			if err != nil || (m != "ro" && m != "rw") {
 				return "", "", false
 			}
+			if ev.Kind == "project" {
+				return "project", m, true
+			}
 			return "program", m, true
 		}
-		if ev.Kind == "project" {
+		if hasProg {
 			opts := []string{
 				fmt.Sprintf("%s/%s", ev.Name, ev.Program),
 				fmt.Sprintf("%s in all projects", ev.Program),
@@ -1305,14 +1309,19 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 				return "", "", false
 			}
 		}
+		if ev.Kind == "project" {
+			return "project", "", true
+		}
 		return "program", "", true
 	}
 
 	var choices []string
 	choices = append(choices, "Deny")
-	if ev.Kind == "project" {
+	if hasProg {
 		choices = append(choices, fmt.Sprintf("Allow (%s/%s)", ev.Name, ev.Program))
 		choices = append(choices, fmt.Sprintf("Allow (%s in all projects)", ev.Program))
+		choices = append(choices, fmt.Sprintf("Allow (project: %s)", ev.Name))
+	} else if ev.Kind == "project" {
 		choices = append(choices, fmt.Sprintf("Allow (project: %s)", ev.Name))
 	} else {
 		choices = append(choices, fmt.Sprintf("Allow (%s)", ev.Name))
@@ -1378,7 +1387,7 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 			initial = config.ContractHome(ev.Args[2], cfg.home)
 		}
 		pctx, pcancel := context.WithDeadline(context.Background(), ev.Expires)
-		pat, _ := runPicker(pctx, initial, true)
+		pat, _ := editPatternInEditor(pctx, formatPromptHeader(ev, cfg.home), initial)
 		pcancel()
 		if pat == "" {
 			send("deny", "", "", "")
@@ -1393,6 +1402,65 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 	default:
 		send("deny", "", "", "")
 	}
+}
+
+// editPatternInEditor opens the initial pattern in nvim (inside foot) so the
+// user can edit wildcards comfortably with normal Vim motions. The first
+// non-empty, non-comment line is returned on save & quit; an empty file or
+// non-zero exit (e.g. :cq) cancels.
+func editPatternInEditor(ctx context.Context, header, initial string) (string, error) {
+	f, err := os.CreateTemp("", "ndi-pattern-*.txt")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := f.Name()
+	defer os.Remove(tmpPath)
+
+	var buf strings.Builder
+	buf.WriteString(initial)
+	buf.WriteString("\n# Edit the pattern on line 1, then save & quit (:wq). Delete line or :cq to cancel.\n")
+	buf.WriteString("# Wildcards: * (single segment), ** (recursive).\n")
+	for _, line := range strings.Split(header, "\n") {
+		if strings.TrimSpace(line) != "" {
+			buf.WriteString("# ")
+			buf.WriteString(line)
+			buf.WriteByte('\n')
+		}
+	}
+	if _, err := f.WriteString(buf.String()); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+
+	editor := os.Getenv("EDITOR")
+	if editor == "" {
+		editor = "nvim"
+	}
+	var cmd *exec.Cmd
+	if os.Getenv("WAYLAND_DISPLAY") != "" && !isTerminal(os.Stdin.Fd()) {
+		cmd = exec.CommandContext(ctx, "foot", "--app-id=ndi-pattern", "--title=ndi: edit pattern", "-e", editor, tmpPath)
+	} else {
+		cmd = exec.CommandContext(ctx, editor, tmpPath)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	}
+	if err := cmd.Run(); err != nil {
+		return "", err
+	}
+	data, err := os.ReadFile(tmpPath)
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		return line, nil
+	}
+	return "", nil
 }
 
 func cmdPrompt(cfg envCfg) int {

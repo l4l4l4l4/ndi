@@ -103,6 +103,9 @@ func TestCompileIsolationAndDefaults(t *testing.T) {
 	if !ex["path_group NDI_BASE_RO /"] {
 		t.Fatalf("expected literal / in NDI_BASE_RO")
 	}
+	if !ex["path_group NDI_BASE_RO /run/wrappers"] {
+		t.Fatalf("expected /run/wrappers in NDI_BASE_RO")
+	}
 
 	// Per-child proc knobs (userns uid_map/gid_map/setgroups, oom_score_adj) must be in NDI_BASE_RW
 	// so both read/write/truncate and create (O_CREAT) are permitted across apps and projects.
@@ -171,5 +174,44 @@ func TestAbstractUnixSocket(t *testing.T) {
 	wantBus := []string{`\000\*/bus/\*/\*`}
 	if !reflect.DeepEqual(gotBus, wantBus) {
 		t.Fatalf("got bus %v want %v", gotBus, wantBus)
+	}
+}
+
+func TestSessionShellFoldedIntoProject(t *testing.T) {
+	s := NewSyncer(1000, "/home/u")
+	st := config.Store{
+		Projects: map[string]config.ProjectSpec{
+			"demo": {
+				Name: "demo",
+				Base: config.Policy{Root: "/home/u/projects/demo"},
+				Programs: map[string]config.Policy{
+					"tmux": {RO: []string{"/opt/tmux-extra"}},
+				},
+			},
+		},
+		Programs: map[string]config.Policy{
+			"agy": {Internet: true},
+		},
+	}
+	ex, doms := s.Compile(st, Defaults{})
+	if doms[ProjectProgDomain("demo", "tmux")] != nil {
+		t.Fatalf("tmux must not create a trapping /prog/tmux subdomain")
+	}
+	if ex["no_keep_domain /prog/tmux from "+ProjectDomain("demo")] {
+		t.Fatalf("tmux must not emit no_keep_domain transition")
+	}
+	if doms[ProjectProgDomain("demo", "agy")] == nil {
+		t.Fatalf("real program agy must still get /prog/agy subdomain")
+	}
+	// Verify tmux's RO rule was folded into project base domain's RO path_group.
+	found := false
+	for line := range ex {
+		if line == "path_group "+groupTag("RO", "proj/demo")+" /opt/tmux-extra" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected tmux policy to be merged into project base domain")
 	}
 }

@@ -55,6 +55,18 @@ func ProjectProgDomain(project, prog string) string {
 	return "<kernel> /iso/project/" + project + " /prog/" + prog
 }
 
+// IsSessionShell reports whether prog is a project session container or shell
+// that spawns arbitrary user programs. Giving such binaries a keep_domain
+// /prog/<prog> subdomain traps every child process inside /prog/<prog> and
+// blocks per-program transitions (e.g. /prog/agy, /prog/nvim).
+func IsSessionShell(prog string) bool {
+	switch prog {
+	case "tmux", "zsh", "bash", "sh", "dash", "fish", "nu", "env":
+		return true
+	}
+	return false
+}
+
 // ParseDomain extracts the scope from a TOMOYO domain string.
 // Returns kind ("app" or "project"), name, and optional program.
 func ParseDomain(domain string) (kind, name, prog string, ok bool) {
@@ -285,6 +297,7 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 		"/proc",
 		"/sys",
 		"/run/current-system",
+		"/run/wrappers",
 		"/run/opengl-driver",
 		"/run/opengl-driver-32",
 		"/run/systemd/resolve",
@@ -474,8 +487,6 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 		}
 		extraUnix := []string{projTmp + "/*", projState + "/*"}
 
-		emitDomain(dom, "proj/"+name, base, nil, extraRW, extraUnix, false)
-
 		progSet := make(map[string]bool, len(proj.Programs)+len(st.Programs))
 		for prog := range proj.Programs {
 			progSet[prog] = true
@@ -483,7 +494,21 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 		for prog := range st.Programs {
 			progSet[prog] = true
 		}
+		// Fold any legacy tmux/shell program rules into the project base domain
+		// instead of creating a /prog/<shell> subdomain that would trap all children.
 		for _, prog := range config.SortedKeys(progSet) {
+			if IsSessionShell(prog) {
+				base = config.Merge(base, st.Programs[prog])
+				base = config.Merge(base, proj.Programs[prog])
+			}
+		}
+
+		emitDomain(dom, "proj/"+name, base, nil, extraRW, extraUnix, false)
+
+		for _, prog := range config.SortedKeys(progSet) {
+			if IsSessionShell(prog) {
+				continue
+			}
 			merged := config.Merge(base, st.Programs[prog])
 			merged = config.Merge(merged, proj.Programs[prog])
 			progDom := ProjectProgDomain(name, prog)

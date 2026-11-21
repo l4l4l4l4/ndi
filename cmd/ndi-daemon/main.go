@@ -247,8 +247,11 @@ func (d *daemon) decide(ctx context.Context, q tomoyo.Request) bool {
 		return false
 	}
 	prog := domProg
-	if prog == "" {
+	if prog == "" || tomoyo.IsSessionShell(prog) {
 		prog = exeName(q.PID)
+	}
+	if tomoyo.IsSessionShell(prog) {
+		prog = ""
 	}
 	if d.storeAllows(kind, name, prog, q) {
 		return true
@@ -384,9 +387,17 @@ func (d *daemon) applyDecision(dec Decision) error {
 		case "allow":
 			// Scope single file access (including not-yet-created files on create/mksock)
 			// to its parent directory so sibling/temp files don't immediately re-prompt.
-			st, err := os.Lstat(path)
-			isNonDir := (err == nil && !st.IsDir()) ||
-				(errors.Is(err, os.ErrNotExist) && !strings.HasSuffix(path, "/") && ev.Operation != "mkdir")
+			// Never call os.Lstat(path) during directory-mutating ops (create/unlink/rename/...)
+			// because the sleeping task holds inode_lock(parent_dir) in the kernel, which
+			// would deadlock ndi-daemon until /decide times out.
+			isNonDir := false
+			if isDirMutatingOp(ev.Operation) {
+				isNonDir = !strings.HasSuffix(path, "/") && ev.Operation != "mkdir" && ev.Operation != "rmdir"
+			} else {
+				st, err := os.Lstat(path)
+				isNonDir = (err == nil && !st.IsDir()) ||
+					(errors.Is(err, os.ErrNotExist) && !strings.HasSuffix(path, "/"))
+			}
 			if isNonDir {
 				dir := filepath.Dir(path)
 				if dir != "/" && dir != d.home {
