@@ -104,10 +104,21 @@ func TestCompileIsolationAndDefaults(t *testing.T) {
 		t.Fatalf("expected literal / in NDI_BASE_RO")
 	}
 
-	// Chromium app domain must allow oom_score_adj with truncate/append.
+	// Per-child proc knobs (userns uid_map/gid_map/setgroups, oom_score_adj) must be in NDI_BASE_RW
+	// so both read/write/truncate and create (O_CREAT) are permitted across apps and projects.
+	for _, pat := range []string{
+		`path_group NDI_BASE_RW proc:/\$/oom_score_adj`,
+		`path_group NDI_BASE_RW proc:/\$/uid_map`,
+		`path_group NDI_BASE_RW proc:/\$/gid_map`,
+		`path_group NDI_BASE_RW proc:/\$/setgroups`,
+	} {
+		if !ex[pat] {
+			t.Fatalf("missing %q in NDI_BASE_RW", pat)
+		}
+	}
 	appDom := doms[AppDomain("chromium")]
-	if !appDom[`file read/write/append/truncate proc:/\$/oom_score_adj`] {
-		t.Fatalf("missing oom_score_adj read/write/append/truncate rule")
+	if !appDom["file create/mkdir/mkfifo/mksock @NDI_BASE_RW 0-07777"] {
+		t.Fatalf("missing NDI_BASE_RW create rule on app domain")
 	}
 
 	// Project domain must have no internet by default.

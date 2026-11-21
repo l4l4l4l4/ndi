@@ -335,6 +335,15 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 		`proc:/thread-self/\*/`,
 		`proc:/thread-self/\{\*\}/\*`,
 		`proc:/thread-self/\{\*\}/\*/`,
+		// User-namespace setup (bwrap/sandboxed helpers) and per-child OOM/comm knobs;
+		// the kernel itself restricts these to owned/newly-created child processes.
+		`proc:/\$/uid_map`,
+		`proc:/\$/gid_map`,
+		`proc:/\$/setgroups`,
+		`proc:/\$/oom_score_adj`,
+		`proc:/\$/oom_adj`,
+		`proc:/\$/clear_refs`,
+		`proc:/\$/task/\$/comm`,
 	}
 	for _, pat := range baseRW {
 		addExcept("path_group NDI_BASE_RW " + pat)
@@ -366,11 +375,6 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 			addDom(dom, "file create/mkdir/mkfifo/mksock @NDI_APP_TMP 0-07777")
 			addDom(dom, "file chmod @NDI_APP_TMP 0-07777")
 			addDom(dom, "file link/rename @NDI_APP_TMP @NDI_APP_TMP")
-			// Inside --unshare-pid, proc:/$/... only exposes the app's own child processes.
-			addDom(dom, `file read/write/append/truncate proc:/\$/oom_score_adj`)
-			addDom(dom, `file read/write/append/truncate proc:/\$/oom_adj`)
-			addDom(dom, `file read/write/append/truncate proc:/\$/clear_refs`)
-			addDom(dom, `file read/write/append/truncate proc:/\$/task/\$/comm`)
 			addDom(dom, `network unix stream bind/listen/connect /tmp/\*`)
 			addDom(dom, `network unix stream bind/listen/connect /tmp/\{\*\}/\*`)
 			addDom(dom, `network unix dgram bind/send /tmp/\*`)
