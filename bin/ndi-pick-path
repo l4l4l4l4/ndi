@@ -2,6 +2,7 @@
 # Floating Tab-completing folder & pattern picker for ndi prompts.
 # Inherits the user's foot theme (no hardcoded palette).
 #   ndi-pick-path [START]
+#   ndi-pick-path --new [START]
 #   ndi-pick-path --text [INITIAL]
 set -uo pipefail
 
@@ -19,6 +20,9 @@ fi
 if [[ ${1:-} == --text ]]; then
   mode=text
   initial=${2:-}
+elif [[ ${1:-} == --new ]]; then
+  mode=new
+  initial=${2:-$HOME}
 else
   initial=${1:-$HOME}
 fi
@@ -33,6 +37,9 @@ if [[ -z $inside ]]; then
   if [[ $mode == text ]]; then
     size=76x5
     args=(--text "$initial")
+  elif [[ $mode == new ]]; then
+    size=76x14
+    args=(--new "$initial")
   else
     size=76x14
     args=("$initial")
@@ -61,12 +68,14 @@ expand() {
 }
 
 line=
-if [[ $mode == path ]]; then
+start_real=
+if [[ $mode == path || $mode == new ]]; then
   start=$initial
   if [[ ! -d $start ]]; then
     start=$HOME
   fi
   cd -- "$start" || exit 1
+  start_real=$(realpath -e -- "$start" 2>/dev/null || printf '%s' "$start")
   line=$(contract "$start")
   if [[ $line != */ ]]; then
     line+=/
@@ -125,6 +134,8 @@ draw() {
   local hint
   if [[ $mode == text ]]; then
     hint='Pattern (Enter accept · Esc cancel)'
+  elif [[ $mode == new ]]; then
+    hint='New project (Tab complete · Enter create · Esc cancel)'
   else
     hint='Folder (Tab complete · Enter pick · Esc cancel)'
   fi
@@ -157,6 +168,16 @@ while :; do
           printf '%s\n' "$line" >"$out"
           exit 0
         fi
+      elif [[ $mode == new ]]; then
+        if [[ -n $line ]]; then
+          cand=$(expand "$line")
+          if resolved=$(realpath -m -- "$cand" 2>/dev/null) \
+            && [[ -n $resolved && $resolved != / && $resolved != "$HOME" && $resolved != "$start_real" ]] \
+            && [[ ! -e $resolved || -d $resolved ]]; then
+            printf '%s\n' "$resolved" >"$out"
+            exit 0
+          fi
+        fi
       else
         cand=$(expand "${line:-.}")
         if resolved=$(realpath -e -- "$cand" 2>/dev/null) && [[ -d $resolved && $resolved != / ]]; then
@@ -168,7 +189,7 @@ while :; do
       matches=()
       ;;
     $'\t')
-      if [[ $mode == path ]]; then
+      if [[ $mode == path || $mode == new ]]; then
         complete
       fi
       ;;

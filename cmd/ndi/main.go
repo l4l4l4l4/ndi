@@ -862,10 +862,21 @@ func cmdProject(cfg envCfg, args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: ndi project [--gui] <name> [-- command [args...]]")
 		return 2
 	}
-	name := args[0]
+	rawName := args[0]
+	name := rawName
+	rootOverride := ""
 	if !config.ValidName(name) {
-		fmt.Fprintf(os.Stderr, "ndi: invalid project name %q\n", name)
-		return 2
+		if strings.Contains(rawName, "/") || strings.HasPrefix(rawName, "~") {
+			var err error
+			name, rootOverride, err = resolveNewProject(cfg, rawName)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "ndi: %v\n", err)
+				return 2
+			}
+		} else {
+			fmt.Fprintf(os.Stderr, "ndi: invalid project name %q\n", rawName)
+			return 2
+		}
 	}
 	var cmdArgs []string
 	if len(args) > 1 {
@@ -876,7 +887,7 @@ func cmdProject(cfg envCfg, args []string) int {
 		}
 	}
 
-	cfgFile, root, err := ensureProjectConfig(cfg, name, "")
+	cfgFile, root, err := ensureProjectConfig(cfg, name, rootOverride)
 	if err != nil {
 		notifyError(fmt.Sprintf("ndi: project %s: %v", name, err))
 		return 1
@@ -1150,17 +1161,21 @@ func cmdPick(cfg envCfg) int {
 	}
 
 	if sel == "+ New project" {
-		raw, err := runFuzzel(context.Background(), "pick",
-			[]string{"--dmenu", "--lines=0", "--prompt", "new project> "}, "")
+		_ = os.MkdirAll(cfg.projectsDir, 0755)
+		raw, err := runPicker(context.Background(), "new", cfg.projectsDir)
+		if err != nil {
+			raw, err = runFuzzel(context.Background(), "pick",
+				[]string{"--dmenu", "--lines=0", "--prompt", "new project> "}, "")
+		}
 		if err != nil || strings.TrimSpace(raw) == "" {
 			return 0
 		}
-		name := sanitizeName(raw)
-		if !config.ValidName(name) {
-			notifyError(fmt.Sprintf("ndi: invalid project name %q", raw))
+		name, root, err := resolveNewProject(cfg, raw)
+		if err != nil {
+			notifyError(fmt.Sprintf("ndi: %v", err))
 			return 1
 		}
-		if _, _, err := ensureProjectConfig(cfg, name, filepath.Join(cfg.projectsDir, name)); err != nil {
+		if _, _, err := ensureProjectConfig(cfg, name, root); err != nil {
 			notifyError(fmt.Sprintf("ndi: create project %s: %v", name, err))
 			return 1
 		}
@@ -1179,17 +1194,79 @@ func cmdPick(cfg envCfg) int {
 		}
 	}
 
-	// User typed a brand-new project name directly into fuzzel!
-	name := sanitizeName(sel)
-	if !config.ValidName(name) {
-		notifyError(fmt.Sprintf("ndi: invalid project name %q", sel))
+	// User typed a brand-new project name or path directly into fuzzel!
+	name, root, err := resolveNewProject(cfg, sel)
+	if err != nil {
+		notifyError(fmt.Sprintf("ndi: %v", err))
 		return 1
 	}
-	if _, _, err := ensureProjectConfig(cfg, name, filepath.Join(cfg.projectsDir, name)); err != nil {
+	if _, _, err := ensureProjectConfig(cfg, name, root); err != nil {
 		notifyError(fmt.Sprintf("ndi: create project %s: %v", name, err))
 		return 1
 	}
 	return cmdProject(cfg, []string{"--gui", name})
+}
+
+func resolveNewProject(cfg envCfg, raw string) (string, string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", "", fmt.Errorf("invalid project name %q", raw)
+	}
+	expanded := config.ExpandHome(s, cfg.home)
+	var root string
+	if filepath.IsAbs(expanded) {
+		root = filepath.Clean(expanded)
+	} else {
+		clean := filepath.Clean(expanded)
+		if !filepath.IsLocal(clean) || clean == "." {
+			return "", "", fmt.Errorf("invalid project path %q", raw)
+		}
+		root = filepath.Join(cfg.projectsDir, clean)
+	}
+	cleanProjects := filepath.Clean(cfg.projectsDir)
+	cleanHome := filepath.Clean(cfg.home)
+	if root == "/" || root == cleanHome || root == cleanProjects {
+		return "", "", fmt.Errorf("invalid project path %q", raw)
+	}
+	if st, err := os.Stat(root); err == nil && !st.IsDir() {
+		return "", "", fmt.Errorf("project path %q is not a directory", root)
+	}
+
+	base := sanitizeName(filepath.Base(root))
+	if !config.ValidName(base) {
+		return "", "", fmt.Errorf("invalid project name %q", raw)
+	}
+
+	if !projectNameCollides(cfg, base, root) {
+		return base, root, nil
+	}
+	var altRaw string
+	if rel, err := filepath.Rel(cleanProjects, root); err == nil && filepath.IsLocal(rel) {
+		altRaw = rel
+	} else {
+		altRaw = filepath.Base(filepath.Dir(root)) + "-" + filepath.Base(root)
+	}
+	alt := sanitizeName(altRaw)
+	if config.ValidName(alt) && !projectNameCollides(cfg, alt, root) {
+		return alt, root, nil
+	}
+	return "", "", fmt.Errorf("project name %q already exists with a different root", base)
+}
+
+func projectNameCollides(cfg envCfg, name, root string) bool {
+	file := filepath.Join(cfg.configDir, "projects", name, "_project")
+	if _, err := os.Stat(file); err != nil {
+		return false
+	}
+	pol, err := config.ParseFile(file, cfg.home)
+	if err != nil {
+		return true
+	}
+	existingRoot := pol.Root
+	if existingRoot == "" {
+		existingRoot = filepath.Join(cfg.projectsDir, name)
+	}
+	return filepath.Clean(existingRoot) != filepath.Clean(root)
 }
 
 func sanitizeName(s string) string {
@@ -1261,7 +1338,7 @@ func cmdEdit(cfg envCfg, args []string) int {
 			_ = cmd.Run()
 		}
 	case "Add folder (ro)", "Add folder (rw)":
-		p, err := runPicker(context.Background(), cfg.home, false)
+		p, err := runPicker(context.Background(), "path", cfg.home)
 		if err != nil || p == "" {
 			return 0
 		}
@@ -1295,15 +1372,18 @@ type promptEvent struct {
 	Args      []string  `json:"args"`
 }
 
-func runPicker(ctx context.Context, startOrInit string, textMode bool) (string, error) {
+func runPicker(ctx context.Context, mode, startOrInit string) (string, error) {
 	bin, err := exec.LookPath(pickPathBin)
 	if err != nil {
 		return "", err
 	}
 	var args []string
-	if textMode {
+	switch mode {
+	case "text":
 		args = []string{"--text", startOrInit}
-	} else {
+	case "new":
+		args = []string{"--new", startOrInit}
+	default:
 		args = []string{startOrInit}
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
@@ -1477,7 +1557,7 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 			start = filepath.Dir(ev.Args[0])
 		}
 		pctx, pcancel := context.WithDeadline(context.Background(), ev.Expires)
-		folder, _ := runPicker(pctx, start, false)
+		folder, _ := runPicker(pctx, "path", start)
 		pcancel()
 		if folder == "" {
 			send("deny", "", "", "")
