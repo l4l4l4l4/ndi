@@ -733,9 +733,9 @@ func cmdApp(cfg envCfg, args []string) int {
 		if _, err := os.Stat(pw); err == nil {
 			bargs = append(bargs, "--ro-bind", pw, runUser+"/pipewire-0")
 		}
-		pulse := filepath.Join(rt, "pulse/native")
-		if _, err := os.Stat(pulse); err == nil {
-			bargs = append(bargs, "--dir", runUser+"/pulse", "--ro-bind", pulse, runUser+"/pulse/native")
+		pulseDir := filepath.Join(rt, "pulse")
+		if _, err := os.Stat(filepath.Join(pulseDir, "native")); err == nil {
+			bargs = append(bargs, "--ro-bind", pulseDir, runUser+"/pulse")
 		}
 	}
 	if waylandSock != "" {
