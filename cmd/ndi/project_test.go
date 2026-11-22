@@ -115,3 +115,58 @@ func TestResolveNewProject(t *testing.T) {
 		}
 	})
 }
+
+func TestDiscoverProjectsPrunesDeletedFolders(t *testing.T) {
+	home := t.TempDir()
+	cfg := envCfg{
+		home:        home,
+		configDir:   filepath.Join(home, ".config/ndi"),
+		projectsDir: filepath.Join(home, "projects"),
+	}
+
+	// Create two projects under projectsDir and one outside.
+	aliveRoot := filepath.Join(cfg.projectsDir, "alive")
+	deletedRoot := filepath.Join(cfg.projectsDir, "my-meshcoveragecalculator")
+	externalRoot := filepath.Join(home, "external", "mountproj")
+
+	for _, tc := range []struct {
+		name string
+		root string
+	}{
+		{"alive", aliveRoot},
+		{"my-meshcoveragecalculator", deletedRoot},
+		{"mountproj", externalRoot},
+	} {
+		if _, _, err := ensureProjectConfig(cfg, tc.name, tc.root); err != nil {
+			t.Fatal(err)
+		}
+		touchMRU(cfg, tc.name)
+	}
+
+	// Delete the local project folder and simulate unmounting the external one.
+	if err := os.RemoveAll(deletedRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(externalRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	items := discoverProjects(cfg)
+	if len(items) != 1 || items[0].name != "alive" {
+		t.Fatalf("expected only alive project, got %+v", items)
+	}
+
+	// Local deleted project config & MRU should be pruned.
+	if exists(filepath.Join(cfg.configDir, "projects", "my-meshcoveragecalculator")) {
+		t.Fatalf("expected deleted local project config to be pruned")
+	}
+	if exists(filepath.Join(mruDir(cfg), "my-meshcoveragecalculator")) {
+		t.Fatalf("expected deleted local project MRU to be pruned")
+	}
+
+	// External project config should be preserved while hidden.
+	if !exists(filepath.Join(cfg.configDir, "projects", "mountproj", "_project")) {
+		t.Fatalf("expected external project config to be preserved")
+	}
+}
+

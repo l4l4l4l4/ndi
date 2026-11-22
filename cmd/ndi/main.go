@@ -828,8 +828,10 @@ func ensureProjectConfig(cfg envCfg, name, rootOverride string) (string, string,
 		if root == "" {
 			root = filepath.Join(cfg.projectsDir, name)
 		}
-		_ = os.MkdirAll(root, 0755)
-		return file, root, nil
+		if rootOverride == "" || filepath.Clean(root) == filepath.Clean(rootOverride) || dirExists(root) {
+			_ = os.MkdirAll(root, 0755)
+			return file, root, nil
+		}
 	}
 	root := rootOverride
 	if root == "" {
@@ -1069,7 +1071,52 @@ func touchMRU(cfg envCfg, name string) {
 	_ = os.Chtimes(p, now, now)
 }
 
+func dirExists(p string) bool {
+	if p == "" {
+		return false
+	}
+	st, err := os.Stat(p)
+	return err == nil && st.IsDir()
+}
+
+func isUnderDir(path, base string) bool {
+	if path == "" || base == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(base), filepath.Clean(path))
+	return err == nil && rel != "." && filepath.IsLocal(rel)
+}
+
+// pruneMissingProjects removes stale project registrations whose root folder
+// under cfg.projectsDir has been deleted. Projects outside cfg.projectsDir
+// (e.g. removable mounts) are left intact on disk and merely hidden while absent.
+func pruneMissingProjects(cfg envCfg) bool {
+	if !dirExists(cfg.projectsDir) {
+		return false
+	}
+	st, err := config.LoadStore(cfg.configDir, cfg.home, cfg.projectsDir)
+	if err != nil {
+		return false
+	}
+	pruned := false
+	for name, p := range st.Projects {
+		if p.Base.Root == "" || dirExists(p.Base.Root) {
+			continue
+		}
+		if !isUnderDir(p.Base.Root, cfg.projectsDir) {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(cfg.configDir, "projects", name))
+		_ = os.Remove(filepath.Join(mruDir(cfg), name))
+		pruned = true
+	}
+	return pruned
+}
+
 func discoverProjects(cfg envCfg) []projItem {
+	if pruneMissingProjects(cfg) && cfg.socket != "" {
+		_, _ = ctlRequest(cfg.socket, "POST", "/sync", nil, 5*time.Second)
+	}
 	byName := make(map[string]projItem)
 	mruTime := func(name string) int64 {
 		if st, err := os.Stat(filepath.Join(mruDir(cfg), name)); err == nil {
@@ -1081,6 +1128,9 @@ func discoverProjects(cfg envCfg) []projItem {
 	// 1. Registered projects in ~/.config/ndi/projects/*
 	if st, err := config.LoadStore(cfg.configDir, cfg.home, cfg.projectsDir); err == nil {
 		for name, p := range st.Projects {
+			if p.Base.Root != "" && !dirExists(p.Base.Root) {
+				continue
+			}
 			byName[name] = projItem{name: name, root: p.Base.Root, mru: mruTime(name)}
 		}
 	}
@@ -1266,6 +1316,9 @@ func projectNameCollides(cfg envCfg, name, root string) bool {
 	if existingRoot == "" {
 		existingRoot = filepath.Join(cfg.projectsDir, name)
 	}
+	if !dirExists(existingRoot) {
+		return false
+	}
 	return filepath.Clean(existingRoot) != filepath.Clean(root)
 }
 
@@ -1287,6 +1340,9 @@ func sanitizeName(s string) string {
 // -----------------------------------------------------------------------------
 
 func cmdEdit(cfg envCfg, args []string) int {
+	if pruneMissingProjects(cfg) && cfg.socket != "" {
+		_, _ = ctlRequest(cfg.socket, "POST", "/sync", nil, 5*time.Second)
+	}
 	var files []string
 	_ = filepath.WalkDir(cfg.configDir, func(path string, de os.DirEntry, err error) error {
 		if err != nil || de.IsDir() || strings.HasPrefix(de.Name(), ".") {
