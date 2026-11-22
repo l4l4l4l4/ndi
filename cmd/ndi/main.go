@@ -234,6 +234,26 @@ func ensureAppConfig(cfg envCfg, app string) string {
 	return path
 }
 
+func loadAutoDBusOwn(app string) []string {
+	dir := os.Getenv("NDI_DBUS_OWN_DIR")
+	if dir == "" {
+		dir = "/run/current-system/ndi/share/ndi/dbus-own"
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, app))
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		name := strings.TrimSpace(line)
+		if name == "" {
+			continue
+		}
+		out = append(out, name, name+".*")
+	}
+	return out
+}
+
 func startDBusProxy(hostBus, outSock string, talk, own []string) (*exec.Cmd, *os.File, error) {
 	proxyBin, err := exec.LookPath("xdg-dbus-proxy")
 	if err != nil {
@@ -538,12 +558,13 @@ func cmdApp(cfg envCfg, args []string) int {
 	}()
 
 	// Optional filtered D-Bus proxy.
+	dbusOwn := append(append([]string(nil), pol.DBusOwn...), loadAutoDBusOwn(app)...)
 	dbusSock := ""
-	if len(pol.DBusTalk) > 0 || len(pol.DBusOwn) > 0 {
+	if len(pol.DBusTalk) > 0 || len(dbusOwn) > 0 {
 		hostBus := filepath.Join(rt, "bus")
 		if _, err := os.Stat(hostBus); err == nil {
 			outSock := filepath.Join(tmpWork, "bus")
-			pcmd, keepPipe, err := startDBusProxy(hostBus, outSock, pol.DBusTalk, pol.DBusOwn)
+			pcmd, keepPipe, err := startDBusProxy(hostBus, outSock, pol.DBusTalk, dbusOwn)
 			if err == nil {
 				dbusSock = outSock
 				cleanups = append(cleanups, func() {

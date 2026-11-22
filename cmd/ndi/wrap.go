@@ -128,6 +128,7 @@ func generateGuiWrappers(manifestPath, excludePath, neverWrapPath, ndiBin, shell
 
 	wrappedBins := map[string]bool{}
 	seenDesktop := map[string]bool{}
+	appBusNames := map[string]map[string]bool{}
 
 	for _, entry := range manifest {
 		appDir := filepath.Join(entry.Out, "share", "applications")
@@ -174,6 +175,12 @@ func generateGuiWrappers(manifestPath, excludePath, neverWrapPath, ndiBin, shell
 			}
 
 			seenDesktop[name] = true
+			if isReverseDNSBusName(stem) {
+				if appBusNames[appName] == nil {
+					appBusNames[appName] = map[string]bool{}
+				}
+				appBusNames[appName][stem] = true
+			}
 			var outLines []string
 			for _, line := range lines {
 				switch {
@@ -198,6 +205,23 @@ func generateGuiWrappers(manifestPath, excludePath, neverWrapPath, ndiBin, shell
 				if err := os.WriteFile(filepath.Join(binOut, binName), []byte(shim), 0755); err != nil {
 					return err
 				}
+			}
+		}
+	}
+
+	if len(appBusNames) > 0 {
+		dbusOwnOut := filepath.Join(outDir, "share", "ndi", "dbus-own")
+		if err := os.MkdirAll(dbusOwnOut, 0755); err != nil {
+			return err
+		}
+		for appName, set := range appBusNames {
+			var list []string
+			for bus := range set {
+				list = append(list, bus)
+			}
+			sort.Strings(list)
+			if err := os.WriteFile(filepath.Join(dbusOwnOut, appName), []byte(strings.Join(list, "\n")+"\n"), 0644); err != nil {
+				return err
 			}
 		}
 	}
@@ -353,6 +377,32 @@ func safeWrapName(name string) string {
 		return "app"
 	}
 	return s
+}
+
+func isReverseDNSBusName(s string) bool {
+	if !strings.Contains(s, ".") {
+		return false
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+		for i, r := range p {
+			isLetter := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_'
+			isDigit := r >= '0' && r <= '9'
+			if i == 0 && !isLetter {
+				return false
+			}
+			if !isLetter && !isDigit && r != '-' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func shQuote(s string) string {
