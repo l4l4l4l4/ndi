@@ -14,6 +14,7 @@ func TestParseAndAppendRoundTrip(t *testing.T) {
 	for _, line := range []string{
 		"gpu",
 		"audio",
+		"camera",
 		"internet",
 		"rw ~/Downloads",
 		"ro ~/.password-store",
@@ -31,8 +32,8 @@ func TestParseAndAppendRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseFile: %v", err)
 	}
-	if !p.GPU || !p.Audio || !p.Internet {
-		t.Fatalf("expected gpu/audio/internet true, got %+v", p)
+	if !p.GPU || !p.Audio || !p.Camera || !p.Internet {
+		t.Fatalf("expected gpu/audio/camera/internet true, got %+v", p)
 	}
 	if !reflect.DeepEqual(p.RW, []string{"/home/alice/Downloads"}) {
 		t.Fatalf("unexpected RW: %v", p.RW)

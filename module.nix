@@ -87,6 +87,7 @@ let
     lib.concatStringsSep "\n" (
       lib.optional (p.gpu or false) "gpu"
       ++ lib.optional (p.audio or false) "audio"
+      ++ lib.optional (p.camera or false) "camera"
       ++ lib.optional (p.internet or false) "internet"
       ++ lib.optional (p.localhost or false) "localhost"
       ++ map (x: "ro ${x}") (p.ro or [ ])
@@ -461,6 +462,7 @@ in
         dbusOwn = mkOption { type = types.listOf types.str; default = [ ]; };
         gpu = mkOption { type = types.bool; default = true; };
         audio = mkOption { type = types.bool; default = true; };
+        camera = mkOption { type = types.bool; default = false; };
         internet = mkOption { type = types.bool; default = false; };
         localhost = mkOption { type = types.bool; default = false; };
         extraConfig = mkOption { type = types.lines; default = ""; };

@@ -435,11 +435,21 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 				addDom(dom, `file read/write/append/truncate /dev/nvidia\*`)
 				addDom(dom, `file read/write/append/truncate /dev/nvidia-caps/\*`)
 			}
-			if p.Audio {
+			if p.Audio || p.Camera {
 				addDom(dom, fmt.Sprintf("network unix stream connect /run/user/%d/pipewire-0", s.uid))
+			}
+			if p.Audio {
 				addDom(dom, fmt.Sprintf("network unix stream connect /run/user/%d/pulse/native", s.uid))
 				addDom(dom, "network unix stream connect /var/run/pulse/native")
 			}
+		}
+		if p.Camera {
+			addDom(dom, `file read/write/append/truncate /dev/video\*`)
+			addDom(dom, `file read/write/append/truncate /dev/media\*`)
+			addDom(dom, `file read /dev/v4l/\*`)
+			addDom(dom, `file read /dev/v4l/\{\*\}/\*`)
+			addDom(dom, `file read /dev/media/\*`)
+			addDom(dom, `file read /dev/media/\{\*\}/\*`)
 		}
 
 		roGrp := groupTag("RO", tag)

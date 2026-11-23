@@ -260,3 +260,28 @@ func TestLocalhostAndProgramDefaults(t *testing.T) {
 		t.Fatalf("localhost must not grant full internet")
 	}
 }
+
+func TestCompileCameraGrant(t *testing.T) {
+	s := NewSyncer(1000, "/home/u")
+	st := config.Store{
+		Apps: map[string]config.Policy{
+			"chromium": {Camera: true},
+			"notes":    {},
+		},
+	}
+	_, doms := s.Compile(st, Defaults{})
+	chrome := doms[AppDomain("chromium")]
+	if !chrome[`file read/write/append/truncate /dev/video\*`] {
+		t.Fatalf("expected /dev/video* rule when camera granted")
+	}
+	if !chrome[`file read/write/append/truncate /dev/media\*`] {
+		t.Fatalf("expected /dev/media* rule when camera granted")
+	}
+	if !chrome["network unix stream connect /run/user/1000/pipewire-0"] {
+		t.Fatalf("expected pipewire-0 connect rule when camera granted")
+	}
+	notes := doms[AppDomain("notes")]
+	if notes[`file read/write/append/truncate /dev/video\*`] {
+		t.Fatalf("camera rule must not be emitted without camera grant")
+	}
+}

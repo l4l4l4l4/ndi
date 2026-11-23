@@ -28,6 +28,7 @@ type Policy struct {
 	Localhost     bool
 	Audio         bool
 	GPU           bool
+	Camera        bool
 }
 
 // ProjectSpec holds a project's shared _project policy plus per-program overrides.
@@ -102,6 +103,8 @@ func ParseFile(path, home string) (Policy, error) {
 			p.Audio = true
 		case "gpu":
 			p.GPU = true
+		case "camera":
+			p.Camera = true
 		case "session-shell":
 			if len(fields) >= 2 && ValidName(fields[1]) {
 				p.SessionShells = appendUnique(p.SessionShells, fields[1])
@@ -160,6 +163,7 @@ func Merge(base, extra Policy) Policy {
 		Localhost: base.Localhost || extra.Localhost,
 		Audio:     base.Audio || extra.Audio,
 		GPU:       base.GPU || extra.GPU,
+		Camera:    base.Camera || extra.Camera,
 	}
 	if extra.Root != "" {
 		out.Root = extra.Root

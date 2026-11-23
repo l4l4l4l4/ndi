@@ -228,7 +228,7 @@ func ensureAppConfig(cfg envCfg, app string) string {
 	}
 	starter := fmt.Sprintf(`# ndi policy for GUI app: %s
 # Inherits Nix defaults from /etc/ndi/defaults/app
-# Directives: ro <path>, rw <path>, internet, unix <sock>, dbus talk|own <name>, gpu, audio
+# Directives: ro <path>, rw <path>, internet, unix <sock>, dbus talk|own <name>, gpu, audio, camera
 `, app)
 	_ = os.WriteFile(path, []byte(starter), 0644)
 	return path
@@ -728,11 +728,25 @@ func cmdApp(cfg envCfg, args []string) int {
 			}
 		}
 	}
-	if pol.Audio {
+	if pol.Camera {
+		for _, pat := range []string{"/dev/video*", "/dev/media*"} {
+			if matches, _ := filepath.Glob(pat); len(matches) > 0 {
+				for _, m := range matches {
+					bargs = append(bargs, "--dev-bind", m, m)
+				}
+			}
+		}
+		if _, err := os.Stat("/dev/v4l"); err == nil {
+			bargs = append(bargs, "--ro-bind", "/dev/v4l", "/dev/v4l")
+		}
+	}
+	if pol.Audio || pol.Camera {
 		pw := filepath.Join(rt, "pipewire-0")
 		if _, err := os.Stat(pw); err == nil {
 			bargs = append(bargs, "--ro-bind", pw, runUser+"/pipewire-0")
 		}
+	}
+	if pol.Audio {
 		pulseDir := filepath.Join(rt, "pulse")
 		if _, err := os.Stat(filepath.Join(pulseDir, "native")); err == nil {
 			bargs = append(bargs, "--ro-bind", pulseDir, runUser+"/pulse")
@@ -1372,10 +1386,10 @@ func cmdEdit(cfg envCfg, args []string) int {
 	}
 	target := filepath.Join(cfg.configDir, rel)
 
-	// Quick action menu: open in editor, add folder, or toggle internet.
+	// Quick action menu: open in editor, add folder, or toggle internet/camera.
 	act, err := runFuzzel(context.Background(), "edit",
-		[]string{"--dmenu", "--lines=4", "--prompt", rel + "> "},
-		"Edit file\nAdd folder (ro)\nAdd folder (rw)\nAllow internet\n")
+		[]string{"--dmenu", "--lines=5", "--prompt", rel + "> "},
+		"Edit file\nAdd folder (ro)\nAdd folder (rw)\nAllow internet\nAllow camera\n")
 	if err != nil || act == "" {
 		return 0
 	}
@@ -1408,6 +1422,8 @@ func cmdEdit(cfg envCfg, args []string) int {
 		}
 	case "Allow internet":
 		_ = config.AppendRule(target, "internet", -1, -1)
+	case "Allow camera":
+		_ = config.AppendRule(target, "camera", -1, -1)
 	}
 	_, _ = ctlRequest(cfg.socket, "POST", "/sync", nil, 5*time.Second)
 	return 0
