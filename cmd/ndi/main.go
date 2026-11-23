@@ -839,7 +839,7 @@ func cmdApp(cfg envCfg, args []string) int {
 	// Bind declared ro / rw / unix paths.
 	bargs = appendPolicyBinds(bargs, pol, cfg.home, runUser)
 
-	bargs = append(bargs, "--chdir", appHome, "--", texecBin, "3", tomoyo.AppDomain(app), "--")
+	bargs = append(bargs, "--chdir", appHome, "--", texecBin, "--wait", "3", tomoyo.AppDomain(app), "--")
 	bargs = append(bargs, cmdArgs...)
 
 	env := stripWrapperPath(os.Environ())
