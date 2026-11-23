@@ -66,3 +66,27 @@ func TestAppendPolicyBindsUsesDevBindForDevices(t *testing.T) {
 		t.Fatalf("expected --dev-bind for /dev/dri:\ngot:  %v\nwant: %v", got, want)
 	}
 }
+
+func TestAppHelpers(t *testing.T) {
+	if !appSharesHostTmp(config.Policy{RW: []string{"/tmp"}}) {
+		t.Fatalf("expected rw /tmp to enable host /tmp sharing")
+	}
+	if !appSharesHostTmp(config.Policy{RW: []string{"/tmp/"}}) {
+		t.Fatalf("expected rw /tmp/ to enable host /tmp sharing")
+	}
+	if appSharesHostTmp(config.Policy{RO: []string{"/tmp"}}) {
+		t.Fatalf("ro /tmp must not enable host /tmp bind")
+	}
+	if !hasPortalTalk([]string{"org.freedesktop.Notifications", "org.freedesktop.portal.*"}) {
+		t.Fatalf("expected portal wildcard to match")
+	}
+	if hasPortalTalk([]string{"org.freedesktop.Notifications"}) {
+		t.Fatalf("unexpected portal match")
+	}
+	if got := extractPortalURI([]string{"chromium", "--new-tab", "https://example.com"}); got != "https://example.com" {
+		t.Fatalf("got %q, want https://example.com", got)
+	}
+	if got := extractPortalURI([]string{"chromium", "--version"}); got != "" {
+		t.Fatalf("expected empty URI, got %q", got)
+	}
+}

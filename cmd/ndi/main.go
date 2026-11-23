@@ -480,6 +480,36 @@ func runAppHook(cfg envCfg, app, appHome, phase string) {
 	}
 }
 
+func hasPortalTalk(talk []string) bool {
+	for _, t := range talk {
+		if t == "org.freedesktop.portal.*" || t == "org.freedesktop.portal.Desktop" {
+			return true
+		}
+	}
+	return false
+}
+
+func extractPortalURI(cmdArgs []string) string {
+	for _, a := range cmdArgs[1:] {
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		if strings.Contains(a, "://") || strings.HasPrefix(a, "mailto:") {
+			return a
+		}
+	}
+	return ""
+}
+
+func appSharesHostTmp(pol config.Policy) bool {
+	for _, p := range pol.RW {
+		if filepath.Clean(p) == "/tmp" {
+			return true
+		}
+	}
+	return false
+}
+
 func cmdApp(cfg envCfg, args []string) int {
 	if len(args) < 1 {
 		fmt.Fprintln(os.Stderr, "usage: ndi app <name> [-- command [args...]]")
@@ -501,9 +531,26 @@ func cmdApp(cfg envCfg, args []string) int {
 	if len(cmdArgs) == 0 {
 		cmdArgs = []string{app}
 	}
-	// If already inside an ndi sandbox, exec the unwrapped binary directly.
-	if os.Getenv("NDI_SCOPE") != "" {
+	// If already inside an ndi sandbox:
+	// - Cross-app URI launches (e.g. ayugram -> chromium via $BROWSER/desktop)
+	//   delegate to the host's xdg-desktop-portal instead of spawning the target
+	//   app inside the caller's sandbox & TOMOYO domain.
+	// - Same-app launches exec the unwrapped binary directly.
+	if scope := os.Getenv("NDI_SCOPE"); scope != "" {
 		env := stripWrapperPath(os.Environ())
+		if scope != "app:"+app && os.Getenv("DBUS_SESSION_BUS_ADDRESS") != "" {
+			if uri := extractPortalURI(cmdArgs); uri != "" {
+				if xdgOpen, err := lookPathInEnv("xdg-open", env); err == nil {
+					cmd := exec.Command(xdgOpen, uri)
+					cmd.Env = setEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL", "1")
+					cmd.Stdout = os.Stdout
+					cmd.Stderr = os.Stderr
+					if err := cmd.Run(); err == nil {
+						return 0
+					}
+				}
+			}
+		}
 		bin := cmdArgs[0]
 		if !filepath.IsAbs(bin) {
 			if p, err := lookPathInEnv(bin, env); err == nil {
@@ -622,8 +669,12 @@ func cmdApp(cfg envCfg, args []string) int {
 		}
 		if dbusSock != "" {
 			env = setEnv(env, "DBUS_SESSION_BUS_ADDRESS", "unix:path="+dbusSock)
+			if hasPortalTalk(pol.DBusTalk) {
+				env = setEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL", "1")
+			}
 		} else {
 			env = unsetEnv(env, "DBUS_SESSION_BUS_ADDRESS")
+			env = unsetEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL")
 		}
 		targs := append([]string{tomoyo.SelfDomainPath, tomoyo.AppDomain(app), "--"}, cmdArgs...)
 		cmd := exec.Command(texecBin, targs...)
@@ -694,11 +745,23 @@ func cmdApp(cfg envCfg, args []string) int {
 		"--tmpfs", "/run",
 		"--dir", "/run/user",
 		"--dir", runUser,
-		"--tmpfs", "/tmp", "--chmod", "1777", "/tmp",
 		"--proc", "/proc",
 		"--dev", "/dev",
 		"--tmpfs", "/dev/shm", "--chmod", "1777", "/dev/shm",
 		"--ro-bind", "/sys", "/sys",
+	}
+	if appSharesHostTmp(pol) {
+		bargs = append(bargs, "--bind", "/tmp", "/tmp")
+		if _, err := os.Stat("/tmp/ndi"); err == nil {
+			bargs = append(bargs, "--tmpfs", "/tmp/ndi", "--chmod", "0700", "/tmp/ndi")
+		}
+	} else {
+		appTmp := filepath.Join("/tmp/ndi", "app-"+app)
+		if err := os.MkdirAll(appTmp, 0700); err == nil {
+			bargs = append(bargs, "--bind", appTmp, "/tmp")
+		} else {
+			bargs = append(bargs, "--tmpfs", "/tmp", "--chmod", "1777", "/tmp")
+		}
 	}
 	if sysTarget != "" {
 		bargs = append(bargs, "--symlink", sysTarget, "/run/current-system")
@@ -792,8 +855,12 @@ func cmdApp(cfg envCfg, args []string) int {
 	}
 	if dbusSock != "" {
 		env = setEnv(env, "DBUS_SESSION_BUS_ADDRESS", "unix:path="+runUser+"/bus")
+		if hasPortalTalk(pol.DBusTalk) {
+			env = setEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL", "1")
+		}
 	} else {
 		env = unsetEnv(env, "DBUS_SESSION_BUS_ADDRESS")
+		env = unsetEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL")
 	}
 
 	cmd := exec.Command(bwrapBin, bargs...)
