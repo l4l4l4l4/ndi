@@ -1548,6 +1548,8 @@ func formatPromptHeader(ev promptEvent, home string) string {
 		what = fmt.Sprintf("internet: %s:%s (%s)", ev.Args[2], ev.Args[3], ev.Args[1])
 	} else if ev.Type == "network" && len(ev.Args) >= 3 && ev.Args[0] == "unix" {
 		what = fmt.Sprintf("unix socket: %s", config.ContractHome(ev.Args[2], home))
+	} else if ev.Type == "file" && len(ev.Args) >= 2 {
+		what = fmt.Sprintf("%s: %s -> %s", ev.Operation, config.ContractHome(ev.Args[0], home), config.ContractHome(ev.Args[1], home))
 	} else if ev.Type == "file" && len(ev.Args) >= 1 {
 		what = fmt.Sprintf("%s: %s", ev.Operation, config.ContractHome(ev.Args[0], home))
 	}
@@ -1659,6 +1661,11 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 		choices = append(choices, "Folder…")
 	}
 	choices = append(choices, "Pattern…")
+	if hasProg {
+		choices = append(choices, "Deny always…")
+	} else {
+		choices = append(choices, "Deny always")
+	}
 
 	ctx, cancel := context.WithDeadline(context.Background(), ev.Expires)
 	sel, err := runFuzzel(ctx, "prompt",
@@ -1728,6 +1735,13 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 			return
 		}
 		send("pattern", scope, mode, pat)
+	case picked == "Deny always…", picked == "Deny always":
+		scope, _, ok := pickModeAndScope(false)
+		if !ok {
+			send("deny", "", "", "")
+			return
+		}
+		send("deny-always", scope, "", "")
 	default:
 		send("deny", "", "", "")
 	}

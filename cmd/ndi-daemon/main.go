@@ -40,7 +40,7 @@ type PromptEvent struct {
 
 type Decision struct {
 	Token  string `json:"token"`
-	Action string `json:"action"` // "deny", "allow", "folder", "pattern"
+	Action string `json:"action"` // "deny", "deny-always", "allow", "folder", "pattern"
 	Scope  string `json:"scope"`  // "program", "global" (program across all projects), or "project" (ignored for apps)
 	Mode   string `json:"mode"`   // "ro" or "rw"
 	Value  string `json:"value"`  // folder path or wildcard pattern
@@ -146,16 +146,17 @@ func (d *daemon) wakeWaiters() {
 	d.mu.Unlock()
 }
 
-// storeAllows checks the latest parsed policy for (kind, name, prog).
-// This covers already-running multi-threaded processes (all TIDs) that started
-// before their per-program TOMOYO subdomain existed, while staying strictly
-// in sync with edits/removals in ~/.config/ndi.
-func (d *daemon) storeAllows(kind, name, prog string, q tomoyo.Request) bool {
+func (d *daemon) effectivePolicy(kind, name, prog string) (config.Policy, bool) {
 	d.storeMu.RLock()
+	defer d.storeMu.RUnlock()
 	var pol config.Policy
 	switch kind {
 	case "app":
 		pol = config.Merge(d.defs.App, d.store.Apps[name])
+		if d.home != "" && name != "" {
+			pol.RW = append(pol.RW, filepath.Join(d.home, ".local/share/ndi/homes", name))
+		}
+		return pol, true
 	case "project":
 		proj := d.store.Projects[name]
 		pol = config.Merge(d.defs.Project, proj.Base)
@@ -170,11 +171,46 @@ func (d *daemon) storeAllows(kind, name, prog string, q tomoyo.Request) bool {
 				pol = config.Merge(pol, pp)
 			}
 		}
+		if name != "" {
+			pol.RW = append(pol.RW, filepath.Join("/tmp/ndi", "project-"+name))
+			if d.home != "" {
+				pol.RW = append(pol.RW, filepath.Join(d.home, ".local/state/ndi/projects", name))
+			}
+			if pol.Root != "" {
+				pol.RW = append(pol.RW, pol.Root)
+			}
+		}
+		return pol, true
 	default:
-		d.storeMu.RUnlock()
+		return config.Policy{}, false
+	}
+}
+
+func policyAllowsPath(pol config.Policy, target string, readOnly bool) bool {
+	for _, r := range pol.RW {
+		if matchSimple(r, target) {
+			return true
+		}
+	}
+	if readOnly {
+		for _, r := range pol.RO {
+			if matchSimple(r, target) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// storeAllows checks the latest parsed policy for (kind, name, prog).
+// This covers already-running multi-threaded processes (all TIDs) that started
+// before their per-program TOMOYO subdomain existed, while staying strictly
+// in sync with edits/removals in ~/.config/ndi.
+func (d *daemon) storeAllows(kind, name, prog string, q tomoyo.Request) bool {
+	pol, ok := d.effectivePolicy(kind, name, prog)
+	if !ok {
 		return false
 	}
-	d.storeMu.RUnlock()
 
 	if q.Type == "network" && len(q.Args) > 0 {
 		if q.Args[0] == "inet" {
@@ -196,14 +232,40 @@ func (d *daemon) storeAllows(kind, name, prog string, q tomoyo.Request) bool {
 		return false
 	}
 	if q.Type == "file" && len(q.Args) > 0 {
-		target := q.Args[0]
-		for _, r := range pol.RW {
-			if matchSimple(r, target) {
-				return true
+		ro := isReadOnlyOp(q.Operation)
+		for _, target := range q.Args {
+			if !policyAllowsPath(pol, target, ro) {
+				return false
 			}
 		}
-		if isReadOnlyOp(q.Operation) {
-			for _, r := range pol.RO {
+		return true
+	}
+	return false
+}
+
+// storeDenies checks whether the effective policy explicitly silences prompts
+// for q via a "deny" directive.
+func (d *daemon) storeDenies(kind, name, prog string, q tomoyo.Request) bool {
+	pol, ok := d.effectivePolicy(kind, name, prog)
+	if !ok {
+		return false
+	}
+	if q.Type == "network" && len(q.Args) > 0 {
+		if q.Args[0] == "inet" {
+			return pol.DenyInternet
+		}
+		if q.Args[0] == "unix" && len(q.Args) >= 3 {
+			for _, r := range pol.Deny {
+				if matchSimple(r, q.Args[2]) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if q.Type == "file" && len(q.Args) > 0 {
+		for _, target := range q.Args {
+			for _, r := range pol.Deny {
 				if matchSimple(r, target) {
 					return true
 				}
@@ -312,6 +374,9 @@ func (d *daemon) decide(ctx context.Context, q tomoyo.Request) bool {
 	if d.storeAllows(kind, name, prog, q) {
 		return true
 	}
+	if d.storeDenies(kind, name, prog, q) {
+		return false
+	}
 	// Deadlock guard: the kernel holds inode_lock(parent_dir) during directory-mutating
 	// ops while sleeping in tomoyo_supervisor. Sleeping on a mutation directly inside
 	// /run/user/<uid> deadlocks fuzzel/Wayland (lookup_open on /run/user/<uid>).
@@ -385,6 +450,7 @@ func (d *daemon) applyDecision(dec Decision) error {
 		return nil
 	}
 
+	denyAlways := dec.Action == "deny-always"
 	ev := pq.event
 	var targetFile string
 	if ev.Kind == "app" {
@@ -405,14 +471,22 @@ func (d *daemon) applyDecision(dec Decision) error {
 	switch ev.Type {
 	case "network":
 		if len(ev.Args) > 0 && ev.Args[0] == "inet" {
-			ruleLine = "internet"
+			if denyAlways {
+				ruleLine = "deny internet"
+			} else {
+				ruleLine = "internet"
+			}
 			lr.internet = true
 		} else if len(ev.Args) >= 3 && ev.Args[0] == "unix" {
 			sock := ev.Args[2]
 			if dec.Action == "pattern" && dec.Value != "" {
 				sock = config.ExpandHome(dec.Value, d.home)
 			}
-			ruleLine = "unix " + config.ContractHome(sock, d.home)
+			if denyAlways {
+				ruleLine = "deny unix " + config.ContractHome(sock, d.home)
+			} else {
+				ruleLine = "unix " + config.ContractHome(sock, d.home)
+			}
 			lr.unix = sock
 		}
 	case "file":
@@ -427,6 +501,15 @@ func (d *daemon) applyDecision(dec Decision) error {
 			rw = false
 		}
 		path := ev.Args[0]
+		if len(ev.Args) >= 2 {
+			// For 2-path ops (link/rename), target whichever path isn't already allowed.
+			if pol, ok := d.effectivePolicy(ev.Kind, ev.Name, ev.Program); ok {
+				ro := isReadOnlyOp(ev.Operation)
+				if policyAllowsPath(pol, ev.Args[0], ro) && !policyAllowsPath(pol, ev.Args[1], ro) {
+					path = ev.Args[1]
+				}
+			}
+		}
 		switch dec.Action {
 		case "folder":
 			if dec.Value == "" {
@@ -440,7 +523,7 @@ func (d *daemon) applyDecision(dec Decision) error {
 				return errors.New("empty pattern")
 			}
 			path = config.ExpandHome(dec.Value, d.home)
-		case "allow":
+		case "allow", "deny-always":
 			// Scope single file access (including not-yet-created files on create/mksock)
 			// to its parent directory so sibling/temp files don't immediately re-prompt.
 			// Never call os.Lstat(path) during directory-mutating ops (create/unlink/rename/...)
@@ -461,13 +544,19 @@ func (d *daemon) applyDecision(dec Decision) error {
 				}
 			}
 		}
-		verb := "ro"
-		if rw {
-			verb = "rw"
+		if denyAlways {
+			ruleLine = "deny " + config.ContractHome(path, d.home)
+			lr.path = path
+			lr.rw = true
+		} else {
+			verb := "ro"
+			if rw {
+				verb = "rw"
+			}
+			ruleLine = verb + " " + config.ContractHome(path, d.home)
+			lr.path = path
+			lr.rw = rw
 		}
-		ruleLine = verb + " " + config.ContractHome(path, d.home)
-		lr.path = path
-		lr.rw = rw
 	}
 
 	var persistErr error
@@ -476,19 +565,20 @@ func (d *daemon) applyDecision(dec Decision) error {
 			log.Printf("ndi-daemon: persist rule %q to %s: %v", ruleLine, targetFile, err)
 			persistErr = err
 		} else {
-			// Reload in-memory store immediately so storeAllows covers follow-up
-			// misses right away, then push the kernel TOMOYO diff asynchronously
-			// so /decide never times out under heavy I/O or watchConfig contention.
+			// Reload in-memory store immediately so storeAllows/storeDenies covers
+			// follow-up misses right away; push kernel TOMOYO diff async for allows.
 			if st, err := config.LoadStore(d.configDir, d.home, d.projectsDir); err == nil {
 				d.storeMu.Lock()
 				d.store = st
 				d.storeMu.Unlock()
 			}
-			d.triggerAsyncSync()
+			if !denyAlways {
+				d.triggerAsyncSync()
+			}
 		}
 	}
 
-	// Release any other pending queries now covered by this grant.
+	// Release any other pending queries now covered by this decision.
 	d.mu.Lock()
 	for tok, other := range d.pending {
 		sameScope := false
@@ -500,15 +590,26 @@ func (d *daemon) applyDecision(dec Decision) error {
 			sameScope = other.event.Kind == "project" && other.event.Name == ev.Name &&
 				(dec.Scope == "project" || other.event.Program == ev.Program)
 		}
-		if sameScope && matchLive(lr, other.req) {
+		if !sameScope {
+			continue
+		}
+		if denyAlways {
+			if matchLive(lr, other.req) || d.storeDenies(other.event.Kind, other.event.Name, other.event.Program, other.req) {
+				delete(d.pending, tok)
+				other.result <- false
+			}
+		} else if matchLive(lr, other.req) || d.storeAllows(other.event.Kind, other.event.Name, other.event.Program, other.req) {
 			delete(d.pending, tok)
 			other.result <- true
 		}
 	}
 	d.mu.Unlock()
 
-	pq.result <- true
+	pq.result <- !denyAlways
 	if persistErr != nil {
+		if denyAlways {
+			return fmt.Errorf("denied once, but failed to persist rule: %w", persistErr)
+		}
 		return fmt.Errorf("allowed once, but failed to persist rule: %w", persistErr)
 	}
 	return nil
@@ -527,7 +628,11 @@ func matchLive(r liveRule, q tomoyo.Request) bool {
 		if !r.rw && !isReadOnlyOp(q.Operation) {
 			return false
 		}
-		return matchSimple(r.path, q.Args[0])
+		for _, a := range q.Args {
+			if matchSimple(r.path, a) {
+				return true
+			}
+		}
 	}
 	return false
 }

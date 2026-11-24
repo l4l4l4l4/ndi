@@ -92,6 +92,7 @@ let
       ++ lib.optional (p.localhost or false) "localhost"
       ++ map (x: "ro ${x}") (p.ro or [ ])
       ++ map (x: "rw ${x}") (p.rw or [ ])
+      ++ map (x: "deny ${x}") (p.deny or [ ])
       ++ map (x: "unix ${x}") (p.unix or [ ])
       ++ map (x: "dbus talk ${x}") (p.dbusTalk or [ ])
       ++ map (x: "dbus own ${x}") (p.dbusOwn or [ ])
@@ -103,6 +104,7 @@ let
     options = {
       ro = mkOption { type = types.listOf types.str; default = [ ]; };
       rw = mkOption { type = types.listOf types.str; default = [ ]; };
+      deny = mkOption { type = types.listOf types.str; default = [ ]; };
       unix = mkOption { type = types.listOf types.str; default = [ ]; };
       internet = mkOption { type = types.bool; default = false; };
       localhost = mkOption { type = types.bool; default = false; };
@@ -430,6 +432,7 @@ in
       project = {
         ro = mkOption { type = types.listOf types.str; default = [ ]; };
         rw = mkOption { type = types.listOf types.str; default = [ "~/Downloads" "/tmp" ]; };
+        deny = mkOption { type = types.listOf types.str; default = [ ]; };
         unix = mkOption { type = types.listOf types.str; default = [ "/tmp/*" "@*/bus/*/*" ]; };
         internet = mkOption { type = types.bool; default = false; };
         localhost = mkOption { type = types.bool; default = false; };
@@ -454,6 +457,7 @@ in
           ];
         };
         rw = mkOption { type = types.listOf types.str; default = [ ]; };
+        deny = mkOption { type = types.listOf types.str; default = [ ]; };
         unix = mkOption { type = types.listOf types.str; default = [ ]; };
         dbusTalk = mkOption {
           type = types.listOf types.str;

@@ -20,11 +20,13 @@ type Policy struct {
 	Root          string   // project root directory (projects only)
 	RO            []string // read-only paths or glob patterns
 	RW            []string // read-write paths or glob patterns
+	Deny          []string // silently denied paths/sockets or glob patterns (no prompt)
 	Unix          []string // allowed unix socket paths/patterns
 	DBusTalk      []string // xdg-dbus-proxy --talk=<name>
 	DBusOwn       []string // xdg-dbus-proxy --own=<name>
 	SessionShells []string // binaries folded into project base instead of /prog/<name>
 	Internet      bool
+	DenyInternet  bool
 	Localhost     bool
 	Audio         bool
 	GPU           bool
@@ -121,6 +123,16 @@ func ParseFile(path, home string) (Policy, error) {
 			if len(fields) >= 2 {
 				p.RW = appendUnique(p.RW, cleanPattern(ExpandHome(strings.Join(fields[1:], " "), home)))
 			}
+		case "deny":
+			if len(fields) >= 2 {
+				if fields[1] == "internet" && len(fields) == 2 {
+					p.DenyInternet = true
+				} else if fields[1] == "unix" && len(fields) >= 3 {
+					p.Deny = appendUnique(p.Deny, cleanPattern(ExpandHome(strings.Join(fields[2:], " "), home)))
+				} else {
+					p.Deny = appendUnique(p.Deny, cleanPattern(ExpandHome(strings.Join(fields[1:], " "), home)))
+				}
+			}
 		case "unix":
 			if len(fields) >= 2 {
 				p.Unix = appendUnique(p.Unix, cleanPattern(ExpandHome(strings.Join(fields[1:], " "), home)))
@@ -158,12 +170,13 @@ func appendUnique(dst []string, v string) []string {
 // Merge combines a base policy with an overlay policy.
 func Merge(base, extra Policy) Policy {
 	out := Policy{
-		Root:      base.Root,
-		Internet:  base.Internet || extra.Internet,
-		Localhost: base.Localhost || extra.Localhost,
-		Audio:     base.Audio || extra.Audio,
-		GPU:       base.GPU || extra.GPU,
-		Camera:    base.Camera || extra.Camera,
+		Root:         base.Root,
+		Internet:     base.Internet || extra.Internet,
+		DenyInternet: base.DenyInternet || extra.DenyInternet,
+		Localhost:    base.Localhost || extra.Localhost,
+		Audio:        base.Audio || extra.Audio,
+		GPU:          base.GPU || extra.GPU,
+		Camera:       base.Camera || extra.Camera,
 	}
 	if extra.Root != "" {
 		out.Root = extra.Root
@@ -180,6 +193,7 @@ func Merge(base, extra Policy) Policy {
 	}
 	out.RO = mergeSlice(base.RO, extra.RO)
 	out.RW = mergeSlice(base.RW, extra.RW)
+	out.Deny = mergeSlice(base.Deny, extra.Deny)
 	out.Unix = mergeSlice(base.Unix, extra.Unix)
 	out.DBusTalk = mergeSlice(base.DBusTalk, extra.DBusTalk)
 	out.DBusOwn = mergeSlice(base.DBusOwn, extra.DBusOwn)

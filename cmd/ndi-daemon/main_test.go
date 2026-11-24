@@ -1,8 +1,13 @@
 package main
 
 import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
+	"ndi/internal/config"
 	"ndi/internal/tomoyo"
 )
 
@@ -56,5 +61,113 @@ func TestMatchLiveWildcardDrain(t *testing.T) {
 	}
 	if !matchLive(roRule, roReq) {
 		t.Fatalf("RO ** rule should match nested pending read query")
+	}
+}
+
+func TestDenyAlwaysPersistsAndDrainsPending(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	cfgDir := filepath.Join(home, ".config/ndi")
+	d := &daemon{
+		uid:         uint32(os.Getuid()),
+		gid:         uint32(os.Getgid()),
+		home:        home,
+		configDir:   cfgDir,
+		projectsDir: filepath.Join(home, "projects"),
+		syncCh:      make(chan struct{}, 1),
+		pending:     make(map[string]*pendingQuery),
+		notify:      make(chan struct{}),
+	}
+
+	req1 := tomoyo.Request{Type: "file", Operation: "read", Args: []string{filepath.Join(home, ".claude/settings.json")}}
+	req2 := tomoyo.Request{Type: "file", Operation: "read", Args: []string{filepath.Join(home, ".claude/projects/foo")}}
+	pq1 := &pendingQuery{
+		event:  PromptEvent{Token: "t1", Kind: "project", Name: "demo", Program: "omp", Type: "file", Operation: "read", Args: req1.Args},
+		req:    req1,
+		ctx:    context.Background(),
+		result: make(chan bool, 1),
+	}
+	pq2 := &pendingQuery{
+		event:  PromptEvent{Token: "t2", Kind: "project", Name: "other", Program: "omp", Type: "file", Operation: "read", Args: req2.Args},
+		req:    req2,
+		ctx:    context.Background(),
+		result: make(chan bool, 1),
+	}
+	d.pending["t1"] = pq1
+	d.pending["t2"] = pq2
+
+	if err := d.applyDecision(Decision{Token: "t1", Action: "deny-always", Scope: "global"}); err != nil {
+		t.Fatalf("applyDecision: %v", err)
+	}
+	if got := <-pq1.result; got {
+		t.Fatalf("expected pq1 denied")
+	}
+	if got := <-pq2.result; got {
+		t.Fatalf("expected sibling global pending query pq2 drained with false")
+	}
+
+	raw, err := os.ReadFile(filepath.Join(cfgDir, "programs", "omp"))
+	if err != nil {
+		t.Fatalf("read persisted policy: %v", err)
+	}
+	if !strings.Contains(string(raw), "deny ~/.claude\n") {
+		t.Fatalf("expected 'deny ~/.claude' in policy, got:\n%s", string(raw))
+	}
+	if !d.storeDenies("project", "demo", "omp", req2) {
+		t.Fatalf("expected storeDenies to silently deny follow-up query under ~/.claude")
+	}
+}
+
+func TestTwoArgLinkTargetsUnallowedDestination(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	cfgDir := filepath.Join(home, ".config/ndi")
+	d := &daemon{
+		uid:         uint32(os.Getuid()),
+		gid:         uint32(os.Getgid()),
+		home:        home,
+		configDir:   cfgDir,
+		projectsDir: filepath.Join(home, "projects"),
+		syncCh:      make(chan struct{}, 1),
+		pending:     make(map[string]*pendingQuery),
+		notify:      make(chan struct{}),
+		store: config.Store{
+			Projects: map[string]config.ProjectSpec{
+				"TRUSTED": {Name: "TRUSTED", Base: config.Policy{Root: filepath.Join(home, "projects/TRUSTED")}},
+			},
+		},
+	}
+
+	src := filepath.Join(home, ".local/state/ndi/projects/TRUSTED/cache/uv/WHEEL")
+	dst := filepath.Join(home, "other-venv/lib/WHEEL")
+	req := tomoyo.Request{Type: "file", Operation: "link", Args: []string{src, dst}}
+
+	if d.storeAllows("project", "TRUSTED", "uv", req) {
+		t.Fatalf("link to unallowed destination must not be allowed")
+	}
+
+	pq := &pendingQuery{
+		event:  PromptEvent{Token: "tlink", Kind: "project", Name: "TRUSTED", Program: "uv", Type: "file", Operation: "link", Args: req.Args},
+		req:    req,
+		ctx:    context.Background(),
+		result: make(chan bool, 1),
+	}
+	d.pending["tlink"] = pq
+
+	if err := d.applyDecision(Decision{Token: "tlink", Action: "allow", Scope: "program"}); err != nil {
+		t.Fatalf("applyDecision: %v", err)
+	}
+	if got := <-pq.result; !got {
+		t.Fatalf("expected allow")
+	}
+	raw, err := os.ReadFile(filepath.Join(cfgDir, "projects/TRUSTED/uv"))
+	if err != nil {
+		t.Fatalf("read policy: %v", err)
+	}
+	if !strings.Contains(string(raw), "rw ~/other-venv/lib\n") {
+		t.Fatalf("expected destination dir granted, got:\n%s", string(raw))
+	}
+	if !d.storeAllows("project", "TRUSTED", "uv", req) {
+		t.Fatalf("expected link to be allowed after granting destination")
 	}
 }
