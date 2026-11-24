@@ -233,7 +233,7 @@ func (d *daemon) storeAllows(kind, name, prog string, q tomoyo.Request) bool {
 	}
 	if q.Type == "file" && len(q.Args) > 0 {
 		ro := isReadOnlyOp(q.Operation)
-		for _, target := range q.Args {
+		for _, target := range tomoyo.FilePathArgs(q.Operation, q.Args) {
 			if !policyAllowsPath(pol, target, ro) {
 				return false
 			}
@@ -264,7 +264,7 @@ func (d *daemon) storeDenies(kind, name, prog string, q tomoyo.Request) bool {
 		return false
 	}
 	if q.Type == "file" && len(q.Args) > 0 {
-		for _, target := range q.Args {
+		for _, target := range tomoyo.FilePathArgs(q.Operation, q.Args) {
 			for _, r := range pol.Deny {
 				if matchSimple(r, target) {
 					return true
@@ -382,7 +382,7 @@ func (d *daemon) decide(ctx context.Context, q tomoyo.Request) bool {
 	// /run/user/<uid> deadlocks fuzzel/Wayland (lookup_open on /run/user/<uid>).
 	if q.Type == "file" && isDirMutatingOp(q.Operation) && len(q.Args) > 0 {
 		hostRT := fmt.Sprintf("/run/user/%d", d.uid)
-		for _, a := range q.Args {
+		for _, a := range tomoyo.FilePathArgs(q.Operation, q.Args) {
 			if filepath.Dir(filepath.Clean(a)) == hostRT {
 				log.Printf("ndi-daemon: fast-denied %s on %q from %s/%s (%s) to prevent /run/user VFS deadlock", q.Operation, a, kind, name, prog)
 				return false
@@ -490,7 +490,8 @@ func (d *daemon) applyDecision(dec Decision) error {
 			lr.unix = sock
 		}
 	case "file":
-		if len(ev.Args) == 0 {
+		paths := tomoyo.FilePathArgs(ev.Operation, ev.Args)
+		if len(paths) == 0 {
 			pq.result <- false
 			return errors.New("missing file path")
 		}
@@ -500,13 +501,13 @@ func (d *daemon) applyDecision(dec Decision) error {
 		} else if dec.Mode == "ro" {
 			rw = false
 		}
-		path := ev.Args[0]
-		if len(ev.Args) >= 2 {
-			// For 2-path ops (link/rename), target whichever path isn't already allowed.
+		path := paths[0]
+		if len(paths) >= 2 {
+			// For 2-path ops (link/rename/pivot_root), target whichever path isn't already allowed.
 			if pol, ok := d.effectivePolicy(ev.Kind, ev.Name, ev.Program); ok {
 				ro := isReadOnlyOp(ev.Operation)
-				if policyAllowsPath(pol, ev.Args[0], ro) && !policyAllowsPath(pol, ev.Args[1], ro) {
-					path = ev.Args[1]
+				if policyAllowsPath(pol, paths[0], ro) && !policyAllowsPath(pol, paths[1], ro) {
+					path = paths[1]
 				}
 			}
 		}
@@ -628,7 +629,7 @@ func matchLive(r liveRule, q tomoyo.Request) bool {
 		if !r.rw && !isReadOnlyOp(q.Operation) {
 			return false
 		}
-		for _, a := range q.Args {
+		for _, a := range tomoyo.FilePathArgs(q.Operation, q.Args) {
 			if matchSimple(r.path, a) {
 				return true
 			}

@@ -171,3 +171,62 @@ func TestTwoArgLinkTargetsUnallowedDestination(t *testing.T) {
 		t.Fatalf("expected link to be allowed after granting destination")
 	}
 }
+
+func TestSinglePathOpWithModeArg(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	cfgDir := filepath.Join(home, ".config/ndi")
+	d := &daemon{
+		uid:         uint32(os.Getuid()),
+		gid:         uint32(os.Getgid()),
+		home:        home,
+		configDir:   cfgDir,
+		projectsDir: filepath.Join(home, "projects"),
+		syncCh:      make(chan struct{}, 1),
+		pending:     make(map[string]*pendingQuery),
+		notify:      make(chan struct{}),
+		store: config.Store{
+			Programs: map[string]config.Policy{
+				"agy": {RW: []string{filepath.Join(home, ".gemini/antigravity-cli")}},
+			},
+			Projects: map[string]config.ProjectSpec{
+				"services": {Name: "services", Base: config.Policy{Root: filepath.Join(home, "projects/services")}},
+			},
+		},
+	}
+
+	target := filepath.Join(home, ".gemini/antigravity-cli/brain/abc/.system_generated/")
+	for _, op := range []string{"mkdir", "create", "chmod", "chown"} {
+		req := tomoyo.Request{Type: "file", Operation: op, Args: []string{target, "0755"}}
+		if !d.storeAllows("project", "services", "agy", req) {
+			t.Fatalf("expected %s with mode arg under allowed dir to be allowed", op)
+		}
+	}
+
+	// Unallowed mkdir with mode arg must persist the dir path, never "." from "0755".
+	unallowed := filepath.Join(home, ".other/sub/")
+	req := tomoyo.Request{Type: "file", Operation: "mkdir", Args: []string{unallowed, "0755"}}
+	pq := &pendingQuery{
+		event:  PromptEvent{Token: "tmkdir", Kind: "project", Name: "services", Program: "agy", Type: "file", Operation: "mkdir", Args: req.Args},
+		req:    req,
+		ctx:    context.Background(),
+		result: make(chan bool, 1),
+	}
+	d.pending["tmkdir"] = pq
+	if err := d.applyDecision(Decision{Token: "tmkdir", Action: "allow", Scope: "global"}); err != nil {
+		t.Fatalf("applyDecision: %v", err)
+	}
+	if got := <-pq.result; !got {
+		t.Fatalf("expected allow")
+	}
+	raw, err := os.ReadFile(filepath.Join(cfgDir, "programs/agy"))
+	if err != nil {
+		t.Fatalf("read policy: %v", err)
+	}
+	if strings.Contains(string(raw), "rw .\n") {
+		t.Fatalf("must never persist 'rw .' from mode arg, got:\n%s", string(raw))
+	}
+	if !strings.Contains(string(raw), "rw ~/.other/sub\n") {
+		t.Fatalf("expected 'rw ~/.other/sub' in policy, got:\n%s", string(raw))
+	}
+}

@@ -141,6 +141,23 @@ func Unescape(s string) string {
 	return string(out)
 }
 
+// FilePathArgs returns only the pathname arguments of a TOMOYO file operation.
+// Most file operations take a single path (optionally followed by numeric mode,
+// uid/gid, or device numbers such as "0755" for mkdir/create/chmod); only link,
+// rename, and pivot_root take two pathnames.
+func FilePathArgs(op string, args []string) []string {
+	if len(args) == 0 {
+		return nil
+	}
+	switch op {
+	case "link", "rename", "pivot_root":
+		if len(args) >= 2 {
+			return args[:2]
+		}
+	}
+	return args[:1]
+}
+
 // ExpandPathPatterns converts a plain path or glob pattern into TOMOYO pathname patterns.
 // Plain paths cover the path itself plus any directory subtree at arbitrary depth.
 // Globs support '*' (within or across segments via suffix), '**' (any depth), and '?'.

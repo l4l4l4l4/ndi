@@ -1548,10 +1548,13 @@ func formatPromptHeader(ev promptEvent, home string) string {
 		what = fmt.Sprintf("internet: %s:%s (%s)", ev.Args[2], ev.Args[3], ev.Args[1])
 	} else if ev.Type == "network" && len(ev.Args) >= 3 && ev.Args[0] == "unix" {
 		what = fmt.Sprintf("unix socket: %s", config.ContractHome(ev.Args[2], home))
-	} else if ev.Type == "file" && len(ev.Args) >= 2 {
-		what = fmt.Sprintf("%s: %s -> %s", ev.Operation, config.ContractHome(ev.Args[0], home), config.ContractHome(ev.Args[1], home))
-	} else if ev.Type == "file" && len(ev.Args) >= 1 {
-		what = fmt.Sprintf("%s: %s", ev.Operation, config.ContractHome(ev.Args[0], home))
+	} else if ev.Type == "file" {
+		paths := tomoyo.FilePathArgs(ev.Operation, ev.Args)
+		if len(paths) >= 2 {
+			what = fmt.Sprintf("%s: %s -> %s", ev.Operation, config.ContractHome(paths[0], home), config.ContractHome(paths[1], home))
+		} else if len(paths) == 1 {
+			what = fmt.Sprintf("%s: %s", ev.Operation, config.ContractHome(paths[0], home))
+		}
 	}
 	return who + "\n" + what
 }
