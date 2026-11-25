@@ -458,6 +458,41 @@ func appendPolicyBinds(bargs []string, pol config.Policy, home, runUser string) 
 	return bargs
 }
 
+// appendHomeMirrorBinds mirrors top-level non-hidden RW home directories (e.g.
+// ~/Downloads, ~/Pictures, ~/Documents) into appHome/<name> so apps that default
+// to $HOME/Downloads write directly to the host's ~/Downloads.
+func appendHomeMirrorBinds(bargs []string, pol config.Policy, home, appHome string) []string {
+	prefix := filepath.Clean(home) + "/"
+	seen := map[string]bool{}
+	for _, raw := range pol.RW {
+		if strings.ContainsAny(raw, "*?") {
+			continue
+		}
+		src := filepath.Clean(raw)
+		if !strings.HasPrefix(src, prefix) {
+			continue
+		}
+		rel := strings.TrimPrefix(src, prefix)
+		if rel == "" || strings.HasPrefix(rel, ".") || strings.Contains(rel, "/") {
+			continue
+		}
+		if seen[rel] {
+			continue
+		}
+		st, err := os.Stat(src)
+		if err != nil || !st.IsDir() {
+			continue
+		}
+		dst := filepath.Join(appHome, rel)
+		if fi, err := os.Lstat(dst); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		seen[rel] = true
+		bargs = append(bargs, "--bind", src, dst)
+	}
+	return bargs
+}
+
 func runAppHook(cfg envCfg, app, appHome, phase string) {
 	if cfg.hooksDir == "" {
 		return
@@ -838,6 +873,7 @@ func cmdApp(cfg envCfg, args []string) int {
 
 	// Bind declared ro / rw / unix paths.
 	bargs = appendPolicyBinds(bargs, pol, cfg.home, runUser)
+	bargs = appendHomeMirrorBinds(bargs, pol, cfg.home, appHome)
 
 	bargs = append(bargs, "--chdir", appHome, "--", texecBin, "--wait", "3", tomoyo.AppDomain(app), "--")
 	bargs = append(bargs, cmdArgs...)

@@ -90,3 +90,34 @@ func TestAppHelpers(t *testing.T) {
 		t.Fatalf("expected empty URI, got %q", got)
 	}
 }
+
+func TestAppendHomeMirrorBinds(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	appHome := filepath.Join(home, ".local/share/ndi/homes/chromium")
+	downloads := filepath.Join(home, "Downloads")
+	hidden := filepath.Join(home, ".config")
+	nested := filepath.Join(home, "Projects/foo")
+	for _, d := range []string{appHome, downloads, hidden, nested} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pol := config.Policy{
+		RW: []string{
+			downloads,
+			downloads + "/",
+			hidden,
+			nested,
+			filepath.Join(home, "Downloads/*"),
+			"/tmp",
+		},
+	}
+
+	got := appendHomeMirrorBinds(nil, pol, home, appHome)
+	want := []string{"--bind", downloads, filepath.Join(appHome, "Downloads")}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("unexpected mirror binds:\ngot:  %v\nwant: %v", got, want)
+	}
+}
