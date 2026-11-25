@@ -368,13 +368,19 @@ func startWaySecure(app, outSock string) (*exec.Cmd, error) {
 }
 
 // isProtectedSandboxRoot returns true for mount roots managed by ndi's base
-// bwrap setup (--dev /dev, --proc /proc, --tmpfs /run, --tmpfs /tmp, etc.).
-// Overwriting them with --bind/--ro-bind destroys private tmpfs/devpts mounts
-// or applies MS_NODEV over /dev (breaking /dev/null, /dev/dri, etc.).
-func isProtectedSandboxRoot(p, home, runUser string) bool {
+// bwrap setup (--dev /dev, --proc /proc, --tmpfs /run, --tmpfs /tmp, --bind appHome, etc.).
+// Overwriting them (or any ancestor of appHome) with --bind/--ro-bind destroys
+// private mounts, applies MS_NODEV over /dev, or shadows appHome read-only.
+func isProtectedSandboxRoot(p, home, appHome, runUser string) bool {
 	switch p {
 	case "", "/", home, "/dev", "/proc", "/run", "/run/user", runUser, "/tmp":
 		return true
+	}
+	if appHome != "" {
+		ah := filepath.Clean(appHome)
+		if p == ah || strings.HasPrefix(ah, p+"/") {
+			return true
+		}
 	}
 	return false
 }
@@ -391,11 +397,11 @@ func isManagedDevPath(p string) bool {
 	return strings.HasPrefix(p, "/dev/pts/")
 }
 
-func appendPolicyBinds(bargs []string, pol config.Policy, home, runUser string) []string {
+func appendPolicyBinds(bargs []string, pol config.Policy, home, appHome, runUser string) []string {
 	bound := map[string]bool{}
 	bindOne := func(p, flag string) {
 		p = filepath.Clean(p)
-		if !filepath.IsAbs(p) || isProtectedSandboxRoot(p, home, runUser) || isManagedDevPath(p) {
+		if !filepath.IsAbs(p) || isProtectedSandboxRoot(p, home, appHome, runUser) || isManagedDevPath(p) {
 			return
 		}
 		if _, err := os.Stat(p); err != nil {
@@ -408,7 +414,7 @@ func appendPolicyBinds(bargs []string, pol config.Policy, home, runUser string) 
 				p = real
 			}
 		}
-		if isProtectedSandboxRoot(p, home, runUser) || isManagedDevPath(p) {
+		if isProtectedSandboxRoot(p, home, appHome, runUser) || isManagedDevPath(p) {
 			return
 		}
 		// Device nodes cannot be opened on MS_NODEV mounts (--bind / --ro-bind).
@@ -429,7 +435,7 @@ func appendPolicyBinds(bargs []string, pol config.Policy, home, runUser string) 
 			for strings.ContainsAny(anc, "*?") && anc != "/" {
 				anc = filepath.Dir(anc)
 			}
-			if isProtectedSandboxRoot(anc, home, runUser) {
+			if isProtectedSandboxRoot(anc, home, appHome, runUser) {
 				base := filepath.Base(raw)
 				if base == "*" || base == "**" {
 					return
@@ -872,7 +878,7 @@ func cmdApp(cfg envCfg, args []string) int {
 	}
 
 	// Bind declared ro / rw / unix paths.
-	bargs = appendPolicyBinds(bargs, pol, cfg.home, runUser)
+	bargs = appendPolicyBinds(bargs, pol, cfg.home, appHome, runUser)
 	bargs = appendHomeMirrorBinds(bargs, pol, cfg.home, appHome)
 
 	bargs = append(bargs, "--chdir", appHome, "--", texecBin, "--wait", "3", tomoyo.AppDomain(app), "--")

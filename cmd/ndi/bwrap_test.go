@@ -11,13 +11,16 @@ import (
 
 func TestAppendPolicyBindsProtectsSandboxMounts(t *testing.T) {
 	tmpDir := t.TempDir()
+	home := filepath.Join(tmpDir, "home")
+	appHome := filepath.Join(home, ".local/share/ndi/homes/ayugram")
+	homesDir := filepath.Join(home, ".local/share/ndi/homes")
+	fontsDir := filepath.Join(home, ".local/share/fonts")
 	allowedRO := filepath.Join(tmpDir, "docs")
 	allowedRW := filepath.Join(tmpDir, "downloads")
-	if err := os.MkdirAll(allowedRO, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(allowedRW, 0755); err != nil {
-		t.Fatal(err)
+	for _, d := range []string{appHome, fontsDir, allowedRO, allowedRW} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	pol := config.Policy{
@@ -31,7 +34,14 @@ func TestAppendPolicyBindsProtectsSandboxMounts(t *testing.T) {
 			"/run",
 			"/run/user/1000",
 			"/tmp",
-			"/home/alice",
+			home,
+			filepath.Join(home, ".local"),
+			filepath.Join(home, ".local/share"),
+			filepath.Join(home, ".local/share/ndi"),
+			homesDir + "/",
+			homesDir + "/*",
+			appHome,
+			fontsDir,
 			allowedRO,
 		},
 		RW: []string{
@@ -39,12 +49,15 @@ func TestAppendPolicyBindsProtectsSandboxMounts(t *testing.T) {
 			"/dev/null",
 			"/dev/shm/*",
 			"/tmp/*",
+			homesDir,
+			appHome,
 			allowedRW,
 		},
 	}
 
-	got := appendPolicyBinds(nil, pol, "/home/alice", "/run/user/1000")
+	got := appendPolicyBinds(nil, pol, home, appHome, "/run/user/1000")
 	want := []string{
+		"--ro-bind", fontsDir, fontsDir,
 		"--ro-bind", allowedRO, allowedRO,
 		"--bind", allowedRW, allowedRW,
 	}
@@ -60,7 +73,7 @@ func TestAppendPolicyBindsUsesDevBindForDevices(t *testing.T) {
 	pol := config.Policy{
 		RO: []string{"/dev/dri"},
 	}
-	got := appendPolicyBinds(nil, pol, "/home/alice", "/run/user/1000")
+	got := appendPolicyBinds(nil, pol, "/home/alice", "/home/alice/.local/share/ndi/homes/app", "/run/user/1000")
 	want := []string{"--dev-bind", "/dev/dri", "/dev/dri"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("expected --dev-bind for /dev/dri:\ngot:  %v\nwant: %v", got, want)
