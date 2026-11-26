@@ -142,6 +142,9 @@ func TestDiscoverProjectsPrunesDeletedFolders(t *testing.T) {
 		}
 		touchMRU(cfg, tc.name)
 	}
+	if err := os.MkdirAll(filepath.Join(aliveRoot, ".git"), 0755); err != nil {
+		t.Fatal(err)
+	}
 
 	// Delete the local project folder and simulate unmounting the external one.
 	if err := os.RemoveAll(deletedRoot); err != nil {
@@ -169,4 +172,92 @@ func TestDiscoverProjectsPrunesDeletedFolders(t *testing.T) {
 		t.Fatalf("expected external project config to be preserved")
 	}
 }
+
+func TestDiscoverProjectsGitRepos(t *testing.T) {
+	home := t.TempDir()
+	cfg := envCfg{
+		home:        home,
+		configDir:   filepath.Join(home, ".config/ndi"),
+		projectsDir: filepath.Join(home, "projects"),
+	}
+
+	mkGitDir := func(rel string) string {
+		p := filepath.Join(cfg.projectsDir, rel)
+		if err := os.MkdirAll(filepath.Join(p, ".git"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	mkGitFile := func(rel string) string {
+		p := filepath.Join(cfg.projectsDir, rel)
+		if err := os.MkdirAll(p, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(p, ".git"), []byte("gitdir: ../main/.git/worktrees/wt\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	mkPlainDir := func(rel string) string {
+		p := filepath.Join(cfg.projectsDir, rel)
+		if err := os.MkdirAll(p, 0755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	// Git repos at depths 1, 2, 3, plus a git worktree (.git file).
+	ndiRoot := mkGitDir("ndi")
+	toolRoot := mkGitDir("my/tool")
+	deepRoot := mkGitDir("work/org/deep-service")
+	wtRoot := mkGitFile("work/wt")
+
+	// Colliding basenames at different paths.
+	workAPI := mkGitDir("work/api")
+	personalAPI := mkGitDir("personal/api")
+
+	// Non-git folders, nested git repo inside a repo, and hidden dirs must be ignored.
+	mkPlainDir("notes")
+	mkPlainDir("sandbox/scratch")
+	mkGitDir("ndi/vendor/nested-repo")
+	mkGitDir(".hidden/secret-repo")
+
+	// Already-registered project with custom name should not be duplicated.
+	if _, _, err := ensureProjectConfig(cfg, "custom-tool", toolRoot); err != nil {
+		t.Fatal(err)
+	}
+
+	// Registered non-git container folder under projectsDir should not be listed.
+	containerDir := mkPlainDir("container")
+	if _, _, err := ensureProjectConfig(cfg, "container", containerDir); err != nil {
+		t.Fatal(err)
+	}
+	if isGitRepo(containerDir) {
+		t.Fatalf("ensureProjectConfig must not git-init an already existing dir")
+	}
+
+	items := discoverProjects(cfg)
+	got := make(map[string]string, len(items))
+	for _, it := range items {
+		got[it.name] = it.root
+	}
+
+	want := map[string]string{
+		"ndi":          ndiRoot,
+		"custom-tool":  toolRoot,
+		"deep-service": deepRoot,
+		"wt":           wtRoot,
+		"work-api":     workAPI,
+		"personal-api": personalAPI,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d projects %v, want %d %v", len(got), got, len(want), want)
+	}
+	for name, wantRoot := range want {
+		if got[name] != wantRoot {
+			t.Errorf("project %q: got root %q, want %q", name, got[name], wantRoot)
+		}
+	}
+}
+
 

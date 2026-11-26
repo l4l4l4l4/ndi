@@ -939,6 +939,12 @@ func cmdApp(cfg envCfg, args []string) int {
 // ndi project <name> [-- cmd [args...]]
 // -----------------------------------------------------------------------------
 
+func initGitRepo(root string) {
+	if gitBin, err := exec.LookPath("git"); err == nil {
+		_ = exec.Command(gitBin, "init", "-q", root).Run()
+	}
+}
+
 func ensureProjectConfig(cfg envCfg, name, rootOverride string) (string, string, error) {
 	dir := filepath.Join(cfg.configDir, "projects", name)
 	file := filepath.Join(dir, "_project")
@@ -952,7 +958,11 @@ func ensureProjectConfig(cfg envCfg, name, rootOverride string) (string, string,
 			root = filepath.Join(cfg.projectsDir, name)
 		}
 		if rootOverride == "" || filepath.Clean(root) == filepath.Clean(rootOverride) || dirExists(root) {
+			created := !dirExists(root)
 			_ = os.MkdirAll(root, 0755)
+			if created && isUnderDir(root, cfg.projectsDir) && !isGitRepo(root) {
+				initGitRepo(root)
+			}
 			return file, root, nil
 		}
 	}
@@ -960,8 +970,12 @@ func ensureProjectConfig(cfg envCfg, name, rootOverride string) (string, string,
 	if root == "" {
 		root = filepath.Join(cfg.projectsDir, name)
 	}
+	created := !dirExists(root)
 	if err := os.MkdirAll(root, 0755); err != nil {
 		return "", "", err
+	}
+	if created && isUnderDir(root, cfg.projectsDir) && !isGitRepo(root) {
+		initGitRepo(root)
 	}
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return "", "", err
@@ -1009,6 +1023,15 @@ func cmdProject(cfg envCfg, args []string) int {
 			cmdArgs = args[2:]
 		} else {
 			cmdArgs = args[1:]
+		}
+	}
+
+	if rootOverride == "" && !exists(filepath.Join(cfg.configDir, "projects", name, "_project")) {
+		for _, it := range discoverProjects(cfg) {
+			if it.name == name {
+				rootOverride = it.root
+				break
+			}
 		}
 	}
 
@@ -1236,11 +1259,38 @@ func pruneMissingProjects(cfg envCfg) bool {
 	return pruned
 }
 
+func isGitRepo(dir string) bool {
+	return exists(filepath.Join(dir, ".git"))
+}
+
+func discoverGitRepos(projectsDir string) []string {
+	cleanRoot := filepath.Clean(projectsDir)
+	if !dirExists(cleanRoot) {
+		return nil
+	}
+	var repos []string
+	_ = filepath.WalkDir(cleanRoot, func(path string, de os.DirEntry, err error) error {
+		if err != nil || !de.IsDir() || path == cleanRoot {
+			return nil
+		}
+		if strings.HasPrefix(de.Name(), ".") {
+			return filepath.SkipDir
+		}
+		if isGitRepo(path) {
+			repos = append(repos, path)
+			return filepath.SkipDir
+		}
+		return nil
+	})
+	return repos
+}
+
 func discoverProjects(cfg envCfg) []projItem {
 	if pruneMissingProjects(cfg) && cfg.socket != "" {
 		_, _ = ctlRequest(cfg.socket, "POST", "/sync", nil, 5*time.Second)
 	}
 	byName := make(map[string]projItem)
+	byRoot := make(map[string]bool)
 	mruTime := func(name string) int64 {
 		if st, err := os.Stat(filepath.Join(mruDir(cfg), name)); err == nil {
 			return st.ModTime().Unix()
@@ -1250,51 +1300,59 @@ func discoverProjects(cfg envCfg) []projItem {
 
 	// 1. Registered projects in ~/.config/ndi/projects/*
 	if st, err := config.LoadStore(cfg.configDir, cfg.home, cfg.projectsDir); err == nil {
-		for name, p := range st.Projects {
-			if p.Base.Root != "" && !dirExists(p.Base.Root) {
-				continue
+		for _, name := range config.SortedKeys(st.Projects) {
+			p := st.Projects[name]
+			root := p.Base.Root
+			if root != "" {
+				root = filepath.Clean(root)
+				if !dirExists(root) {
+					continue
+				}
+				if isUnderDir(root, cfg.projectsDir) && !isGitRepo(root) {
+					continue
+				}
+				byRoot[root] = true
 			}
-			byName[name] = projItem{name: name, root: p.Base.Root, mru: mruTime(name)}
+			byName[name] = projItem{name: name, root: root, mru: mruTime(name)}
 		}
 	}
 
-	// 2. Existing folders in ~/projects (depth 1, or depth 2 if parent has sub-repos like ~/projects/my/*).
-	skip := map[string]bool{"sandbox": true, ".git": true}
-	if entries, err := os.ReadDir(cfg.projectsDir); err == nil {
-		for _, e := range entries {
-			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || skip[e.Name()] {
-				continue
+	// 2. Every git repo under ~/projects (recursively) is a project.
+	cleanProjects := filepath.Clean(cfg.projectsDir)
+	var unregistered []string
+	baseCounts := make(map[string]int)
+	for _, repo := range discoverGitRepos(cleanProjects) {
+		cleanRepo := filepath.Clean(repo)
+		if byRoot[cleanRepo] {
+			continue
+		}
+		unregistered = append(unregistered, cleanRepo)
+		if base := sanitizeName(filepath.Base(cleanRepo)); config.ValidName(base) {
+			baseCounts[base]++
+		}
+	}
+	for _, repo := range unregistered {
+		base := sanitizeName(filepath.Base(repo))
+		pname := ""
+		if config.ValidName(base) && baseCounts[base] == 1 {
+			if _, dup := byName[base]; !dup {
+				pname = base
 			}
-			full := filepath.Join(cfg.projectsDir, e.Name())
-			// If it's a container dir (no .git, contains subdirs with .git), list its children too.
-			hasGit := exists(filepath.Join(full, ".git"))
-			listedChild := false
-			if !hasGit {
-				if subs, err := os.ReadDir(full); err == nil {
-					for _, s := range subs {
-						if !s.IsDir() || strings.HasPrefix(s.Name(), ".") {
-							continue
-						}
-						subFull := filepath.Join(full, s.Name())
-						if exists(filepath.Join(subFull, ".git")) {
-							listedChild = true
-							pname := s.Name()
-							if !config.ValidName(pname) {
-								continue
-							}
-							if _, dup := byName[pname]; !dup {
-								byName[pname] = projItem{name: pname, root: subFull, mru: mruTime(pname)}
-							}
-						}
+		}
+		if pname == "" {
+			if rel, err := filepath.Rel(cleanProjects, repo); err == nil && filepath.IsLocal(rel) {
+				if alt := sanitizeName(rel); config.ValidName(alt) {
+					if _, dup := byName[alt]; !dup {
+						pname = alt
 					}
 				}
 			}
-			if !listedChild && config.ValidName(e.Name()) {
-				if _, dup := byName[e.Name()]; !dup {
-					byName[e.Name()] = projItem{name: e.Name(), root: full, mru: mruTime(e.Name())}
-				}
-			}
 		}
+		if pname == "" {
+			continue
+		}
+		byName[pname] = projItem{name: pname, root: repo, mru: mruTime(pname)}
+		byRoot[repo] = true
 	}
 
 	var list []projItem
