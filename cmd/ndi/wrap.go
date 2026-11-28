@@ -129,6 +129,7 @@ func generateGuiWrappers(manifestPath, excludePath, neverWrapPath, ndiBin, shell
 	wrappedBins := map[string]bool{}
 	seenDesktop := map[string]bool{}
 	appBusNames := map[string]map[string]bool{}
+	mimeCache := map[string][]string{}
 
 	for _, entry := range manifest {
 		appDir := filepath.Join(entry.Out, "share", "applications")
@@ -153,7 +154,7 @@ func generateGuiWrappers(manifestPath, excludePath, neverWrapPath, ndiBin, shell
 				continue
 			}
 			lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
-			dtype, mainExec, terminal, noDisplay, hidden := parseDesktopHeader(lines)
+			dtype, mainExec, mimeTypes, terminal, noDisplay, hidden := parseDesktopHeader(lines)
 			if dtype != "Application" || terminal || noDisplay || hidden || mainExec == "" {
 				continue
 			}
@@ -175,6 +176,9 @@ func generateGuiWrappers(manifestPath, excludePath, neverWrapPath, ndiBin, shell
 			}
 
 			seenDesktop[name] = true
+			for _, mt := range mimeTypes {
+				mimeCache[mt] = append(mimeCache[mt], name)
+			}
 			if isReverseDNSBusName(stem) {
 				if appBusNames[appName] == nil {
 					appBusNames[appName] = map[string]bool{}
@@ -209,6 +213,27 @@ func generateGuiWrappers(manifestPath, excludePath, neverWrapPath, ndiBin, shell
 		}
 	}
 
+	if len(mimeCache) > 0 {
+		mimes := make([]string, 0, len(mimeCache))
+		for mt := range mimeCache {
+			mimes = append(mimes, mt)
+		}
+		sort.Strings(mimes)
+		var buf strings.Builder
+		buf.WriteString("[MIME Cache]\n")
+		for _, mt := range mimes {
+			apps := mimeCache[mt]
+			sort.Strings(apps)
+			buf.WriteString(mt)
+			buf.WriteByte('=')
+			buf.WriteString(strings.Join(apps, ";"))
+			buf.WriteString(";\n")
+		}
+		if err := os.WriteFile(filepath.Join(appsOut, "mimeinfo.cache"), []byte(buf.String()), 0644); err != nil {
+			return err
+		}
+	}
+
 	if len(appBusNames) > 0 {
 		dbusOwnOut := filepath.Join(outDir, "share", "ndi", "dbus-own")
 		if err := os.MkdirAll(dbusOwnOut, 0755); err != nil {
@@ -236,8 +261,9 @@ func generateGuiWrappers(manifestPath, excludePath, neverWrapPath, ndiBin, shell
 	return nil
 }
 
-func parseDesktopHeader(lines []string) (dtype, mainExec string, terminal, noDisplay, hidden bool) {
+func parseDesktopHeader(lines []string) (dtype, mainExec string, mimeTypes []string, terminal, noDisplay, hidden bool) {
 	inMain := false
+	seenMime := map[string]bool{}
 	for _, raw := range lines {
 		s := strings.TrimSpace(raw)
 		if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
@@ -264,6 +290,14 @@ func parseDesktopHeader(lines []string) (dtype, mainExec string, terminal, noDis
 		case "Exec":
 			if mainExec == "" {
 				mainExec = v
+			}
+		case "MimeType":
+			for _, part := range strings.Split(v, ";") {
+				mt := strings.TrimSpace(part)
+				if mt != "" && !seenMime[mt] {
+					seenMime[mt] = true
+					mimeTypes = append(mimeTypes, mt)
+				}
 			}
 		}
 	}

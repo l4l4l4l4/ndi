@@ -80,3 +80,39 @@ func TestGenerateGuiWrappersAutoDBusOwn(t *testing.T) {
 		t.Fatalf("unexpected auto dbus-own: %v", got)
 	}
 }
+
+func TestGenerateGuiWrappersMimeInfoCache(t *testing.T) {
+	tmp := t.TempDir()
+	pkgDir := filepath.Join(tmp, "pkg")
+	_ = os.MkdirAll(filepath.Join(pkgDir, "bin"), 0755)
+	_ = os.MkdirAll(filepath.Join(pkgDir, "share", "applications"), 0755)
+	_ = os.WriteFile(filepath.Join(pkgDir, "bin", "AyuGram"), []byte("#!/bin/sh\n"), 0755)
+	_ = os.WriteFile(filepath.Join(pkgDir, "bin", "chromium"), []byte("#!/bin/sh\n"), 0755)
+
+	ayu := "[Desktop Entry]\nType=Application\nName=AyuGram\nExec=AyuGram -- %U\nMimeType=x-scheme-handler/tg;x-scheme-handler/tonsite;\n"
+	chr := "[Desktop Entry]\nType=Application\nName=Chromium\nExec=chromium %U\nMimeType=x-scheme-handler/http;x-scheme-handler/https;x-scheme-handler/tg;\n"
+	_ = os.WriteFile(filepath.Join(pkgDir, "share", "applications", "com.ayugram.desktop.desktop"), []byte(ayu), 0644)
+	_ = os.WriteFile(filepath.Join(pkgDir, "share", "applications", "chromium-browser.desktop"), []byte(chr), 0644)
+
+	manifestPath := filepath.Join(tmp, "manifest.json")
+	data, _ := json.Marshal([]wrapPkg{{Out: pkgDir, Bin: pkgDir}})
+	_ = os.WriteFile(manifestPath, data, 0644)
+
+	outDir := filepath.Join(tmp, "out")
+	if err := generateGuiWrappers(manifestPath, "", "", "/nix/store/ndi/bin/ndi", "/bin/sh", outDir); err != nil {
+		t.Fatalf("generateGuiWrappers: %v", err)
+	}
+
+	got, err := os.ReadFile(filepath.Join(outDir, "share", "applications", "mimeinfo.cache"))
+	if err != nil {
+		t.Fatalf("missing mimeinfo.cache: %v", err)
+	}
+	want := "[MIME Cache]\n" +
+		"x-scheme-handler/http=chromium-browser.desktop;\n" +
+		"x-scheme-handler/https=chromium-browser.desktop;\n" +
+		"x-scheme-handler/tg=chromium-browser.desktop;com.ayugram.desktop.desktop;\n" +
+		"x-scheme-handler/tonsite=com.ayugram.desktop.desktop;\n"
+	if string(got) != want {
+		t.Fatalf("mimeinfo.cache mismatch:\ngot:\n%s\nwant:\n%s", string(got), want)
+	}
+}
