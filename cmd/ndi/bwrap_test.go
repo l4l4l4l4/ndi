@@ -96,6 +96,15 @@ func TestAppHelpers(t *testing.T) {
 	if hasPortalTalk([]string{"org.freedesktop.Notifications"}) {
 		t.Fatalf("unexpected portal match")
 	}
+	if !hasDconfTalk([]string{"ca.desrt.dconf"}) {
+		t.Fatalf("expected ca.desrt.dconf to match")
+	}
+	if !hasDconfTalk([]string{"ca.desrt.*"}) {
+		t.Fatalf("expected ca.desrt.* wildcard to match")
+	}
+	if hasDconfTalk([]string{"org.freedesktop.Notifications"}) {
+		t.Fatalf("unexpected dconf match")
+	}
 	if got := extractPortalURI([]string{"chromium", "--new-tab", "https://example.com"}); got != "https://example.com" {
 		t.Fatalf("got %q, want https://example.com", got)
 	}

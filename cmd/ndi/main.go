@@ -530,6 +530,15 @@ func hasPortalTalk(talk []string) bool {
 	return false
 }
 
+func hasDconfTalk(talk []string) bool {
+	for _, t := range talk {
+		if t == "ca.desrt.dconf" || t == "ca.desrt.dconf.*" || t == "ca.desrt.*" {
+			return true
+		}
+	}
+	return false
+}
+
 func extractPortalURI(cmdArgs []string) string {
 	for _, a := range cmdArgs[1:] {
 		if strings.HasPrefix(a, "-") {
@@ -717,6 +726,9 @@ func cmdApp(cfg envCfg, args []string) int {
 			env = unsetEnv(env, "DBUS_SESSION_BUS_ADDRESS")
 			env = unsetEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL")
 		}
+		if dbusSock == "" || !hasDconfTalk(pol.DBusTalk) {
+			env = setEnv(env, "GSETTINGS_BACKEND", "keyfile")
+		}
 		targs := append([]string{tomoyo.SelfDomainPath, tomoyo.AppDomain(app), "--"}, cmdArgs...)
 		cmd := exec.Command(texecBin, targs...)
 		cmd.Dir = appHome
@@ -903,6 +915,9 @@ func cmdApp(cfg envCfg, args []string) int {
 	} else {
 		env = unsetEnv(env, "DBUS_SESSION_BUS_ADDRESS")
 		env = unsetEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL")
+	}
+	if dbusSock == "" || !hasDconfTalk(pol.DBusTalk) {
+		env = setEnv(env, "GSETTINGS_BACKEND", "keyfile")
 	}
 
 	cmd := exec.Command(bwrapBin, bargs...)
