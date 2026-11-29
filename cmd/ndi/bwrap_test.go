@@ -143,3 +143,43 @@ func TestAppendHomeMirrorBinds(t *testing.T) {
 		t.Fatalf("unexpected mirror binds:\ngot:  %v\nwant: %v", got, want)
 	}
 }
+
+func TestSetupIsolatedRuntimeDir(t *testing.T) {
+	tmp := t.TempDir()
+	hostRT := filepath.Join(tmp, "host-rt")
+	rtDir := filepath.Join(tmp, "app-rt")
+	if err := os.MkdirAll(filepath.Join(hostRT, "pulse"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"wayland-1", "pipewire-0", "pulse/native"} {
+		if err := os.WriteFile(filepath.Join(hostRT, f), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// GUI app with audio: pipewire + pulse/native symlinked, pulse dir is real 0700, no relative wayland symlink.
+	setupIsolatedRuntimeDir(rtDir, hostRT, "", true, true)
+	if _, err := os.Lstat(filepath.Join(rtDir, "wayland-1")); !os.IsNotExist(err) {
+		t.Fatalf("expected no wayland-1 symlink when waylandDisplay is empty")
+	}
+	if target, err := os.Readlink(filepath.Join(rtDir, "pipewire-0")); err != nil || target != filepath.Join(hostRT, "pipewire-0") {
+		t.Fatalf("unexpected pipewire-0 link: target=%q err=%v", target, err)
+	}
+	fi, err := os.Lstat(filepath.Join(rtDir, "pulse"))
+	if err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("expected real pulse dir, got fi=%v err=%v", fi, err)
+	}
+	if target, err := os.Readlink(filepath.Join(rtDir, "pulse", "native")); err != nil || target != filepath.Join(hostRT, "pulse", "native") {
+		t.Fatalf("unexpected pulse/native link: target=%q err=%v", target, err)
+	}
+
+	// Project mode with relative WAYLAND_DISPLAY: symlinks wayland-1 too.
+	projRT := filepath.Join(tmp, "proj-rt")
+	setupIsolatedRuntimeDir(projRT, hostRT, "wayland-1", false, false)
+	if target, err := os.Readlink(filepath.Join(projRT, "wayland-1")); err != nil || target != filepath.Join(hostRT, "wayland-1") {
+		t.Fatalf("unexpected wayland-1 link: target=%q err=%v", target, err)
+	}
+	if _, err := os.Lstat(filepath.Join(projRT, "pipewire-0")); !os.IsNotExist(err) {
+		t.Fatalf("expected no pipewire-0 when disabled")
+	}
+}

@@ -438,6 +438,7 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 			addDom(dom, `network unix stream bind/listen/connect /tmp/\*`)
 			addDom(dom, `network unix stream bind/listen/connect /tmp/\{\*\}/\*`)
 			addDom(dom, `network unix dgram bind/send /tmp/\*`)
+			addDom(dom, `network unix dgram bind/send /tmp/\{\*\}/\*`)
 			addDom(dom, "network unix dgram send /dev/log")
 			addDom(dom, "network unix dgram send /var/run/log")
 			addDom(dom, "network unix dgram send /var/run/syslog")

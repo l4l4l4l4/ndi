@@ -290,6 +290,39 @@ func startDBusProxy(hostBus, outSock string, talk, own []string) (*exec.Cmd, *os
 	return cmd, readyR, nil
 }
 
+// setupIsolatedRuntimeDir prepares a per-project or per-app XDG_RUNTIME_DIR
+// under /tmp/ndi so tools (nvim, gamescope, xkbcomp) never create files in host
+// /run/user/<uid>, while symlinking requested host Wayland/PipeWire/Pulse sockets.
+func setupIsolatedRuntimeDir(rtDir, hostRT, waylandDisplay string, pipewire, pulse bool) {
+	_ = os.MkdirAll(rtDir, 0700)
+	if waylandDisplay != "" && !filepath.IsAbs(waylandDisplay) {
+		link := filepath.Join(rtDir, waylandDisplay)
+		_ = os.Remove(link)
+		_ = os.Symlink(filepath.Join(hostRT, waylandDisplay), link)
+	}
+	if pipewire {
+		if src := filepath.Join(hostRT, "pipewire-0"); func() bool { _, err := os.Stat(src); return err == nil }() {
+			link := filepath.Join(rtDir, "pipewire-0")
+			_ = os.Remove(link)
+			_ = os.Symlink(src, link)
+		}
+	}
+	// libpulse calls pa_make_secure_dir(XDG_RUNTIME_DIR/pulse) with O_NOFOLLOW,
+	// so pulse itself must be a real 0700 dir with only its native socket symlinked.
+	if pulse {
+		if src := filepath.Join(hostRT, "pulse", "native"); func() bool { _, err := os.Stat(src); return err == nil }() {
+			pulseDir := filepath.Join(rtDir, "pulse")
+			if fi, err := os.Lstat(pulseDir); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+				_ = os.Remove(pulseDir)
+			}
+			_ = os.MkdirAll(pulseDir, 0700)
+			link := filepath.Join(pulseDir, "native")
+			_ = os.Remove(link)
+			_ = os.Symlink(src, link)
+		}
+	}
+}
+
 // usesOwnBwrap reports whether cmdArgs invokes a NixOS buildFHSEnv / bubblewrap
 // wrapper script so ndi can skip outer bwrap nesting while keeping TOMOYO MAC,
 // isolated HOME, way-secure, and xdg-dbus-proxy.
@@ -703,12 +736,17 @@ func cmdApp(cfg envCfg, args []string) int {
 	}
 
 	// If the target is already a NixOS buildFHSEnv/bwrap wrapper (e.g. osu!,
-	// Steam, AppImages), skip outer bwrap to avoid double-bwrap failures while
-	// keeping TOMOYO MAC, isolated HOME, way-secure, and xdg-dbus-proxy.
+	// Steam, Bottles, AppImages), skip outer bwrap to avoid double-bwrap
+	// failures while keeping TOMOYO MAC, isolated HOME, isolated
+	// XDG_RUNTIME_DIR, way-secure, and xdg-dbus-proxy.
 	cleanEnv := stripWrapperPath(os.Environ())
 	if usesOwnBwrap(cmdArgs, cleanEnv) {
+		appRT := filepath.Join("/tmp/ndi", "app-"+app, "run")
+		setupIsolatedRuntimeDir(appRT, rt, "", pol.Audio || pol.Camera, pol.Audio)
+
 		env := cleanEnv
 		env = setEnv(env, "HOME", appHome)
+		env = setEnv(env, "XDG_RUNTIME_DIR", appRT)
 		env = setEnv(env, "NDI_SCOPE", "app:"+app)
 		env = unsetEnv(env, "XDG_CONFIG_HOME")
 		env = unsetEnv(env, "XDG_CACHE_HOME")
@@ -1080,28 +1118,7 @@ func cmdProject(cfg envCfg, args []string) int {
 	if hostRT == "" {
 		hostRT = fmt.Sprintf("/run/user/%d", cfg.uid)
 	}
-	if wd := os.Getenv("WAYLAND_DISPLAY"); wd != "" && !filepath.IsAbs(wd) {
-		link := filepath.Join(projRT, wd)
-		_ = os.Remove(link)
-		_ = os.Symlink(filepath.Join(hostRT, wd), link)
-	}
-	if src := filepath.Join(hostRT, "pipewire-0"); func() bool { _, err := os.Stat(src); return err == nil }() {
-		link := filepath.Join(projRT, "pipewire-0")
-		_ = os.Remove(link)
-		_ = os.Symlink(src, link)
-	}
-	// libpulse calls pa_make_secure_dir(XDG_RUNTIME_DIR/pulse) with O_NOFOLLOW,
-	// so pulse itself must be a real 0700 dir with only its native socket symlinked.
-	if src := filepath.Join(hostRT, "pulse", "native"); func() bool { _, err := os.Stat(src); return err == nil }() {
-		pulseDir := filepath.Join(projRT, "pulse")
-		if fi, err := os.Lstat(pulseDir); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-			_ = os.Remove(pulseDir)
-		}
-		_ = os.MkdirAll(pulseDir, 0700)
-		link := filepath.Join(pulseDir, "native")
-		_ = os.Remove(link)
-		_ = os.Symlink(src, link)
-	}
+	setupIsolatedRuntimeDir(projRT, hostRT, os.Getenv("WAYLAND_DISPLAY"), true, true)
 
 	env := stripWrapperPath(os.Environ())
 	env = setEnv(env, "NDI_SCOPE", "project:"+name)
