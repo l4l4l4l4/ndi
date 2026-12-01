@@ -194,6 +194,12 @@ in
       description = "Default directory where projects live (defaults to ~/projects).";
     };
 
+    projectSuspendTimeout = mkOption {
+      type = types.int;
+      default = 60;
+      description = "Idle seconds after detaching a CLI project before systemd freezes its cgroup and reclaims RAM to swap (0 disables).";
+    };
+
     kernel = {
       enable = mkOption {
         type = types.bool;
@@ -524,6 +530,7 @@ in
       NDI_PROJECT_DEFAULTS = "/etc/ndi/defaults/project";
       NDI_APP_DEFAULTS = "/etc/ndi/defaults/app";
       NDI_HOOKS_DIR = "/etc/ndi/hooks";
+      NDI_SUSPEND_TIMEOUT = toString cfg.projectSuspendTimeout;
     };
 
     system.systemBuilderCommands = mkIf cfg.autoWrapGuiApps ''

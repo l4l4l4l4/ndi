@@ -42,6 +42,7 @@ type envCfg struct {
 	appDefaults     string
 	hooksDir        string
 	socket          string
+	suspendTimeout  int
 }
 
 func loadEnv() envCfg {
@@ -70,6 +71,12 @@ func loadEnv() envCfg {
 	if sock == "" {
 		sock = defaultSocket
 	}
+	suspendTimeout := 60
+	if raw := strings.TrimSpace(os.Getenv("NDI_SUSPEND_TIMEOUT")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			suspendTimeout = n
+		}
+	}
 	return envCfg{
 		home:            home,
 		uid:             os.Getuid(),
@@ -79,6 +86,7 @@ func loadEnv() envCfg {
 		appDefaults:     appDef,
 		hooksDir:        hooksDir,
 		socket:          sock,
+		suspendTimeout:  suspendTimeout,
 	}
 }
 
@@ -1182,6 +1190,10 @@ func cmdProject(cfg envCfg, args []string) int {
 		notifyError("ndi: tmux not found in PATH")
 		return 1
 	}
+	if cfg.suspendTimeout > 0 {
+		thawProjectScope(name, projTmp)
+		ensureProjectScope(cfg, name, root, dom, projTmp, env, texecBin, tmuxBin)
+	}
 	tmuxArgs := []string{texecBin, tomoyo.SelfDomainPath, dom, "--", tmuxBin, "new-session", "-A", "-s", name, "-c", root}
 
 	// Open host foot (fast, themed) running the TOMOYO-confined tmux session inside it.
@@ -1199,22 +1211,125 @@ func cmdProject(cfg envCfg, args []string) int {
 		}, tmuxArgs...)
 		cmd := exec.Command(footBin, footArgs...)
 		cmd.Env = env
-		if proxyClean == nil {
+		if proxyClean == nil && cfg.suspendTimeout <= 0 {
 			if err := cmd.Start(); err != nil {
 				notifyError(fmt.Sprintf("ndi: launch foot: %v", err))
 				return 1
 			}
 			return 0
 		}
-		if err := cmd.Run(); err != nil {
+		err = cmd.Run()
+		if cfg.suspendTimeout > 0 {
+			scheduleProjectFreeze(cfg, name, projTmp, tmuxBin)
+		}
+		if err != nil {
 			return 1
 		}
 		return 0
 	}
 
 	_ = os.Chdir(root)
-	_ = syscall.Exec(texecBin, tmuxArgs, env)
-	return 127
+	if proxyClean == nil && cfg.suspendTimeout <= 0 {
+		_ = syscall.Exec(texecBin, tmuxArgs, env)
+		return 127
+	}
+	cmd := exec.Command(texecBin, tmuxArgs[1:]...)
+	cmd.Env = env
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	err = cmd.Run()
+	if cfg.suspendTimeout > 0 {
+		scheduleProjectFreeze(cfg, name, projTmp, tmuxBin)
+	}
+	if err != nil {
+		return 1
+	}
+	return 0
+}
+
+func projectScopeUnit(name string) string   { return "ndi-project-" + name + ".scope" }
+func projectFreezeUnit(name string) string  { return "ndi-freeze-" + name }
+func projectFreezeTimer(name string) string { return projectFreezeUnit(name) + ".timer" }
+
+func thawProjectScope(name, projTmp string) {
+	_ = os.Remove(filepath.Join(projTmp, "frozen"))
+	if os.Getenv("NDI_SCOPE") != "" {
+		return
+	}
+	sc, err := exec.LookPath("systemctl")
+	if err != nil {
+		return
+	}
+	scope := projectScopeUnit(name)
+	_ = exec.Command(sc, "--user", "stop", projectFreezeTimer(name)).Run()
+	_ = exec.Command(sc, "--user", "set-property", scope, "MemoryHigh=infinity").Run()
+	_ = exec.Command(sc, "--user", "thaw", scope).Run()
+}
+
+func ensureProjectScope(cfg envCfg, name, root, dom, projTmp string, projEnv []string, texecBin, tmuxBin string) {
+	if os.Getenv("NDI_SCOPE") != "" {
+		return
+	}
+	sock := filepath.Join(projTmp, fmt.Sprintf("tmux-%d", cfg.uid), "default")
+	if _, err := os.Stat(sock); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		alive := exec.CommandContext(ctx, tmuxBin, "-S", sock, "list-sessions").Run() == nil
+		cancel()
+		if alive {
+			return
+		}
+	}
+	srun, err := exec.LookPath("systemd-run")
+	if err != nil {
+		return
+	}
+	envBin, err := exec.LookPath("env")
+	if err != nil {
+		return
+	}
+	args := []string{
+		"--user", "--scope", "--collect", "--quiet",
+		"--unit=" + strings.TrimSuffix(projectScopeUnit(name), ".scope"),
+		"--property=MemoryAccounting=yes",
+		"--description=ndi project: " + name,
+		"--",
+		envBin, "-i",
+	}
+	args = append(args, projEnv...)
+	args = append(args,
+		texecBin, tomoyo.SelfDomainPath, dom, "--",
+		tmuxBin, "new-session", "-d", "-s", name, "-c", root,
+	)
+	cmd := exec.Command(srun, args...)
+	cmd.Dir = root
+	cmd.Env = os.Environ()
+	_ = cmd.Run()
+}
+
+func scheduleProjectFreeze(cfg envCfg, name, projTmp, tmuxBin string) {
+	if cfg.suspendTimeout <= 0 || os.Getenv("NDI_SCOPE") != "" {
+		return
+	}
+	srun, err := exec.LookPath("systemd-run")
+	if err != nil {
+		return
+	}
+	sc, err := exec.LookPath("systemctl")
+	if err != nil {
+		return
+	}
+	_ = exec.Command(sc, "--user", "stop", projectFreezeTimer(name)).Run()
+	sock := filepath.Join(projTmp, fmt.Sprintf("tmux-%d", cfg.uid), "default")
+	marker := filepath.Join(projTmp, "frozen")
+	script := `"$1" -S "$2" list-sessions >/dev/null 2>&1 || exit 0
+[ -z "$("$1" -S "$2" list-clients 2>/dev/null)" ] || exit 0
+"$3" --user freeze "$4" && "$3" --user set-property "$4" MemoryHigh=1M && touch "$5"`
+	_ = exec.Command(
+		srun, "--user", "--collect", "--quiet",
+		"--unit="+projectFreezeUnit(name),
+		fmt.Sprintf("--on-active=%ds", cfg.suspendTimeout),
+		"--", "sh", "-c", script, "_",
+		tmuxBin, sock, sc, projectScopeUnit(name), marker,
+	).Run()
 }
 
 func isTerminal(fd uintptr) bool {
