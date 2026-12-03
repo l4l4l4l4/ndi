@@ -30,6 +30,7 @@ const (
 	ExceptPolicyPath  = BaseDir + "/exception_policy"
 	ProfilePath       = BaseDir + "/profile"
 	SelfDomainPath    = BaseDir + "/self_domain"
+	ProcessStatusPath = BaseDir + "/.process_status"
 	decisionTimeout   = 120 * time.Second
 	keepaliveInterval = 2 * time.Second
 	burstSlice        = 5 * time.Millisecond
@@ -99,6 +100,64 @@ func ParseDomain(domain string) (kind, name, prog string, ok bool) {
 		return "project", name, prog, true
 	}
 	return "", "", "", false
+}
+
+// ProcessDomain queries TOMOYO's .process_status pseudofile for pid's current domain.
+// Must be called by a TOMOYO policy manager process (e.g., ndi-daemon).
+func ProcessDomain(pid uint32) (string, error) {
+	if pid == 0 {
+		return "", errors.New("invalid pid 0")
+	}
+	fd, err := syscall.Open(ProcessStatusPath, syscall.O_RDWR|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return "", err
+	}
+	defer syscall.Close(fd)
+
+	if err := writeLine(fd, fmt.Sprintf("info %d\n", pid)); err != nil {
+		return "", err
+	}
+	buf := make([]byte, 8192)
+	for {
+		n, rerr := syscall.Read(fd, buf)
+		if rerr == syscall.EINTR {
+			continue
+		}
+		if rerr != nil {
+			return "", rerr
+		}
+		return parseProcessStatus(string(buf[:n]), pid)
+	}
+}
+
+func parseProcessStatus(raw string, wantPID uint32) (string, error) {
+	want := strconv.FormatUint(uint64(wantPID), 10)
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		// Format from kernel security/tomoyo/common.c:
+		// "<pid> <profile> <domainname>" or "PID=<pid> profile=<n> <domainname>"
+		first, rest, ok := strings.Cut(line, " ")
+		if !ok {
+			continue
+		}
+		pidToken := strings.TrimPrefix(first, "PID=")
+		if pidToken != want {
+			continue
+		}
+		rest = strings.TrimSpace(rest)
+		_, dom, ok := strings.Cut(rest, " ")
+		if !ok {
+			continue
+		}
+		dom = strings.TrimSpace(dom)
+		if strings.HasPrefix(dom, "<kernel>") {
+			return dom, nil
+		}
+	}
+	return "", fmt.Errorf("process %d domain not found", wantPID)
 }
 
 // Escape encodes a literal path string using TOMOYO octal escaping.
@@ -420,6 +479,7 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 				addDom(dom, "network unix dgram send "+pat)
 			}
 		}
+		addDom(dom, fmt.Sprintf("network unix stream connect /run/user/%d/ndi-gpg-agent.sock", s.uid))
 
 		if isApp {
 			// GUI apps run inside bwrap with private /tmp, private /dev/shm,

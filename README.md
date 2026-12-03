@@ -61,7 +61,10 @@ root ~/projects/my-app
 ro ~/notes
 rw ~/Downloads
 internet
-unix /run/user/1000/gnupg/S.gpg-agent
+unix /run/user/1000/gnupg/S.gpg-agent.ssh
+gpg decrypt AABBCCDDEEFF00112233445566778899AABBCCDD
+gpg sign 11223344556677889900AABBCCDDEEFF11223344
+deny gpg sign *
 dbus talk org.freedesktop.Notifications
 dbus own org.chromium.Chromium.*
 deny dbus talk org.freedesktop.secrets

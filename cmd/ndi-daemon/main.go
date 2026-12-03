@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -51,6 +52,28 @@ type pendingQuery struct {
 	req    tomoyo.Request
 	ctx    context.Context
 	result chan bool
+	done   chan struct{}
+	allow  bool
+	timer  *time.Timer
+	once   sync.Once
+}
+
+func (pq *pendingQuery) finish(allow bool) {
+	pq.once.Do(func() {
+		if pq.timer != nil {
+			pq.timer.Stop()
+		}
+		pq.allow = allow
+		if pq.result != nil {
+			select {
+			case pq.result <- allow:
+			default:
+			}
+		}
+		if pq.done != nil {
+			close(pq.done)
+		}
+	})
 }
 
 type daemon struct {
@@ -64,6 +87,7 @@ type daemon struct {
 	appDefaults     string
 	programDefaults string
 	syncer          *tomoyo.Syncer
+	procDomain      func(uint32) (string, error) // defaults to tomoyo.ProcessDomain
 
 	syncMu  sync.Mutex    // serializes kernel TOMOYO Sync calls
 	storeMu sync.RWMutex  // protects in-memory store & defs (never held during I/O)
@@ -83,12 +107,15 @@ type liveRule struct {
 	rw       bool
 	dbusOp   string
 	dbusName string
+	gpgOp    string
+	gpgKey   string
 }
 
 type QueryRequest struct {
 	Kind      string   `json:"kind"`
 	Name      string   `json:"name"`
 	Program   string   `json:"program"`
+	PID       uint32   `json:"pid,omitempty"`
 	Type      string   `json:"type"`
 	Operation string   `json:"operation"`
 	Args      []string `json:"args"`
@@ -261,6 +288,9 @@ func (d *daemon) storeAllows(kind, name, prog string, q tomoyo.Request) bool {
 	if q.Type == "dbus" && len(q.Args) > 0 {
 		return config.PolicyAllowsDBus(pol, q.Operation, q.Args[0])
 	}
+	if q.Type == "gpg" && len(q.Args) > 0 {
+		return config.PolicyAllowsGPG(pol, q.Operation, q.Args[0])
+	}
 	return false
 }
 
@@ -273,6 +303,9 @@ func (d *daemon) storeDenies(kind, name, prog string, q tomoyo.Request) bool {
 	}
 	if q.Type == "dbus" && len(q.Args) > 0 {
 		return config.PolicyDeniesDBus(pol, q.Operation, q.Args[0])
+	}
+	if q.Type == "gpg" && len(q.Args) > 0 {
+		return config.PolicyDeniesGPG(pol, q.Operation, q.Args[0])
 	}
 	if q.Type == "network" && len(q.Args) > 0 {
 		if q.Args[0] == "inet" {
@@ -471,12 +504,146 @@ func (d *daemon) normalizeProgram(kind, prog string) string {
 	return prog
 }
 
+func (d *daemon) getProcessDomain(pid uint32) (string, error) {
+	if d.procDomain != nil {
+		return d.procDomain(pid)
+	}
+	return tomoyo.ProcessDomain(pid)
+}
+
+func procOwnerUID(pid uint32) (uint32, bool) {
+	st, err := os.Stat(fmt.Sprintf("/proc/%d", pid))
+	if err != nil {
+		return 0, false
+	}
+	sys, ok := st.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return sys.Uid, true
+}
+
+func procPPid(pid uint32) uint32 {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0
+	}
+	// Format: "<pid> (<comm>) <state> <ppid> ..." — comm may contain spaces/parens.
+	s := string(raw)
+	idx := strings.LastIndexByte(s, ')')
+	if idx < 0 || idx+2 >= len(s) {
+		return 0
+	}
+	fields := strings.Fields(s[idx+2:])
+	if len(fields) < 2 {
+		return 0
+	}
+	ppid, err := strconv.ParseUint(fields[1], 10, 32)
+	if err != nil {
+		return 0
+	}
+	return uint32(ppid)
+}
+
+func nixStoreExeName(pid uint32) string {
+	p, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+	if err != nil {
+		return ""
+	}
+	p = strings.TrimSuffix(p, " (deleted)")
+	if !strings.HasPrefix(p, "/nix/store/") {
+		return ""
+	}
+	base := filepath.Base(p)
+	if strings.HasPrefix(base, ".") && strings.HasSuffix(base, "-wrapped") {
+		base = strings.TrimSuffix(strings.TrimPrefix(base, "."), "-wrapped")
+	}
+	if !config.ValidName(base) {
+		return ""
+	}
+	return base
+}
+
+func isGPGHelperProg(prog string) bool {
+	switch prog {
+	case "gpg", "gpg2", "gpg-sq", "gpgsm", "gpg-connect-agent", "pass":
+		return true
+	}
+	return false
+}
+
+// resolveCallerByPID inspects pid's kernel TOMOYO domain to unforgeably determine
+// its (kind, name, prog). When pid is unconfined (<kernel>), unconfined=true.
+func (d *daemon) resolveCallerByPID(pid uint32) (kind, name, prog string, unconfined, ok bool) {
+	if pid == 0 {
+		return "", "", "", false, false
+	}
+	if d.procDomain == nil {
+		owner, uok := procOwnerUID(pid)
+		if !uok || owner != d.uid {
+			return "", "", "", false, false
+		}
+	}
+	dom, err := d.getProcessDomain(pid)
+	if err != nil {
+		return "", "", "", false, false
+	}
+	if dom == "<kernel>" {
+		return "", "", "", true, true
+	}
+	kind, name, domProg, parsed := tomoyo.ParseDomain(dom)
+	if !parsed {
+		return "", "", "", false, false
+	}
+	prog = domProg
+	if kind == "project" && prog == "" && d.procDomain == nil {
+		d.storeMu.RLock()
+		shells := d.defs.Base.SessionShells
+		d.storeMu.RUnlock()
+		cur := pid
+		for hop := 0; hop < 16 && cur > 1; hop++ {
+			cdom, cerr := d.getProcessDomain(cur)
+			if cerr != nil || cdom != dom {
+				break
+			}
+			exe := nixStoreExeName(cur)
+			if exe != "" && !tomoyo.IsSessionShell(exe, shells) && !isGPGHelperProg(exe) {
+				prog = exe
+				break
+			}
+			cur = procPPid(cur)
+		}
+		if prog == "" {
+			exe := nixStoreExeName(pid)
+			if exe != "" && !tomoyo.IsSessionShell(exe, shells) {
+				prog = exe
+			}
+		}
+	}
+	return kind, name, prog, false, true
+}
+
 func (d *daemon) decideDBus(ctx context.Context, kind, name, prog, op, busName string) bool {
+	return d.decideInteractive(ctx, kind, name, prog, "dbus", op, []string{busName})
+}
+
+func (d *daemon) decideGPG(ctx context.Context, kind, name, prog, op string, args []string) bool {
+	return d.decideInteractive(ctx, kind, name, prog, "gpg", op, args)
+}
+
+// decideInteractive checks policy and, if undecided, enqueues a fuzzel prompt whose
+// lifetime is decoupled from transient client HTTP contexts (preventing "prompt expired"
+// when short-lived D-Bus/GPG clients disconnect while the user is answering).
+// Identical concurrent queries coalesce onto a single pending prompt.
+func (d *daemon) decideInteractive(ctx context.Context, kind, name, prog, qType, op string, args []string) bool {
 	prog = d.normalizeProgram(kind, prog)
+	if len(args) == 0 {
+		return false
+	}
 	q := tomoyo.Request{
-		Type:      "dbus",
+		Type:      qType,
 		Operation: op,
-		Args:      []string{busName},
+		Args:      args,
 	}
 	if d.storeAllows(kind, name, prog, q) {
 		return true
@@ -485,51 +652,70 @@ func (d *daemon) decideDBus(ctx context.Context, kind, name, prog, op, busName s
 		return false
 	}
 
-	var raw [12]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return false
-	}
-	dl, ok := ctx.Deadline()
-	if !ok {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 120*time.Second)
-		defer cancel()
-		dl, _ = ctx.Deadline()
-	}
-	ev := PromptEvent{
-		Token:     hex.EncodeToString(raw[:]),
-		Expires:   dl,
-		Kind:      kind,
-		Name:      name,
-		Program:   prog,
-		Type:      "dbus",
-		Operation: op,
-		Args:      []string{busName},
-	}
-	pq := &pendingQuery{
-		event:  ev,
-		req:    q,
-		ctx:    ctx,
-		result: make(chan bool, 1),
-	}
-	d.mu.Lock()
-	if len(d.pending) >= 32 {
-		d.mu.Unlock()
-		return false
-	}
-	d.pending[ev.Token] = pq
-	d.mu.Unlock()
-	d.wakeWaiters()
+	const promptTTL = 120 * time.Second
+	now := time.Now()
 
-	defer func() {
-		d.mu.Lock()
-		delete(d.pending, ev.Token)
-		d.mu.Unlock()
-	}()
+	d.mu.Lock()
+	var pq *pendingQuery
+	for _, existing := range d.pending {
+		if existing.done != nil &&
+			now.Before(existing.event.Expires) &&
+			existing.event.Kind == kind &&
+			existing.event.Name == name &&
+			existing.event.Program == prog &&
+			existing.event.Type == qType &&
+			existing.event.Operation == op &&
+			len(existing.event.Args) > 0 && existing.event.Args[0] == args[0] {
+			pq = existing
+			break
+		}
+	}
+	created := false
+	if pq == nil {
+		if len(d.pending) >= 32 {
+			d.mu.Unlock()
+			return false
+		}
+		var raw [12]byte
+		if _, err := rand.Read(raw[:]); err != nil {
+			d.mu.Unlock()
+			return false
+		}
+		tok := hex.EncodeToString(raw[:])
+		ev := PromptEvent{
+			Token:     tok,
+			Expires:   now.Add(promptTTL),
+			Kind:      kind,
+			Name:      name,
+			Program:   prog,
+			Type:      qType,
+			Operation: op,
+			Args:      append([]string(nil), args...),
+		}
+		pq = &pendingQuery{
+			event: ev,
+			req:   q,
+			done:  make(chan struct{}),
+		}
+		pq.timer = time.AfterFunc(promptTTL, func() {
+			d.mu.Lock()
+			if cur, ok := d.pending[tok]; ok && cur == pq {
+				delete(d.pending, tok)
+			}
+			d.mu.Unlock()
+			pq.finish(false)
+		})
+		d.pending[tok] = pq
+		created = true
+	}
+	d.mu.Unlock()
+	if created {
+		d.wakeWaiters()
+	}
 
 	select {
-	case allow := <-pq.result:
-		return allow && ctx.Err() == nil
+	case <-pq.done:
+		return pq.allow
 	case <-ctx.Done():
 		return false
 	}
@@ -547,23 +733,23 @@ func (d *daemon) applyDecision(dec Decision) error {
 	}
 
 	if dec.Action == "deny" || dec.Action == "" {
-		// Drain identical concurrent D-Bus queries so one Deny answers the burst.
-		if pq.event.Type == "dbus" && len(pq.event.Args) > 0 {
+		// Drain identical concurrent D-Bus/GPG queries so one Deny answers the burst.
+		if (pq.event.Type == "dbus" || pq.event.Type == "gpg") && len(pq.event.Args) > 0 {
 			d.mu.Lock()
 			for tok, other := range d.pending {
-				if other.event.Type == "dbus" &&
+				if other.event.Type == pq.event.Type &&
 					other.event.Kind == pq.event.Kind &&
 					other.event.Name == pq.event.Name &&
 					other.event.Program == pq.event.Program &&
 					other.event.Operation == pq.event.Operation &&
 					len(other.event.Args) > 0 && other.event.Args[0] == pq.event.Args[0] {
 					delete(d.pending, tok)
-					other.result <- false
+					other.finish(false)
 				}
 			}
 			d.mu.Unlock()
 		}
-		pq.result <- false
+		pq.finish(false)
 		return nil
 	}
 
@@ -677,7 +863,7 @@ func (d *daemon) applyDecision(dec Decision) error {
 		}
 	case "dbus":
 		if len(ev.Args) == 0 || (ev.Operation != "talk" && ev.Operation != "own") {
-			pq.result <- false
+			pq.finish(false)
 			return errors.New("invalid dbus query")
 		}
 		target := strings.TrimSpace(ev.Args[0])
@@ -685,7 +871,7 @@ func (d *daemon) applyDecision(dec Decision) error {
 			target = strings.TrimSpace(dec.Value)
 		}
 		if target == "" || strings.ContainsAny(target, " \t\r\n") {
-			pq.result <- false
+			pq.finish(false)
 			return errors.New("invalid dbus name")
 		}
 		if denyAlways {
@@ -695,6 +881,26 @@ func (d *daemon) applyDecision(dec Decision) error {
 		}
 		lr.dbusOp = ev.Operation
 		lr.dbusName = target
+	case "gpg":
+		if len(ev.Args) == 0 || (ev.Operation != "decrypt" && ev.Operation != "sign" && ev.Operation != "auth") {
+			pq.finish(false)
+			return errors.New("invalid gpg query")
+		}
+		target := strings.ToUpper(strings.TrimSpace(ev.Args[0]))
+		if dec.Action == "pattern" && strings.TrimSpace(dec.Value) != "" {
+			target = strings.ToUpper(strings.TrimSpace(dec.Value))
+		}
+		if target == "" || strings.ContainsAny(target, " \t\r\n") {
+			pq.finish(false)
+			return errors.New("invalid gpg key pattern")
+		}
+		if denyAlways {
+			ruleLine = "deny gpg " + ev.Operation + " " + target
+		} else {
+			ruleLine = "gpg " + ev.Operation + " " + target
+		}
+		lr.gpgOp = ev.Operation
+		lr.gpgKey = target
 	}
 
 	var persistErr error
@@ -710,7 +916,7 @@ func (d *daemon) applyDecision(dec Decision) error {
 				d.store = st
 				d.storeMu.Unlock()
 			}
-			if !denyAlways && ev.Type != "dbus" {
+			if !denyAlways && ev.Type != "dbus" && ev.Type != "gpg" {
 				d.triggerAsyncSync()
 			}
 		}
@@ -734,16 +940,16 @@ func (d *daemon) applyDecision(dec Decision) error {
 		if denyAlways {
 			if matchLive(lr, other.req) || d.storeDenies(other.event.Kind, other.event.Name, other.event.Program, other.req) {
 				delete(d.pending, tok)
-				other.result <- false
+				other.finish(false)
 			}
 		} else if matchLive(lr, other.req) || d.storeAllows(other.event.Kind, other.event.Name, other.event.Program, other.req) {
 			delete(d.pending, tok)
-			other.result <- true
+			other.finish(true)
 		}
 	}
 	d.mu.Unlock()
 
-	pq.result <- !denyAlways
+	pq.finish(!denyAlways)
 	if persistErr != nil {
 		if denyAlways {
 			return fmt.Errorf("denied once, but failed to persist rule: %w", persistErr)
@@ -775,6 +981,11 @@ func matchLive(r liveRule, q tomoyo.Request) bool {
 	if q.Type == "dbus" && len(q.Args) > 0 && r.dbusName != "" {
 		if r.dbusOp == q.Operation || (r.dbusOp == "own" && q.Operation == "talk") {
 			return config.MatchDBusName(r.dbusName, q.Args[0])
+		}
+	}
+	if q.Type == "gpg" && len(q.Args) > 0 && r.gpgKey != "" {
+		if r.gpgOp == q.Operation {
+			return config.MatchGPGKey(r.gpgKey, q.Args[0])
 		}
 	}
 	return false
@@ -818,8 +1029,22 @@ func (d *daemon) configSignature() string {
 type credKey struct{}
 
 func peerUID(r *http.Request) (uint32, bool) {
-	u, ok := r.Context().Value(credKey{}).(uint32)
-	return u, ok
+	switch v := r.Context().Value(credKey{}).(type) {
+	case *syscall.Ucred:
+		if v != nil {
+			return v.Uid, true
+		}
+	case uint32:
+		return v, true
+	}
+	return 0, false
+}
+
+func peerPID(r *http.Request) (uint32, bool) {
+	if v, ok := r.Context().Value(credKey{}).(*syscall.Ucred); ok && v != nil && v.Pid > 0 {
+		return uint32(v.Pid), true
+	}
+	return 0, false
 }
 
 func (d *daemon) handler() http.Handler {
@@ -879,7 +1104,7 @@ func (d *daemon) handler() http.Handler {
 			now := time.Now()
 			var evs []PromptEvent
 			for _, pq := range d.pending {
-				if pq.ctx.Err() == nil && now.Before(pq.event.Expires) {
+				if (pq.ctx == nil || pq.ctx.Err() == nil) && now.Before(pq.event.Expires) {
 					evs = append(evs, pq.event)
 				}
 			}
@@ -954,13 +1179,55 @@ func (d *daemon) handler() http.Handler {
 			http.Error(w, "bad query", http.StatusBadRequest)
 			return
 		}
-		if (qr.Kind != "app" && qr.Kind != "project") || !config.ValidName(qr.Name) ||
-			qr.Type != "dbus" || (qr.Operation != "talk" && qr.Operation != "own") ||
-			len(qr.Args) != 1 || strings.TrimSpace(qr.Args[0]) == "" {
+		var allow bool
+		switch qr.Type {
+		case "dbus":
+			if (qr.Kind != "app" && qr.Kind != "project") || !config.ValidName(qr.Name) ||
+				(qr.Operation != "talk" && qr.Operation != "own") ||
+				len(qr.Args) != 1 || strings.TrimSpace(qr.Args[0]) == "" {
+				http.Error(w, "invalid query", http.StatusBadRequest)
+				return
+			}
+			allow = d.decideDBus(r.Context(), qr.Kind, qr.Name, qr.Program, qr.Operation, qr.Args[0])
+		case "gpg":
+			if (qr.Operation != "decrypt" && qr.Operation != "sign" && qr.Operation != "auth") ||
+				len(qr.Args) < 1 || len(qr.Args) > 2 || strings.TrimSpace(qr.Args[0]) == "" {
+				http.Error(w, "invalid query", http.StatusBadRequest)
+				return
+			}
+			args := append([]string(nil), qr.Args...)
+			args[0] = strings.ToUpper(strings.TrimSpace(args[0]))
+			if qr.PID > 0 {
+				// Only an unconfined host process (e.g. ndi-prompt's gpgproxy) may
+				// ask ndi-daemon to resolve a target PID's TOMOYO domain.
+				callerPID, ok := peerPID(r)
+				if !ok {
+					http.Error(w, "forbidden", http.StatusForbidden)
+					return
+				}
+				if callerDom, err := d.getProcessDomain(callerPID); err != nil || callerDom != "<kernel>" {
+					http.Error(w, "forbidden", http.StatusForbidden)
+					return
+				}
+				kind, name, prog, unconfined, ok := d.resolveCallerByPID(qr.PID)
+				if !ok {
+					allow = false
+				} else if unconfined {
+					allow = true
+				} else {
+					allow = d.decideGPG(r.Context(), kind, name, prog, qr.Operation, args)
+				}
+			} else {
+				if (qr.Kind != "app" && qr.Kind != "project") || !config.ValidName(qr.Name) {
+					http.Error(w, "invalid query", http.StatusBadRequest)
+					return
+				}
+				allow = d.decideGPG(r.Context(), qr.Kind, qr.Name, qr.Program, qr.Operation, args)
+			}
+		default:
 			http.Error(w, "invalid query", http.StatusBadRequest)
 			return
 		}
-		allow := d.decideDBus(r.Context(), qr.Kind, qr.Name, qr.Program, qr.Operation, qr.Args[0])
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]bool{"allow": allow})
 	})
@@ -1041,7 +1308,7 @@ func main() {
 				ucred, _ = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
 			})
 			if ucred != nil {
-				return context.WithValue(ctx, credKey{}, ucred.Uid)
+				return context.WithValue(ctx, credKey{}, ucred)
 			}
 			return ctx
 		},

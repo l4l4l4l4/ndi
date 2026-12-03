@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"ndi/internal/gpgproxy"
 )
 
 func TestResolveNewProject(t *testing.T) {
@@ -257,6 +259,48 @@ func TestDiscoverProjectsGitRepos(t *testing.T) {
 		if got[name] != wantRoot {
 			t.Errorf("project %q: got root %q, want %q", name, got[name], wantRoot)
 		}
+	}
+}
+
+func TestSetupPublicGnupgHomeExcludesPrivateKeys(t *testing.T) {
+	tmp := t.TempDir()
+	hostHome := filepath.Join(tmp, "home")
+	hostGnupg := filepath.Join(hostHome, ".gnupg")
+	if err := os.MkdirAll(filepath.Join(hostGnupg, "private-keys-v1.d"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(hostGnupg, "openpgp-revocs.d"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(hostGnupg, "pubring.kbx"), []byte("public-keyring"), 0600)
+	_ = os.WriteFile(filepath.Join(hostGnupg, "gpg.conf"), []byte("use-agent\n"), 0600)
+	_ = os.WriteFile(filepath.Join(hostGnupg, "private-keys-v1.d", "secret.key"), []byte("TOPSECRET"), 0600)
+	_ = os.WriteFile(filepath.Join(hostGnupg, "openpgp-revocs.d", "rev.asc"), []byte("REVOKE"), 0600)
+
+	dstDir := filepath.Join(tmp, "proj-gnupg")
+	hostRT := filepath.Join(tmp, "run")
+	proxySock := filepath.Join(hostRT, "ndi-gpg-agent.sock")
+
+	if !setupPublicGnupgHome(hostHome, dstDir, hostRT, proxySock, true) {
+		t.Fatalf("expected setupPublicGnupgHome to succeed")
+	}
+
+	if data, err := os.ReadFile(filepath.Join(dstDir, "pubring.kbx")); err != nil || string(data) != "public-keyring" {
+		t.Fatalf("pubring.kbx not copied: err=%v data=%q", err, string(data))
+	}
+	conf, err := os.ReadFile(filepath.Join(dstDir, "gpg.conf"))
+	if err != nil || !strings.Contains(string(conf), "no-autostart\n") || !strings.Contains(string(conf), "use-agent\n") {
+		t.Fatalf("unexpected gpg.conf: err=%v data=%q", err, string(conf))
+	}
+	for _, secret := range []string{"private-keys-v1.d", "openpgp-revocs.d", "secring.gpg"} {
+		if _, err := os.Stat(filepath.Join(dstDir, secret)); err == nil {
+			t.Fatalf("secret %s must NEVER be copied into public GNUPGHOME", secret)
+		}
+	}
+	wantLink := filepath.Join(hostRT, "gnupg", gpgproxy.SocketDirHash(dstDir), "S.gpg-agent")
+	target, err := os.Readlink(wantLink)
+	if err != nil || target != proxySock {
+		t.Fatalf("S.gpg-agent symlink = %q (err=%v), want %q", target, err, proxySock)
 	}
 }
 

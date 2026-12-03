@@ -22,11 +22,17 @@ type Policy struct {
 	RW            []string // read-write paths or glob patterns
 	Deny          []string // silently denied paths/sockets or glob patterns (no prompt)
 	Unix          []string // allowed unix socket paths/patterns
-	DBusTalk      []string // allowed D-Bus talk names/patterns
-	DBusOwn       []string // allowed D-Bus own names/patterns
-	DenyDBusTalk  []string // silently denied D-Bus talk names/patterns (no prompt)
-	DenyDBusOwn   []string // silently denied D-Bus own names/patterns (no prompt)
-	SessionShells []string // binaries folded into project base instead of /prog/<name>
+	DBusTalk       []string // allowed D-Bus talk names/patterns
+	DBusOwn        []string // allowed D-Bus own names/patterns
+	DenyDBusTalk   []string // silently denied D-Bus talk names/patterns (no prompt)
+	DenyDBusOwn    []string // silently denied D-Bus own names/patterns (no prompt)
+	GPGDecrypt     []string // allowed GPG decrypt keygrips/patterns
+	GPGSign        []string // allowed GPG sign keygrips/patterns
+	GPGAuth        []string // allowed GPG auth keygrips/patterns
+	DenyGPGDecrypt []string // silently denied GPG decrypt keygrips/patterns (no prompt)
+	DenyGPGSign    []string // silently denied GPG sign keygrips/patterns (no prompt)
+	DenyGPGAuth    []string // silently denied GPG auth keygrips/patterns (no prompt)
+	SessionShells  []string // binaries folded into project base instead of /prog/<name>
 	Internet      bool
 	DenyInternet  bool
 	Localhost     bool
@@ -138,6 +144,17 @@ func ParseFile(path, home string) (Policy, error) {
 				} else if fields[1] == "dbus" && len(fields) == 3 {
 					p.DenyDBusTalk = appendUnique(p.DenyDBusTalk, fields[2])
 					p.DenyDBusOwn = appendUnique(p.DenyDBusOwn, fields[2])
+				} else if fields[1] == "gpg" && len(fields) == 4 && fields[2] == "decrypt" {
+					p.DenyGPGDecrypt = appendUnique(p.DenyGPGDecrypt, strings.ToUpper(fields[3]))
+				} else if fields[1] == "gpg" && len(fields) == 4 && fields[2] == "sign" {
+					p.DenyGPGSign = appendUnique(p.DenyGPGSign, strings.ToUpper(fields[3]))
+				} else if fields[1] == "gpg" && len(fields) == 4 && fields[2] == "auth" {
+					p.DenyGPGAuth = appendUnique(p.DenyGPGAuth, strings.ToUpper(fields[3]))
+				} else if fields[1] == "gpg" && ((len(fields) == 4 && fields[2] == "key") || len(fields) == 3) {
+					pat := strings.ToUpper(fields[len(fields)-1])
+					p.DenyGPGDecrypt = appendUnique(p.DenyGPGDecrypt, pat)
+					p.DenyGPGSign = appendUnique(p.DenyGPGSign, pat)
+					p.DenyGPGAuth = appendUnique(p.DenyGPGAuth, pat)
 				} else {
 					p.Deny = appendUnique(p.Deny, cleanPattern(ExpandHome(strings.Join(fields[1:], " "), home)))
 				}
@@ -151,6 +168,22 @@ func ParseFile(path, home string) (Policy, error) {
 				p.DBusTalk = appendUnique(p.DBusTalk, fields[2])
 			} else if len(fields) == 3 && fields[1] == "own" {
 				p.DBusOwn = appendUnique(p.DBusOwn, fields[2])
+			}
+		case "gpg":
+			if len(fields) == 3 {
+				pat := strings.ToUpper(fields[2])
+				switch fields[1] {
+				case "decrypt":
+					p.GPGDecrypt = appendUnique(p.GPGDecrypt, pat)
+				case "sign":
+					p.GPGSign = appendUnique(p.GPGSign, pat)
+				case "auth":
+					p.GPGAuth = appendUnique(p.GPGAuth, pat)
+				case "key":
+					p.GPGDecrypt = appendUnique(p.GPGDecrypt, pat)
+					p.GPGSign = appendUnique(p.GPGSign, pat)
+					p.GPGAuth = appendUnique(p.GPGAuth, pat)
+				}
 			}
 		}
 	}
@@ -208,6 +241,12 @@ func Merge(base, extra Policy) Policy {
 	out.DBusOwn = mergeSlice(base.DBusOwn, extra.DBusOwn)
 	out.DenyDBusTalk = mergeSlice(base.DenyDBusTalk, extra.DenyDBusTalk)
 	out.DenyDBusOwn = mergeSlice(base.DenyDBusOwn, extra.DenyDBusOwn)
+	out.GPGDecrypt = mergeSlice(base.GPGDecrypt, extra.GPGDecrypt)
+	out.GPGSign = mergeSlice(base.GPGSign, extra.GPGSign)
+	out.GPGAuth = mergeSlice(base.GPGAuth, extra.GPGAuth)
+	out.DenyGPGDecrypt = mergeSlice(base.DenyGPGDecrypt, extra.DenyGPGDecrypt)
+	out.DenyGPGSign = mergeSlice(base.DenyGPGSign, extra.DenyGPGSign)
+	out.DenyGPGAuth = mergeSlice(base.DenyGPGAuth, extra.DenyGPGAuth)
 	out.SessionShells = mergeSlice(base.SessionShells, extra.SessionShells)
 	return out
 }
@@ -267,6 +306,54 @@ func PolicyDeniesDBus(pol Policy, op, name string) bool {
 	}
 	for _, pat := range list {
 		if MatchDBusName(pat, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchGPGKey reports whether a GPG policy pattern (exact keygrip or '*'/'?' glob)
+// matches a keygrip case-insensitively.
+func MatchGPGKey(pattern, keygrip string) bool {
+	return MatchDBusName(strings.ToUpper(strings.TrimSpace(pattern)), strings.ToUpper(strings.TrimSpace(keygrip)))
+}
+
+// PolicyAllowsGPG reports whether pol grants GPG op ("decrypt", "sign", or "auth") on keygrip.
+func PolicyAllowsGPG(pol Policy, op, keygrip string) bool {
+	var list []string
+	switch op {
+	case "decrypt":
+		list = pol.GPGDecrypt
+	case "sign":
+		list = pol.GPGSign
+	case "auth":
+		list = pol.GPGAuth
+	default:
+		return false
+	}
+	for _, pat := range list {
+		if MatchGPGKey(pat, keygrip) {
+			return true
+		}
+	}
+	return false
+}
+
+// PolicyDeniesGPG reports whether pol explicitly silences GPG op ("decrypt", "sign", or "auth") on keygrip.
+func PolicyDeniesGPG(pol Policy, op, keygrip string) bool {
+	var list []string
+	switch op {
+	case "decrypt":
+		list = pol.DenyGPGDecrypt
+	case "sign":
+		list = pol.DenyGPGSign
+	case "auth":
+		list = pol.DenyGPGAuth
+	default:
+		return false
+	}
+	for _, pat := range list {
+		if MatchGPGKey(pat, keygrip) {
 			return true
 		}
 	}

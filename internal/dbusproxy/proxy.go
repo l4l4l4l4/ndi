@@ -437,12 +437,17 @@ func (sess *session) promptAndHandle(msg *Message, op, target string, kind callK
 		sess.mu.Unlock()
 
 		go func() {
-			allow, _ := sess.srv.cfg.Decider.Decide(sess.ctx, op, target, sess.program)
+			// Use the proxy server context (not the transient client session context)
+			// so short-lived D-Bus clients timing out while the user answers fuzzel
+			// don't abort the pending prompt and cause "prompt expired".
+			allow, _ := sess.srv.cfg.Decider.Decide(sess.srv.ctx, op, target, sess.program)
 			if !allow && sess.ctx.Err() == nil {
 				sess.setDenyCooldown(op, target)
 			}
 			inf.allow = allow
-			if allow {
+			if sess.ctx.Err() != nil {
+				msg.CloseFDs()
+			} else if allow {
 				sess.forwardNormal(msg, kind, target)
 			} else {
 				msg.CloseFDs()

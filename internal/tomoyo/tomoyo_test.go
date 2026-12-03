@@ -284,4 +284,21 @@ func TestCompileCameraGrant(t *testing.T) {
 	if notes[`file read/write/append/truncate /dev/video\*`] {
 		t.Fatalf("camera rule must not be emitted without camera grant")
 	}
+	if !notes["network unix stream connect /run/user/1000/ndi-gpg-agent.sock"] {
+		t.Fatalf("expected ndi-gpg-agent.sock connect rule on app domain")
+	}
+}
+
+func TestParseProcessStatus(t *testing.T) {
+	dom, err := parseProcessStatus("12345 1 <kernel> /iso/project/def /prog/agy\n", 12345)
+	if err != nil || dom != "<kernel> /iso/project/def /prog/agy" {
+		t.Fatalf("unexpected parse: dom=%q err=%v", dom, err)
+	}
+	dom, err = parseProcessStatus("PID=42 profile=0 <kernel>\n", 42)
+	if err != nil || dom != "<kernel>" {
+		t.Fatalf("unexpected PID= parse: dom=%q err=%v", dom, err)
+	}
+	if _, err := parseProcessStatus("999 1 <kernel> /iso/app/foo\n", 123); err == nil {
+		t.Fatalf("expected error on mismatched PID")
+	}
 }

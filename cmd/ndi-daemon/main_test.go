@@ -13,6 +13,7 @@ import (
 
 	"ndi/internal/config"
 	"ndi/internal/dbusproxy"
+	"ndi/internal/gpgproxy"
 	"ndi/internal/tomoyo"
 )
 
@@ -441,5 +442,204 @@ func TestDaemonDeciderHTTPIntegration(t *testing.T) {
 	}
 	if allow, deny := dec.Check("talk", "org.freedesktop.secrets", ""); !allow || deny {
 		t.Fatalf("expected refreshed policy to allow org.freedesktop.secrets, got allow=%v deny=%v", allow, deny)
+	}
+}
+
+func TestInteractivePromptSurvivesClientDisconnectAndCoalesces(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	cfgDir := filepath.Join(home, ".config/ndi")
+	d := &daemon{
+		uid:         uint32(os.Getuid()),
+		gid:         uint32(os.Getgid()),
+		home:        home,
+		configDir:   cfgDir,
+		projectsDir: filepath.Join(home, "projects"),
+		syncCh:      make(chan struct{}, 1),
+		pending:     make(map[string]*pendingQuery),
+		notify:      make(chan struct{}),
+		store: config.Store{
+			Apps: map[string]config.Policy{"chromium": {}},
+		},
+	}
+
+	// Simulate a short-lived D-Bus client disconnecting while fuzzel is still open.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan bool, 1)
+	go func() {
+		done1 <- d.decideDBus(ctx1, "app", "chromium", "", "talk", "org.freedesktop.secrets")
+	}()
+
+	var tok string
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+		d.mu.Lock()
+		for k := range d.pending {
+			tok = k
+		}
+		d.mu.Unlock()
+		if tok != "" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if tok == "" {
+		t.Fatalf("expected pending prompt")
+	}
+
+	cancel1()
+	if <-done1 {
+		t.Fatalf("expected cancelled caller 1 to return false")
+	}
+
+	// Second caller retries the same query while fuzzel is still open: must coalesce onto tok!
+	done2 := make(chan bool, 1)
+	go func() {
+		done2 <- d.decideDBus(context.Background(), "app", "chromium", "", "talk", "org.freedesktop.secrets")
+	}()
+	time.Sleep(25 * time.Millisecond)
+	d.mu.Lock()
+	nPending := len(d.pending)
+	d.mu.Unlock()
+	if nPending != 1 {
+		t.Fatalf("expected coalesced single pending prompt, got %d", nPending)
+	}
+
+	// User clicks Allow in fuzzel: must NOT fail with "prompt expired", must persist and wake caller 2.
+	if err := d.applyDecision(Decision{Token: tok, Action: "allow"}); err != nil {
+		t.Fatalf("applyDecision failed after client 1 disconnect: %v", err)
+	}
+	if !<-done2 {
+		t.Fatalf("expected coalesced caller 2 to be allowed")
+	}
+	raw, err := os.ReadFile(filepath.Join(cfgDir, "apps", "chromium"))
+	if err != nil {
+		t.Fatalf("read persisted app policy: %v", err)
+	}
+	if !strings.Contains(string(raw), "dbus talk org.freedesktop.secrets\n") {
+		t.Fatalf("expected persisted dbus rule, got:\n%s", raw)
+	}
+}
+
+func TestGPGQueryPIDDomainResolutionAndPolicy(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	cfgDir := filepath.Join(home, ".config/ndi")
+	sock := filepath.Join(tmp, "ctl.sock")
+
+	selfPID := uint32(os.Getpid())
+	const targetPID uint32 = 424242
+	callerDomain := "<kernel>"
+
+	d := &daemon{
+		uid:         uint32(os.Getuid()),
+		gid:         uint32(os.Getgid()),
+		home:        home,
+		configDir:   cfgDir,
+		projectsDir: filepath.Join(home, "projects"),
+		syncCh:      make(chan struct{}, 1),
+		pending:     make(map[string]*pendingQuery),
+		notify:      make(chan struct{}),
+		store: config.Store{
+			Projects: map[string]config.ProjectSpec{
+				"def": {Name: "def", Programs: map[string]config.Policy{}},
+			},
+		},
+		procDomain: func(pid uint32) (string, error) {
+			if pid == selfPID {
+				return callerDomain, nil
+			}
+			if pid == targetPID {
+				return "<kernel> /iso/project/def /prog/agy", nil
+			}
+			return "", os.ErrNotExist
+		},
+	}
+
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{
+		Handler: d.handler(),
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			uc, ok := c.(*net.UnixConn)
+			if !ok {
+				return ctx
+			}
+			raw, err := uc.SyscallConn()
+			if err != nil {
+				return ctx
+			}
+			var ucred *syscall.Ucred
+			_ = raw.Control(func(fd uintptr) {
+				ucred, _ = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+			})
+			if ucred != nil {
+				return context.WithValue(ctx, credKey{}, ucred)
+			}
+			return ctx
+		},
+	}
+	go srv.Serve(ln)
+	t.Cleanup(func() { _ = srv.Close() })
+
+	dec := gpgproxy.NewDaemonDecider(sock)
+	const grip = "AABBCCDDEEFF00112233445566778899AABBCCDD"
+
+	// 1. Interactive decrypt query from project:def / prog:agy -> user allows for program.
+	resCh := make(chan bool, 1)
+	go func() {
+		allow, err := dec.Decide(context.Background(), targetPID, "decrypt", grip, "Alice [E]")
+		if err != nil {
+			t.Errorf("Decide decrypt error: %v", err)
+		}
+		resCh <- allow
+	}()
+
+	var tok string
+	var ev PromptEvent
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+		d.mu.Lock()
+		for k, pq := range d.pending {
+			tok = k
+			ev = pq.event
+		}
+		d.mu.Unlock()
+		if tok != "" {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if tok == "" {
+		t.Fatalf("expected pending gpg prompt")
+	}
+	if ev.Kind != "project" || ev.Name != "def" || ev.Program != "agy" || ev.Type != "gpg" || ev.Operation != "decrypt" {
+		t.Fatalf("unexpected gpg prompt event: %+v", ev)
+	}
+	if err := d.applyDecision(Decision{Token: tok, Action: "allow", Scope: "program"}); err != nil {
+		t.Fatalf("applyDecision: %v", err)
+	}
+	if !<-resCh {
+		t.Fatalf("expected decrypt allowed")
+	}
+
+	raw, err := os.ReadFile(filepath.Join(cfgDir, "projects", "def", "agy"))
+	if err != nil {
+		t.Fatalf("read projects/def/agy: %v", err)
+	}
+	if !strings.Contains(string(raw), "gpg decrypt "+grip+"\n") {
+		t.Fatalf("expected persisted gpg decrypt rule, got:\n%s", raw)
+	}
+
+	// 2. Subsequent decrypt with same key is allowed immediately without prompting.
+	allow, err := dec.Decide(context.Background(), targetPID, "decrypt", grip, "")
+	if err != nil || !allow {
+		t.Fatalf("expected cached/persisted decrypt allow, got allow=%v err=%v", allow, err)
+	}
+
+	// 3. Confined caller attempting PID-based /query must be rejected with 403.
+	callerDomain = "<kernel> /iso/project/evil"
+	if allow, err := dec.Decide(context.Background(), targetPID, "decrypt", grip, ""); err == nil || allow {
+		t.Fatalf("expected 403 forbidden for confined HTTP caller, got allow=%v err=%v", allow, err)
 	}
 }

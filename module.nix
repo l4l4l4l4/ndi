@@ -96,6 +96,9 @@ let
       ++ map (x: "unix ${x}") (p.unix or [ ])
       ++ map (x: "dbus talk ${x}") (p.dbusTalk or [ ])
       ++ map (x: "dbus own ${x}") (p.dbusOwn or [ ])
+      ++ map (x: "gpg decrypt ${x}") (p.gpgDecrypt or [ ])
+      ++ map (x: "gpg sign ${x}") (p.gpgSign or [ ])
+      ++ map (x: "gpg auth ${x}") (p.gpgAuth or [ ])
       ++ map (x: "session-shell ${x}") (p.sessionShells or [ ])
       ++ lib.optional ((p.extraConfig or "") != "") p.extraConfig
     ) + "\n";
@@ -106,6 +109,9 @@ let
       rw = mkOption { type = types.listOf types.str; default = [ ]; };
       deny = mkOption { type = types.listOf types.str; default = [ ]; };
       unix = mkOption { type = types.listOf types.str; default = [ ]; };
+      gpgDecrypt = mkOption { type = types.listOf types.str; default = [ ]; };
+      gpgSign = mkOption { type = types.listOf types.str; default = [ ]; };
+      gpgAuth = mkOption { type = types.listOf types.str; default = [ ]; };
       internet = mkOption { type = types.bool; default = false; };
       localhost = mkOption { type = types.bool; default = false; };
       extraConfig = mkOption { type = types.lines; default = ""; };
@@ -218,6 +224,12 @@ in
       type = types.bool;
       default = true;
       description = "Use way-secure for Wayland wp-security-context-v1 isolation of GUI apps.";
+    };
+
+    gpgProxy.enable = mkOption {
+      type = types.bool;
+      default = true;
+      description = "Run a filtering Assuan gpg-agent proxy in ndi-prompt (/run/user/<uid>/ndi-gpg-agent.sock) so sandboxes use public-only GNUPGHOME and per-keygrip decrypt/sign/auth policies.";
     };
 
     autoWrapGuiApps = mkOption {
@@ -440,6 +452,9 @@ in
         rw = mkOption { type = types.listOf types.str; default = [ "~/Downloads" "/tmp" ]; };
         deny = mkOption { type = types.listOf types.str; default = [ ]; };
         unix = mkOption { type = types.listOf types.str; default = [ "/tmp/*" "@*/bus/*/*" ]; };
+        gpgDecrypt = mkOption { type = types.listOf types.str; default = [ ]; };
+        gpgSign = mkOption { type = types.listOf types.str; default = [ ]; };
+        gpgAuth = mkOption { type = types.listOf types.str; default = [ ]; };
         internet = mkOption { type = types.bool; default = false; };
         localhost = mkOption { type = types.bool; default = false; };
         extraConfig = mkOption { type = types.lines; default = ""; };
@@ -470,6 +485,9 @@ in
           default = [ "org.freedesktop.Notifications" "org.freedesktop.portal.*" ];
         };
         dbusOwn = mkOption { type = types.listOf types.str; default = [ ]; };
+        gpgDecrypt = mkOption { type = types.listOf types.str; default = [ ]; };
+        gpgSign = mkOption { type = types.listOf types.str; default = [ ]; };
+        gpgAuth = mkOption { type = types.listOf types.str; default = [ ]; };
         gpu = mkOption { type = types.bool; default = true; };
         audio = mkOption { type = types.bool; default = true; };
         camera = mkOption { type = types.bool; default = false; };
@@ -597,6 +615,7 @@ in
         Environment = [
           "NDI_CONFIG_DIR=${configDir}"
           "NDI_PROJECTS_DIR=${projectsDir}"
+          "NDI_GPG_PROXY=${if cfg.gpgProxy.enable then "1" else "0"}"
           "PATH=${lib.makeBinPath [ ndiPackage pkgs.fuzzel pkgs.foot pkgs.bash pkgs.coreutils pkgs.libnotify ]}:/etc/profiles/per-user/${user.name}/bin:/run/current-system/sw/bin"
         ];
         Restart = "on-failure";
