@@ -1,7 +1,7 @@
 # ndi — Nix Desktop Isolation
 
 Simple, auditable, snappy desktop sandboxing for NixOS:
-- **GUI apps**: automatically wrapped in `bubblewrap` + `xdg-dbus-proxy` + `way-secure` + a dedicated kernel TOMOYO domain (`<kernel> /iso/app/<app>`).
+- **GUI apps**: automatically wrapped in `bubblewrap` + built-in interactive D-Bus filtering proxy + `way-secure` + a dedicated kernel TOMOYO domain (`<kernel> /iso/app/<app>`).
 - **CLI projects**: `Win+Enter` (`ndi pick`) opens a fast host terminal (`foot` + isolated `tmux`) running directly under a per-project / per-project-program TOMOYO domain (`<kernel> /iso/project/<name>` and `<kernel> /iso/project/<name> /prog/<prog>`).
 - **Single source of truth**: plain-text files in `~/.config/ndi/` (zero JSON). Every approved interactive TOMOYO prompt appends directly to `~/.config/ndi/` and pushes live into kernel memory.
 - **Native speed**: all granted rules live in kernel TOMOYO `domain_policy` — zero userspace round-trips on normal operations.
@@ -64,6 +64,7 @@ internet
 unix /run/user/1000/gnupg/S.gpg-agent
 dbus talk org.freedesktop.Notifications
 dbus own org.chromium.Chromium.*
+deny dbus talk org.freedesktop.secrets
 gpu
 audio
 ```

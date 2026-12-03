@@ -21,6 +21,8 @@ func TestParseAndAppendRoundTrip(t *testing.T) {
 		"unix /run/user/1000/gnupg/S.gpg-agent",
 		"dbus talk org.freedesktop.Notifications",
 		"dbus own org.chromium.Chromium.*",
+		"deny dbus talk org.freedesktop.secrets",
+		"deny dbus own org.mpris.MediaPlayer2.*",
 		"internet", // duplicate should be ignored
 	} {
 		if err := AppendRule(f, line, -1, -1); err != nil {
@@ -46,6 +48,27 @@ func TestParseAndAppendRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(p.DBusOwn, []string{"org.chromium.Chromium.*"}) {
 		t.Fatalf("unexpected DBusOwn: %v", p.DBusOwn)
+	}
+	if !reflect.DeepEqual(p.DenyDBusTalk, []string{"org.freedesktop.secrets"}) {
+		t.Fatalf("unexpected DenyDBusTalk: %v", p.DenyDBusTalk)
+	}
+	if !reflect.DeepEqual(p.DenyDBusOwn, []string{"org.mpris.MediaPlayer2.*"}) {
+		t.Fatalf("unexpected DenyDBusOwn: %v", p.DenyDBusOwn)
+	}
+	if !PolicyAllowsDBus(p, "talk", "org.freedesktop.Notifications") {
+		t.Fatalf("expected talk Notifications allowed")
+	}
+	if !PolicyAllowsDBus(p, "talk", "org.chromium.Chromium.foo") {
+		t.Fatalf("expected own to imply talk")
+	}
+	if PolicyAllowsDBus(p, "own", "org.freedesktop.Notifications") {
+		t.Fatalf("talk must not imply own")
+	}
+	if !PolicyDeniesDBus(p, "talk", "org.freedesktop.secrets") {
+		t.Fatalf("expected deny talk secrets")
+	}
+	if !PolicyDeniesDBus(p, "own", "org.mpris.MediaPlayer2.chromium.instance1") {
+		t.Fatalf("expected deny own wildcard mpris")
 	}
 }
 

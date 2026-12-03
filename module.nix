@@ -516,7 +516,6 @@ in
       [
         ndiPackage
         pkgs.bubblewrap
-        pkgs.xdg-dbus-proxy
         pkgs.fuzzel
         pkgs.foot
         pkgs.tmux

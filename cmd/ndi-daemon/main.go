@@ -81,6 +81,24 @@ type liveRule struct {
 	unix     string
 	path     string
 	rw       bool
+	dbusOp   string
+	dbusName string
+}
+
+type QueryRequest struct {
+	Kind      string   `json:"kind"`
+	Name      string   `json:"name"`
+	Program   string   `json:"program"`
+	Type      string   `json:"type"`
+	Operation string   `json:"operation"`
+	Args      []string `json:"args"`
+}
+
+type DBusPolicySnapshot struct {
+	Talk     []string `json:"talk"`
+	Own      []string `json:"own"`
+	DenyTalk []string `json:"deny_talk"`
+	DenyOwn  []string `json:"deny_own"`
 }
 
 func (d *daemon) syncPolicy() error {
@@ -240,6 +258,9 @@ func (d *daemon) storeAllows(kind, name, prog string, q tomoyo.Request) bool {
 		}
 		return true
 	}
+	if q.Type == "dbus" && len(q.Args) > 0 {
+		return config.PolicyAllowsDBus(pol, q.Operation, q.Args[0])
+	}
 	return false
 }
 
@@ -249,6 +270,9 @@ func (d *daemon) storeDenies(kind, name, prog string, q tomoyo.Request) bool {
 	pol, ok := d.effectivePolicy(kind, name, prog)
 	if !ok {
 		return false
+	}
+	if q.Type == "dbus" && len(q.Args) > 0 {
+		return config.PolicyDeniesDBus(pol, q.Operation, q.Args[0])
 	}
 	if q.Type == "network" && len(q.Args) > 0 {
 		if q.Args[0] == "inet" {
@@ -434,6 +458,83 @@ func (d *daemon) decide(ctx context.Context, q tomoyo.Request) bool {
 	}
 }
 
+func (d *daemon) normalizeProgram(kind, prog string) string {
+	if kind != "project" || !config.ValidName(prog) {
+		return ""
+	}
+	d.storeMu.RLock()
+	shells := d.defs.Base.SessionShells
+	d.storeMu.RUnlock()
+	if tomoyo.IsSessionShell(prog, shells) {
+		return ""
+	}
+	return prog
+}
+
+func (d *daemon) decideDBus(ctx context.Context, kind, name, prog, op, busName string) bool {
+	prog = d.normalizeProgram(kind, prog)
+	q := tomoyo.Request{
+		Type:      "dbus",
+		Operation: op,
+		Args:      []string{busName},
+	}
+	if d.storeAllows(kind, name, prog, q) {
+		return true
+	}
+	if d.storeDenies(kind, name, prog, q) {
+		return false
+	}
+
+	var raw [12]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return false
+	}
+	dl, ok := ctx.Deadline()
+	if !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 120*time.Second)
+		defer cancel()
+		dl, _ = ctx.Deadline()
+	}
+	ev := PromptEvent{
+		Token:     hex.EncodeToString(raw[:]),
+		Expires:   dl,
+		Kind:      kind,
+		Name:      name,
+		Program:   prog,
+		Type:      "dbus",
+		Operation: op,
+		Args:      []string{busName},
+	}
+	pq := &pendingQuery{
+		event:  ev,
+		req:    q,
+		ctx:    ctx,
+		result: make(chan bool, 1),
+	}
+	d.mu.Lock()
+	if len(d.pending) >= 32 {
+		d.mu.Unlock()
+		return false
+	}
+	d.pending[ev.Token] = pq
+	d.mu.Unlock()
+	d.wakeWaiters()
+
+	defer func() {
+		d.mu.Lock()
+		delete(d.pending, ev.Token)
+		d.mu.Unlock()
+	}()
+
+	select {
+	case allow := <-pq.result:
+		return allow && ctx.Err() == nil
+	case <-ctx.Done():
+		return false
+	}
+}
+
 func (d *daemon) applyDecision(dec Decision) error {
 	d.mu.Lock()
 	pq, ok := d.pending[dec.Token]
@@ -446,6 +547,22 @@ func (d *daemon) applyDecision(dec Decision) error {
 	}
 
 	if dec.Action == "deny" || dec.Action == "" {
+		// Drain identical concurrent D-Bus queries so one Deny answers the burst.
+		if pq.event.Type == "dbus" && len(pq.event.Args) > 0 {
+			d.mu.Lock()
+			for tok, other := range d.pending {
+				if other.event.Type == "dbus" &&
+					other.event.Kind == pq.event.Kind &&
+					other.event.Name == pq.event.Name &&
+					other.event.Program == pq.event.Program &&
+					other.event.Operation == pq.event.Operation &&
+					len(other.event.Args) > 0 && other.event.Args[0] == pq.event.Args[0] {
+					delete(d.pending, tok)
+					other.result <- false
+				}
+			}
+			d.mu.Unlock()
+		}
 		pq.result <- false
 		return nil
 	}
@@ -558,6 +675,26 @@ func (d *daemon) applyDecision(dec Decision) error {
 			lr.path = path
 			lr.rw = rw
 		}
+	case "dbus":
+		if len(ev.Args) == 0 || (ev.Operation != "talk" && ev.Operation != "own") {
+			pq.result <- false
+			return errors.New("invalid dbus query")
+		}
+		target := strings.TrimSpace(ev.Args[0])
+		if dec.Action == "pattern" && strings.TrimSpace(dec.Value) != "" {
+			target = strings.TrimSpace(dec.Value)
+		}
+		if target == "" || strings.ContainsAny(target, " \t\r\n") {
+			pq.result <- false
+			return errors.New("invalid dbus name")
+		}
+		if denyAlways {
+			ruleLine = "deny dbus " + ev.Operation + " " + target
+		} else {
+			ruleLine = "dbus " + ev.Operation + " " + target
+		}
+		lr.dbusOp = ev.Operation
+		lr.dbusName = target
 	}
 
 	var persistErr error
@@ -573,7 +710,7 @@ func (d *daemon) applyDecision(dec Decision) error {
 				d.store = st
 				d.storeMu.Unlock()
 			}
-			if !denyAlways {
+			if !denyAlways && ev.Type != "dbus" {
 				d.triggerAsyncSync()
 			}
 		}
@@ -633,6 +770,11 @@ func matchLive(r liveRule, q tomoyo.Request) bool {
 			if matchSimple(r.path, a) {
 				return true
 			}
+		}
+	}
+	if q.Type == "dbus" && len(q.Args) > 0 && r.dbusName != "" {
+		if r.dbusOp == q.Operation || (r.dbusOp == "own" && q.Operation == "talk") {
+			return config.MatchDBusName(r.dbusName, q.Args[0])
 		}
 	}
 	return false
@@ -775,6 +917,52 @@ func (d *daemon) handler() http.Handler {
 			return
 		}
 		_, _ = w.Write([]byte("ok\n"))
+	})
+
+	mux.HandleFunc("/dbus-policy", func(w http.ResponseWriter, r *http.Request) {
+		if !checkPeer(w, r) {
+			return
+		}
+		kind := r.URL.Query().Get("kind")
+		name := r.URL.Query().Get("name")
+		prog := d.normalizeProgram(kind, r.URL.Query().Get("program"))
+		if (kind != "app" && kind != "project") || !config.ValidName(name) {
+			http.Error(w, "bad scope", http.StatusBadRequest)
+			return
+		}
+		pol, ok := d.effectivePolicy(kind, name, prog)
+		if !ok {
+			http.Error(w, "unknown scope", http.StatusBadRequest)
+			return
+		}
+		snap := DBusPolicySnapshot{
+			Talk:     pol.DBusTalk,
+			Own:      pol.DBusOwn,
+			DenyTalk: pol.DenyDBusTalk,
+			DenyOwn:  pol.DenyDBusOwn,
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(snap)
+	})
+
+	mux.HandleFunc("/query", func(w http.ResponseWriter, r *http.Request) {
+		if !checkPeer(w, r) {
+			return
+		}
+		var qr QueryRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&qr); err != nil {
+			http.Error(w, "bad query", http.StatusBadRequest)
+			return
+		}
+		if (qr.Kind != "app" && qr.Kind != "project") || !config.ValidName(qr.Name) ||
+			qr.Type != "dbus" || (qr.Operation != "talk" && qr.Operation != "own") ||
+			len(qr.Args) != 1 || strings.TrimSpace(qr.Args[0]) == "" {
+			http.Error(w, "invalid query", http.StatusBadRequest)
+			return
+		}
+		allow := d.decideDBus(r.Context(), qr.Kind, qr.Name, qr.Program, qr.Operation, qr.Args[0])
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]bool{"allow": allow})
 	})
 	return mux
 }

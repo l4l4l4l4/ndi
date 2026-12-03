@@ -22,8 +22,10 @@ type Policy struct {
 	RW            []string // read-write paths or glob patterns
 	Deny          []string // silently denied paths/sockets or glob patterns (no prompt)
 	Unix          []string // allowed unix socket paths/patterns
-	DBusTalk      []string // xdg-dbus-proxy --talk=<name>
-	DBusOwn       []string // xdg-dbus-proxy --own=<name>
+	DBusTalk      []string // allowed D-Bus talk names/patterns
+	DBusOwn       []string // allowed D-Bus own names/patterns
+	DenyDBusTalk  []string // silently denied D-Bus talk names/patterns (no prompt)
+	DenyDBusOwn   []string // silently denied D-Bus own names/patterns (no prompt)
 	SessionShells []string // binaries folded into project base instead of /prog/<name>
 	Internet      bool
 	DenyInternet  bool
@@ -129,6 +131,13 @@ func ParseFile(path, home string) (Policy, error) {
 					p.DenyInternet = true
 				} else if fields[1] == "unix" && len(fields) >= 3 {
 					p.Deny = appendUnique(p.Deny, cleanPattern(ExpandHome(strings.Join(fields[2:], " "), home)))
+				} else if fields[1] == "dbus" && len(fields) == 4 && fields[2] == "talk" {
+					p.DenyDBusTalk = appendUnique(p.DenyDBusTalk, fields[3])
+				} else if fields[1] == "dbus" && len(fields) == 4 && fields[2] == "own" {
+					p.DenyDBusOwn = appendUnique(p.DenyDBusOwn, fields[3])
+				} else if fields[1] == "dbus" && len(fields) == 3 {
+					p.DenyDBusTalk = appendUnique(p.DenyDBusTalk, fields[2])
+					p.DenyDBusOwn = appendUnique(p.DenyDBusOwn, fields[2])
 				} else {
 					p.Deny = appendUnique(p.Deny, cleanPattern(ExpandHome(strings.Join(fields[1:], " "), home)))
 				}
@@ -197,8 +206,71 @@ func Merge(base, extra Policy) Policy {
 	out.Unix = mergeSlice(base.Unix, extra.Unix)
 	out.DBusTalk = mergeSlice(base.DBusTalk, extra.DBusTalk)
 	out.DBusOwn = mergeSlice(base.DBusOwn, extra.DBusOwn)
+	out.DenyDBusTalk = mergeSlice(base.DenyDBusTalk, extra.DenyDBusTalk)
+	out.DenyDBusOwn = mergeSlice(base.DenyDBusOwn, extra.DenyDBusOwn)
 	out.SessionShells = mergeSlice(base.SessionShells, extra.SessionShells)
 	return out
+}
+
+// MatchDBusName reports whether a D-Bus policy pattern (exact name or '*'/'?' glob)
+// matches a well-known D-Bus bus name.
+func MatchDBusName(pattern, name string) bool {
+	if pattern == "" || name == "" {
+		return false
+	}
+	if !strings.ContainsAny(pattern, "*?") {
+		return pattern == name
+	}
+	var b strings.Builder
+	b.WriteByte('^')
+	for i := 0; i < len(pattern); i++ {
+		switch pattern[i] {
+		case '*':
+			b.WriteString(`.*`)
+		case '?':
+			b.WriteByte('.')
+		default:
+			b.WriteString(regexp.QuoteMeta(pattern[i : i+1]))
+		}
+	}
+	b.WriteByte('$')
+	re, err := regexp.Compile(b.String())
+	if err != nil {
+		return false
+	}
+	return re.MatchString(name)
+}
+
+// PolicyAllowsDBus reports whether pol grants D-Bus op ("talk" or "own") on name.
+// Note that "own" implies "talk".
+func PolicyAllowsDBus(pol Policy, op, name string) bool {
+	for _, pat := range pol.DBusOwn {
+		if MatchDBusName(pat, name) {
+			return true
+		}
+	}
+	if op == "talk" {
+		for _, pat := range pol.DBusTalk {
+			if MatchDBusName(pat, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// PolicyDeniesDBus reports whether pol explicitly silences D-Bus op ("talk" or "own") on name.
+func PolicyDeniesDBus(pol Policy, op, name string) bool {
+	list := pol.DenyDBusTalk
+	if op == "own" {
+		list = pol.DenyDBusOwn
+	}
+	for _, pat := range list {
+		if MatchDBusName(pat, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // LoadPolicyDir loads every valid policy file directly inside dir.

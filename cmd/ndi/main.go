@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"ndi/internal/config"
+	"ndi/internal/dbusproxy"
 	"ndi/internal/tomoyo"
 )
 
@@ -262,40 +263,23 @@ func loadAutoDBusOwn(app string) []string {
 	return out
 }
 
-func startDBusProxy(hostBus, outSock string, talk, own []string) (*exec.Cmd, *os.File, error) {
-	proxyBin, err := exec.LookPath("xdg-dbus-proxy")
+func startDBusProxy(hostBus, outSock string, cfg envCfg, kind, name string, autoOwn []string, fallback config.Policy) (*dbusproxy.Server, error) {
+	dec := dbusproxy.NewDaemonDecider(cfg.socket, kind, name, autoOwn, fallback)
+	return dbusproxy.Start(dbusproxy.Config{
+		HostBus:        hostBus,
+		ListenPath:     outSock,
+		Decider:        dec,
+		ResolveProgram: kind == "project",
+	})
+}
+
+func unixSocketAlive(path string) bool {
+	c, err := net.DialTimeout("unix", path, 100*time.Millisecond)
 	if err != nil {
-		return nil, nil, err
+		return false
 	}
-	readyR, readyW, err := os.Pipe()
-	if err != nil {
-		return nil, nil, err
-	}
-	args := []string{"unix:path=" + hostBus, outSock, "--filter", "--fd=3"}
-	for _, t := range talk {
-		args = append(args, "--talk="+t)
-	}
-	for _, o := range own {
-		args = append(args, "--own="+o)
-	}
-	cmd := exec.Command(proxyBin, args...)
-	cmd.ExtraFiles = []*os.File{readyW}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
-	if err := cmd.Start(); err != nil {
-		readyR.Close()
-		readyW.Close()
-		return nil, nil, err
-	}
-	readyW.Close()
-	buf := make([]byte, 1)
-	if _, err := readyR.Read(buf); err != nil {
-		readyR.Close()
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		return nil, nil, fmt.Errorf("xdg-dbus-proxy failed to start: %w", err)
-	}
-	// Keep readyR open for the lifetime of the proxy!
-	return cmd, readyR, nil
+	_ = c.Close()
+	return true
 }
 
 // setupIsolatedRuntimeDir prepares a per-project or per-app XDG_RUNTIME_DIR
@@ -695,24 +679,20 @@ func cmdApp(cfg envCfg, args []string) int {
 		}
 	}()
 
-	// Optional filtered D-Bus proxy.
-	dbusOwn := append(append([]string(nil), pol.DBusOwn...), loadAutoDBusOwn(app)...)
+	// Filtered interactive D-Bus proxy (prompts via ndi-daemon on undecided names).
+	autoOwn := loadAutoDBusOwn(app)
 	dbusSock := ""
-	if len(pol.DBusTalk) > 0 || len(dbusOwn) > 0 {
-		hostBus := filepath.Join(rt, "bus")
-		if _, err := os.Stat(hostBus); err == nil {
-			outSock := filepath.Join(tmpWork, "bus")
-			pcmd, keepPipe, err := startDBusProxy(hostBus, outSock, pol.DBusTalk, dbusOwn)
-			if err == nil {
-				dbusSock = outSock
-				cleanups = append(cleanups, func() {
-					keepPipe.Close()
-					_ = pcmd.Process.Kill()
-					_ = pcmd.Wait()
-				})
-			} else {
-				fmt.Fprintf(os.Stderr, "ndi: warning: dbus proxy failed: %v\n", err)
-			}
+	hostBus := filepath.Join(rt, "bus")
+	if _, err := os.Stat(hostBus); err == nil {
+		outSock := filepath.Join(tmpWork, "bus")
+		psrv, err := startDBusProxy(hostBus, outSock, cfg, "app", app, autoOwn, pol)
+		if err == nil {
+			dbusSock = outSock
+			cleanups = append(cleanups, func() {
+				_ = psrv.Close()
+			})
+		} else {
+			fmt.Fprintf(os.Stderr, "ndi: warning: dbus proxy failed: %v\n", err)
 		}
 	}
 
@@ -1142,14 +1122,15 @@ func cmdProject(cfg envCfg, args []string) int {
 	env = unsetEnv(env, "TMUX")
 
 	var proxyClean func()
-	if len(pol.DBusTalk) > 0 || len(pol.DBusOwn) > 0 {
+	hostBus := filepath.Join(hostRT, "bus")
+	if _, err := os.Stat(hostBus); err == nil {
 		outSock := filepath.Join(projTmp, "bus")
-		if pcmd, pipe, err := startDBusProxy(filepath.Join(hostRT, "bus"), outSock, pol.DBusTalk, pol.DBusOwn); err == nil {
+		if unixSocketAlive(outSock) {
+			env = setEnv(env, "DBUS_SESSION_BUS_ADDRESS", "unix:path="+outSock)
+		} else if psrv, err := startDBusProxy(hostBus, outSock, cfg, "project", name, nil, pol); err == nil {
 			env = setEnv(env, "DBUS_SESSION_BUS_ADDRESS", "unix:path="+outSock)
 			proxyClean = func() {
-				pipe.Close()
-				_ = pcmd.Process.Kill()
-				_ = pcmd.Wait()
+				_ = psrv.Close()
 			}
 		} else {
 			env = unsetEnv(env, "DBUS_SESSION_BUS_ADDRESS")
@@ -1795,6 +1776,8 @@ func formatPromptHeader(ev promptEvent, home string) string {
 		what = fmt.Sprintf("internet: %s:%s (%s)", ev.Args[2], ev.Args[3], ev.Args[1])
 	} else if ev.Type == "network" && len(ev.Args) >= 3 && ev.Args[0] == "unix" {
 		what = fmt.Sprintf("unix socket: %s", config.ContractHome(ev.Args[2], home))
+	} else if ev.Type == "dbus" && len(ev.Args) >= 1 {
+		what = fmt.Sprintf("dbus %s: %s", ev.Operation, ev.Args[0])
 	} else if ev.Type == "file" {
 		paths := tomoyo.FilePathArgs(ev.Operation, ev.Args)
 		if len(paths) >= 2 {
@@ -1971,6 +1954,8 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 			initial = config.ContractHome(ev.Args[0], cfg.home)
 		} else if ev.Type == "network" && len(ev.Args) >= 3 && ev.Args[0] == "unix" {
 			initial = config.ContractHome(ev.Args[2], cfg.home)
+		} else if ev.Type == "dbus" && len(ev.Args) >= 1 {
+			initial = ev.Args[0]
 		}
 		pctx, pcancel := context.WithDeadline(context.Background(), ev.Expires)
 		pat, _ := editPatternInEditor(pctx, formatPromptHeader(ev, cfg.home), initial)
