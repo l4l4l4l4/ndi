@@ -721,6 +721,28 @@ func (d *daemon) decideInteractive(ctx context.Context, kind, name, prog, qType,
 	}
 }
 
+func (d *daemon) isExactFilePath(path string) bool {
+	d.storeMu.RLock()
+	roots := d.defs.Base.ExactPaths
+	d.storeMu.RUnlock()
+	if len(roots) == 0 && d.home != "" {
+		roots = []string{
+			filepath.Join(d.home, ".password-store"),
+			filepath.Join(d.home, ".password-store-*"),
+			filepath.Join(d.home, ".gnupg"),
+			filepath.Join(d.home, ".ssh"),
+			filepath.Join(d.home, ".config/sops"),
+		}
+	}
+	for _, r := range roots {
+		base := strings.TrimSuffix(r, "/")
+		if matchSimple(base, path) || matchSimple(base+"/**", path) {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *daemon) applyDecision(dec Decision) error {
 	d.mu.Lock()
 	pq, ok := d.pending[dec.Token]
@@ -841,7 +863,7 @@ func (d *daemon) applyDecision(dec Decision) error {
 				isNonDir = (err == nil && !st.IsDir()) ||
 					(errors.Is(err, os.ErrNotExist) && !strings.HasSuffix(path, "/"))
 			}
-			if isNonDir {
+			if isNonDir && !d.isExactFilePath(path) {
 				dir := filepath.Dir(path)
 				if dir != "/" && dir != d.home {
 					path = dir

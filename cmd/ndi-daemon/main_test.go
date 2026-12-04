@@ -643,3 +643,69 @@ func TestGPGQueryPIDDomainResolutionAndPolicy(t *testing.T) {
 		t.Fatalf("expected 403 forbidden for confined HTTP caller, got allow=%v err=%v", allow, err)
 	}
 }
+
+func TestAllowDoesNotWidenSensitiveExactPaths(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	cfgDir := filepath.Join(home, ".config/ndi")
+	d := &daemon{
+		uid:         uint32(os.Getuid()),
+		gid:         uint32(os.Getgid()),
+		home:        home,
+		configDir:   cfgDir,
+		projectsDir: filepath.Join(home, "projects"),
+		syncCh:      make(chan struct{}, 1),
+		pending:     make(map[string]*pendingQuery),
+		notify:      make(chan struct{}),
+	}
+
+	cases := []struct {
+		relPath  string
+		wantLine string
+	}{
+		{".password-store/.gpg-id", "ro ~/.password-store/.gpg-id"},
+		{".password-store/mail/work.gpg", "ro ~/.password-store/mail/work.gpg"},
+		{".password-store-dirty/rpi5/key.gpg", "ro ~/.password-store-dirty/rpi5/key.gpg"},
+		{".ssh/known_hosts", "ro ~/.ssh/known_hosts"},
+		{".config/sops/age/proj.txt", "ro ~/.config/sops/age/proj.txt"},
+		{".cache/mytool/state.json", "ro ~/.cache/mytool"},
+	}
+
+	for i, tc := range cases {
+		full := filepath.Join(home, tc.relPath)
+		_ = os.MkdirAll(filepath.Dir(full), 0700)
+		_ = os.WriteFile(full, []byte("x"), 0600)
+
+		tok := string(rune('a' + i))
+		req := tomoyo.Request{Type: "file", Operation: "read", Args: []string{full}}
+		pq := &pendingQuery{
+			event:  PromptEvent{Token: tok, Kind: "project", Name: "demo", Program: "tool", Type: "file", Operation: "read", Args: req.Args},
+			req:    req,
+			ctx:    context.Background(),
+			result: make(chan bool, 1),
+		}
+		d.pending[tok] = pq
+		if err := d.applyDecision(Decision{Token: tok, Action: "allow", Scope: "program"}); err != nil {
+			t.Fatalf("case %s applyDecision: %v", tc.relPath, err)
+		}
+		if !<-pq.result {
+			t.Fatalf("case %s expected allow", tc.relPath)
+		}
+	}
+
+	raw, err := os.ReadFile(filepath.Join(cfgDir, "projects", "demo", "tool"))
+	if err != nil {
+		t.Fatalf("read persisted policy: %v", err)
+	}
+	got := string(raw)
+	for _, tc := range cases {
+		if !strings.Contains(got, tc.wantLine+"\n") {
+			t.Errorf("missing expected line %q in:\n%s", tc.wantLine, got)
+		}
+	}
+	for _, forbidden := range []string{"ro ~/.password-store\n", "ro ~/.password-store/mail\n", "ro ~/.ssh\n", "ro ~/.config/sops/age\n"} {
+		if strings.Contains(got, forbidden) {
+			t.Errorf("must NOT widen sensitive path to %q in:\n%s", strings.TrimSpace(forbidden), got)
+		}
+	}
+}

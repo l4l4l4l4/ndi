@@ -100,6 +100,7 @@ let
       ++ map (x: "gpg sign ${x}") (p.gpgSign or [ ])
       ++ map (x: "gpg auth ${x}") (p.gpgAuth or [ ])
       ++ map (x: "session-shell ${x}") (p.sessionShells or [ ])
+      ++ map (x: "exact ${x}") (p.exactPaths or [ ])
       ++ lib.optional ((p.extraConfig or "") != "") p.extraConfig
     ) + "\n";
 
@@ -444,6 +445,17 @@ in
           type = types.listOf types.str;
           default = [ "tmux" "zsh" "bash" "sh" "dash" "fish" "nu" "env" ];
           description = "Session containers/shells folded into the project base domain instead of creating trapping /prog/<name> subdomains.";
+        };
+        exactPaths = mkOption {
+          type = types.listOf types.str;
+          default = [
+            "~/.password-store"
+            "~/.password-store-*"
+            "~/.gnupg"
+            "~/.ssh"
+            "~/.config/sops"
+          ];
+          description = "Sensitive path roots under which interactive Allow/Deny-always prompts keep the exact file instead of widening to the parent directory.";
         };
       };
 
