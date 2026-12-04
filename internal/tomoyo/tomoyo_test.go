@@ -171,7 +171,7 @@ func TestAbstractUnixSocket(t *testing.T) {
 		t.Fatalf("got args %q want %q", req.Args, wantArgs)
 	}
 	gotPat := ExpandPathPatterns("@/tmp/.X11-unix/X0")
-	wantPat := []string{`\000/tmp/.X11-unix/X0`}
+	wantPat := []string{`\000/tmp/.X11-unix/X0`, `\000/tmp/.X11-unix/X0\000`}
 	if !reflect.DeepEqual(gotPat, wantPat) {
 		t.Fatalf("got pat %v want %v", gotPat, wantPat)
 	}
@@ -184,6 +184,44 @@ func TestAbstractUnixSocket(t *testing.T) {
 	wantBus := []string{`\000\*/bus/\*/\*`}
 	if !reflect.DeepEqual(gotBus, wantBus) {
 		t.Fatalf("got bus %v want %v", gotBus, wantBus)
+	}
+
+	// Trailing NUL bytes (e.g. CUDA UVM @"cuda-uvmfd-<id>\0") must be stripped
+	// so fuzzel argv and plain-text configs never receive raw NUL bytes.
+	cudaFrame := "Q100-0\n#2026/12/04 21:23:00# profile=1 mode=enforcing granted=no (global-pid=1234) task={ pid=1234 ppid=1 uid=1000 gid=100 }\n<kernel> /iso/project/part2kicad\nnetwork unix stream bind \\000cuda-uvmfd-4026531836-1498812\\000\n"
+	creq, cidOK, cerr := parseQuery(cudaFrame)
+	if cerr != nil || !cidOK {
+		t.Fatalf("parseQuery cuda failed: idOK=%v err=%v", cidOK, cerr)
+	}
+	wantCuda := []string{"unix", "stream", "@cuda-uvmfd-4026531836-1498812"}
+	if !reflect.DeepEqual(creq.Args, wantCuda) {
+		t.Fatalf("got cuda args %q want %q", creq.Args, wantCuda)
+	}
+	gotCudaPat := ExpandPathPatterns("@cuda-uvmfd-4026531836-1498812")
+	wantCudaPat := []string{`\000cuda-uvmfd-4026531836-1498812`, `\000cuda-uvmfd-4026531836-1498812\000`}
+	if !reflect.DeepEqual(gotCudaPat, wantCudaPat) {
+		t.Fatalf("got cuda pat %v want %v", gotCudaPat, wantCudaPat)
+	}
+	gotCudaGlob := ExpandPathPatterns("@cuda-uvmfd-*")
+	wantCudaGlob := []string{`\000cuda-uvmfd-\*`}
+	if !reflect.DeepEqual(gotCudaGlob, wantCudaGlob) {
+		t.Fatalf("got cuda glob %v want %v", gotCudaGlob, wantCudaGlob)
+	}
+
+	// Interior NUL bytes must be escaped rather than left raw, and round-trip in ExpandPathPatterns.
+	innerFrame := "Q101-0\n#2026/12/04 21:23:00# profile=1 mode=enforcing granted=no (global-pid=1234) task={ pid=1234 ppid=1 uid=1000 gid=100 }\n<kernel> /iso/project/demo\nnetwork unix stream bind \\000foo\\000bar\\000\\000\n"
+	ireq, iidOK, ierr := parseQuery(innerFrame)
+	if ierr != nil || !iidOK {
+		t.Fatalf("parseQuery inner nul failed: idOK=%v err=%v", iidOK, ierr)
+	}
+	wantInner := []string{"unix", "stream", `@foo\000bar`}
+	if !reflect.DeepEqual(ireq.Args, wantInner) {
+		t.Fatalf("got inner args %q want %q", ireq.Args, wantInner)
+	}
+	gotInnerPat := ExpandPathPatterns(ireq.Args[2])
+	wantInnerPat := []string{`\000foo\000bar`, `\000foo\000bar\000`}
+	if !reflect.DeepEqual(gotInnerPat, wantInnerPat) {
+		t.Fatalf("got inner pat %v want %v", gotInnerPat, wantInnerPat)
 	}
 }
 

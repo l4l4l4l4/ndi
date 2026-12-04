@@ -209,12 +209,20 @@ func runFuzzel(ctx context.Context, lockName string, args []string, stdin string
 		_ = os.Remove(link)
 		_ = os.Symlink(target, link)
 	}
-	cmd := exec.CommandContext(ctx, fuzzelBin, args...)
+	cleanArgs := make([]string, len(args))
+	for i, a := range args {
+		cleanArgs[i] = strings.ReplaceAll(a, "\x00", "")
+	}
+	cmd := exec.CommandContext(ctx, fuzzelBin, cleanArgs...)
 	cmd.Stdin = strings.NewReader(stdin)
 	cmd.Stderr = os.Stderr
 	cmd.Env = setEnv(os.Environ(), "XDG_RUNTIME_DIR", privRT)
 	out, err := cmd.Output()
 	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) && ctx.Err() == nil {
+			fmt.Fprintf(os.Stderr, "ndi: fuzzel exec error: %v\n", err)
+		}
 		return "", err
 	}
 	return strings.TrimRight(string(out), "\r\n"), nil

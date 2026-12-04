@@ -241,6 +241,9 @@ func ExpandPathPatterns(raw string) []string {
 				b.WriteString(`\*`)
 			case c == '?':
 				b.WriteString(`\?`)
+			case c == '\\' && strings.HasPrefix(rest[i:], `\000`):
+				b.WriteString(`\000`)
+				i += 3
 			case c == '\\':
 				b.WriteString(`\\`)
 			case c <= ' ' || c >= 127:
@@ -249,7 +252,11 @@ func ExpandPathPatterns(raw string) []string {
 				b.WriteByte(c)
 			}
 		}
-		return []string{b.String()}
+		pat := b.String()
+		if !strings.HasSuffix(pat, `\*`) && !strings.HasSuffix(pat, `\{\*\}`) && !strings.HasSuffix(pat, `\000`) {
+			return []string{pat, pat + `\000`}
+		}
+		return []string{pat}
 	}
 	// Pass through TOMOYO virtual-fs patterns (e.g. proc:/$/oom_score_adj -> proc:/\$/oom_score_adj).
 	if strings.HasPrefix(raw, "proc:/") || strings.HasPrefix(raw, "sys:/") {
@@ -1027,9 +1034,13 @@ func parseQuery(frame string) (Request, bool, error) {
 		for _, a := range fields[4:] {
 			u := Unescape(a)
 			// TOMOYO encodes abstract Unix sockets with a leading \000 (NUL byte).
-			// Convert to standard "@" notation so argv/config files never contain NULs.
+			// Convert to standard "@" notation, strip trailing NUL padding (e.g.
+			// CUDA UVM @"cuda-uvmfd-<id>\0"), and escape any interior NULs so
+			// argv/config files never contain raw NUL bytes.
 			if fields[1] == "unix" && strings.HasPrefix(u, "\x00") {
-				u = "@" + u[1:]
+				rest := strings.TrimRight(u[1:], "\x00")
+				rest = strings.ReplaceAll(rest, "\x00", `\000`)
+				u = "@" + rest
 			}
 			req.Args = append(req.Args, u)
 		}
