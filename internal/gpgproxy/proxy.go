@@ -279,8 +279,14 @@ func (s *Server) serveConn(client *net.UnixConn) {
 			}
 
 		case "OPTION":
-			if !isAllowedOption(rest) {
+			switch classifyOption(rest) {
+			case optForbid:
 				if err := writeAssuanLine(client, "ERR 67109139 Forbidden option by ndi gpg proxy"); err != nil {
+					return
+				}
+				continue
+			case optSwallowOK:
+				if err := writeAssuanLine(client, "OK"); err != nil {
 					return
 				}
 				continue
@@ -428,9 +434,17 @@ func isHexKeygrip(s string) bool {
 	return true
 }
 
-func isAllowedOption(rest string) bool {
+type optionAction int
+
+const (
+	optForbid optionAction = iota
+	optForward
+	optSwallowOK
+)
+
+func classifyOption(rest string) optionAction {
 	if rest == "" {
-		return false
+		return optForbid
 	}
 	name, val, _ := strings.Cut(rest, "=")
 	name = strings.ToLower(strings.TrimSpace(name))
@@ -438,16 +452,23 @@ func isAllowedOption(rest string) bool {
 	case "ttyname", "ttytype", "display", "xauthority", "lc-ctype", "lc-messages",
 		"allow-pinentry-notify", "agent-awareness", "pinentry-mode",
 		"use-cache-for-signing", "allow-external-cache", "s2k-count":
-		return true
+		return optForward
+	case "pinentry-user-data":
+		return optSwallowOK
 	case "putenv":
 		envName, _, _ := strings.Cut(val, "=")
 		switch strings.TrimSpace(envName) {
-		case "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "TERM", "GPG_TTY", "XAUTHORITY", "COLORTERM":
-			return true
+		case "DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "DBUS_SESSION_BUS_ADDRESS",
+			"TERM", "GPG_TTY", "XAUTHORITY", "COLORTERM", "PINENTRY_GEOM_HINT", "INSIDE_EMACS":
+			return optForward
+		case "QT_QPA_PLATFORM", "GTK_IM_MODULE", "QT_IM_MODULE", "XMODIFIERS", "PINENTRY_USER_DATA":
+			// Standard GnuPG 2.4 session-env variables: accept so gpg-connect-agent
+			// succeeds without letting sandboxes override host pinentry UI modules.
+			return optSwallowOK
 		}
-		return false
+		return optForbid
 	}
-	return false
+	return optForbid
 }
 
 // -----------------------------------------------------------------------------

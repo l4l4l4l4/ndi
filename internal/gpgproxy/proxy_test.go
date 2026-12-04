@@ -167,12 +167,18 @@ func TestProxyFiltersKeysAndBlocksAdminCommands(t *testing.T) {
 		return resp
 	}
 
-	// Safe & forbidden OPTIONs
+	// Safe, swallowed, & forbidden OPTIONs
 	if resp := send("OPTION ttyname=/dev/pts/1"); resp != "OK" {
 		t.Fatalf("expected safe OPTION allowed, got %q", resp)
 	}
 	if resp := send("OPTION putenv=WAYLAND_DISPLAY=wayland-1"); resp != "OK" {
 		t.Fatalf("expected safe putenv allowed, got %q", resp)
+	}
+	if resp := send("OPTION putenv=XDG_SESSION_TYPE=wayland"); resp != "OK" {
+		t.Fatalf("expected XDG_SESSION_TYPE putenv allowed, got %q", resp)
+	}
+	if resp := send("OPTION putenv=GTK_IM_MODULE=evil"); resp != "OK" {
+		t.Fatalf("expected GTK_IM_MODULE putenv swallowed with OK, got %q", resp)
 	}
 	if resp := send("OPTION putenv=LD_PRELOAD=/tmp/evil.so"); !strings.HasPrefix(resp, "ERR ") {
 		t.Fatalf("expected dangerous putenv blocked, got %q", resp)
@@ -238,7 +244,7 @@ func TestProxyFiltersKeysAndBlocksAdminCommands(t *testing.T) {
 	defer seenMu.Unlock()
 	pksignCount := 0
 	for _, cmd := range *seen {
-		for _, forbidden := range []string{"EXPORT_KEY", "DELETE_KEY", "KILLAGENT", "GET_PASSPHRASE", "SCD", "LD_PRELOAD"} {
+		for _, forbidden := range []string{"EXPORT_KEY", "DELETE_KEY", "KILLAGENT", "GET_PASSPHRASE", "SCD", "LD_PRELOAD", "GTK_IM_MODULE"} {
 			if strings.Contains(cmd, forbidden) {
 				t.Fatalf("host agent received forbidden command: %q", cmd)
 			}
