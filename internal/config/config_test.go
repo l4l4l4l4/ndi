@@ -23,6 +23,8 @@ func TestParseAndAppendRoundTrip(t *testing.T) {
 		"dbus own org.chromium.Chromium.*",
 		"deny dbus talk org.freedesktop.secrets",
 		"deny dbus own org.mpris.MediaPlayer2.*",
+		"block-exec-env LD_PRELOAD",
+		"block-exec-env BASH_FUNC_*",
 		"internet", // duplicate should be ignored
 	} {
 		if err := AppendRule(f, line, -1, -1); err != nil {
@@ -54,6 +56,9 @@ func TestParseAndAppendRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(p.DenyDBusOwn, []string{"org.mpris.MediaPlayer2.*"}) {
 		t.Fatalf("unexpected DenyDBusOwn: %v", p.DenyDBusOwn)
+	}
+	if !reflect.DeepEqual(p.BlockExecEnv, []string{"LD_PRELOAD", "BASH_FUNC_*"}) {
+		t.Fatalf("unexpected BlockExecEnv: %v", p.BlockExecEnv)
 	}
 	if !PolicyAllowsDBus(p, "talk", "org.freedesktop.Notifications") {
 		t.Fatalf("expected talk Notifications allowed")

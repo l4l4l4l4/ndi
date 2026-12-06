@@ -34,6 +34,7 @@ type Policy struct {
 	DenyGPGAuth    []string // silently denied GPG auth keygrips/patterns (no prompt)
 	SessionShells  []string // binaries folded into project base instead of /prog/<name>
 	ExactPaths     []string // sensitive path roots where Allow/Deny-always keeps the exact file instead of widening to parent dir
+	BlockExecEnv   []string // env var names/globs that block elevation into /prog/<prog> subdomains
 	Internet      bool
 	DenyInternet  bool
 	Localhost     bool
@@ -123,6 +124,10 @@ func ParseFile(path, home string) (Policy, error) {
 		case "exact":
 			if len(fields) >= 2 {
 				p.ExactPaths = appendUnique(p.ExactPaths, cleanPattern(ExpandHome(strings.Join(fields[1:], " "), home)))
+			}
+		case "block-exec-env":
+			if len(fields) >= 2 {
+				p.BlockExecEnv = appendUnique(p.BlockExecEnv, strings.TrimSpace(fields[1]))
 			}
 		case "root":
 			if len(fields) >= 2 {
@@ -254,6 +259,7 @@ func Merge(base, extra Policy) Policy {
 	out.DenyGPGAuth = mergeSlice(base.DenyGPGAuth, extra.DenyGPGAuth)
 	out.SessionShells = mergeSlice(base.SessionShells, extra.SessionShells)
 	out.ExactPaths = mergeSlice(base.ExactPaths, extra.ExactPaths)
+	out.BlockExecEnv = mergeSlice(base.BlockExecEnv, extra.BlockExecEnv)
 	return out
 }
 

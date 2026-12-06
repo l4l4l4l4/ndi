@@ -2,6 +2,7 @@ package tomoyo
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"ndi/internal/config"
@@ -245,8 +246,10 @@ func TestSessionShellFoldedIntoProject(t *testing.T) {
 	if doms[ProjectProgDomain("demo", "tmux")] != nil {
 		t.Fatalf("tmux must not create a trapping /prog/tmux subdomain")
 	}
-	if ex["no_keep_domain /prog/tmux from "+ProjectDomain("demo")] {
-		t.Fatalf("tmux must not emit no_keep_domain transition")
+	for line := range doms[ProjectDomain("demo")] {
+		if strings.HasPrefix(line, "file execute /prog/tmux ") {
+			t.Fatalf("tmux must not emit /prog/tmux domain transition rule: %q", line)
+		}
 	}
 	if doms[ProjectProgDomain("demo", "agy")] == nil {
 		t.Fatalf("real program agy must still get /prog/agy subdomain")
@@ -341,5 +344,105 @@ func TestParseProcessStatus(t *testing.T) {
 	}
 	if _, err := parseProcessStatus("999 1 <kernel> /iso/app/foo\n", 123); err == nil {
 		t.Fatalf("expected error on mismatched PID")
+	}
+}
+
+func TestProgTransitionEnvGuardAndOrdering(t *testing.T) {
+	s := NewSyncer(1000, "/home/u")
+	st := config.Store{
+		Apps: map[string]config.Policy{
+			"notes": {},
+		},
+		Programs: map[string]config.Policy{
+			"tmux-voice": {RO: []string{"/home/u/.password-store/elevenlabs.io/token.gpg"}},
+		},
+		Projects: map[string]config.ProjectSpec{
+			"demo": {
+				Name: "demo",
+				Base: config.Policy{Root: "/home/u/projects/demo"},
+			},
+		},
+	}
+	ex, doms := s.Compile(st, Defaults{})
+
+	// Must use conditional `file execute /prog/<prog> /prog/<prog> exec.envp[...]=NULL`
+	// rather than unconditional `no_keep_domain`.
+	if ex["no_keep_domain /prog/tmux-voice from "+ProjectDomain("demo")] {
+		t.Fatalf("must not emit unconditional no_keep_domain for /prog/tmux-voice")
+	}
+	projDom := doms[ProjectDomain("demo")]
+	if !projDom[progKeepFallback] {
+		t.Fatalf("project base domain missing %q fallback", progKeepFallback)
+	}
+	if !doms[ProjectProgDomain("demo", "tmux-voice")][progKeepFallback] {
+		t.Fatalf("prog domain missing %q fallback", progKeepFallback)
+	}
+	if !doms[AppDomain("notes")][progKeepFallback] {
+		t.Fatalf("app domain missing %q fallback", progKeepFallback)
+	}
+
+	var transRule string
+	for line := range projDom {
+		if strings.HasPrefix(line, "file execute /prog/tmux-voice /prog/tmux-voice ") {
+			transRule = line
+			break
+		}
+	}
+	if transRule == "" {
+		t.Fatalf("missing guarded /prog/tmux-voice transition rule in project domain")
+	}
+	for _, want := range []string{
+		`exec.envp["LD_PRELOAD"]=NULL`,
+		`exec.envp["LD_LIBRARY_PATH"]=NULL`,
+		`exec.envp["BASH_ENV"]=NULL`,
+		`exec.envp["BASH_FUNC_\*"]=NULL`,
+		`exec.envp["PYTHONPATH"]=NULL`,
+		`exec.envp["PASSWORD_STORE_DIR"]=NULL`,
+	} {
+		if !strings.Contains(transRule, want) {
+			t.Fatalf("transition rule missing %s: %q", want, transRule)
+		}
+	}
+
+	// Verify initial sync places conditional transition BEFORE keep fallback.
+	initOps := diffDomainOps(nil, projDom)
+	transIdx, fallbackIdx := -1, -1
+	for i, op := range initOps {
+		if op == transRule {
+			transIdx = i
+		}
+		if op == progKeepFallback {
+			fallbackIdx = i
+		}
+	}
+	if transIdx < 0 || fallbackIdx < 0 || transIdx >= fallbackIdx {
+		t.Fatalf("initial ops ordering broken: transIdx=%d fallbackIdx=%d ops=%v", transIdx, fallbackIdx, initOps)
+	}
+
+	// Verify incremental sync adding a new program deletes and re-appends keep fallback LAST.
+	st2 := config.Store{
+		Apps: st.Apps,
+		Programs: map[string]config.Policy{
+			"tmux-voice": st.Programs["tmux-voice"],
+			"git":        {Unix: []string{"/run/user/1000/gnupg/S.gpg-agent.ssh"}},
+		},
+		Projects: st.Projects,
+	}
+	_, doms2 := s.Compile(st2, Defaults{})
+	incOps := diffDomainOps(projDom, doms2[ProjectDomain("demo")])
+	delFallback, addGit, addFallback := -1, -1, -1
+	for i, op := range incOps {
+		if op == "delete "+progKeepFallback {
+			delFallback = i
+		}
+		if strings.HasPrefix(op, "file execute /prog/git /prog/git ") {
+			addGit = i
+		}
+		if op == progKeepFallback {
+			addFallback = i
+		}
+	}
+	if !(delFallback >= 0 && delFallback < addGit && addGit < addFallback) {
+		t.Fatalf("incremental ops ordering broken: del=%d addGit=%d addFallback=%d ops=%v", delFallback, addGit, addFallback, incOps)
 	}
 }

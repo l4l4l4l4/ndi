@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,7 +40,68 @@ const (
 	burstWindow       = time.Second
 	maxInFlight       = 32
 	maxFrame          = 2 << 20
+	progKeepFallback  = `file execute /prog/\* keep`
 )
+
+var defaultBlockExecEnv = []string{
+	"LD_PRELOAD",
+	"LD_AUDIT",
+	"LD_LIBRARY_PATH",
+	"GCONV_PATH",
+	"BASH_ENV",
+	"ENV",
+	"SHELLOPTS",
+	"BASH_FUNC_*",
+	"PYTHONPATH",
+	"PYTHONSTARTUP",
+	"PYTHONHOME",
+	"PYTHONINSPECT",
+	"NODE_OPTIONS",
+	"PERL5OPT",
+	"RUBYOPT",
+	"PASSWORD_STORE_DIR",
+	"PASSWORD_STORE_GPG_OPTS",
+}
+
+func escapeEnvPattern(raw string) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false
+	}
+	var b strings.Builder
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c <= ' ' || c >= 127 || c == '"' || c == '=' || c == '/' {
+			return "", false
+		}
+		switch c {
+		case '*':
+			b.WriteString(`\*`)
+		case '?':
+			b.WriteString(`\?`)
+		case '\\':
+			b.WriteString(`\\`)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String(), true
+}
+
+func formatExecEnvCondition(vars []string) string {
+	if len(vars) == 0 {
+		vars = defaultBlockExecEnv
+	}
+	var parts []string
+	for _, v := range vars {
+		pat, ok := escapeEnvPattern(v)
+		if !ok {
+			continue
+		}
+		parts = append(parts, `exec.envp["`+pat+`"]=NULL`)
+	}
+	return strings.Join(parts, " ")
+}
 
 // AppDomain returns the TOMOYO domain for GUI app name.
 func AppDomain(name string) string {
@@ -482,6 +544,7 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 	emitDomain := func(dom, tag string, p config.Policy, extraRO, extraRW, extraUnix []string, isApp bool) {
 		addDom(dom, "use_profile 1")
 		addDom(dom, "file read/execute @NDI_BASE_RO")
+		addDom(dom, progKeepFallback)
 		addDom(dom, "file read/write/append/unlink/rmdir/truncate/execute/symlink @NDI_BASE_RW")
 		addDom(dom, "file create/mkdir/mkfifo/mksock @NDI_BASE_RW 0-07777")
 		addDom(dom, "file chmod @NDI_BASE_RW 0-07777")
@@ -645,6 +708,7 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 
 		emitDomain(dom, "proj/"+name, base, nil, extraRW, extraUnix, false)
 
+		envCond := formatExecEnvCondition(defs.Base.BlockExecEnv)
 		for _, prog := range config.SortedKeys(progSet) {
 			if IsSessionShell(prog, defs.Base.SessionShells) {
 				continue
@@ -653,10 +717,19 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 			merged = config.Merge(merged, st.Programs[prog])
 			merged = config.Merge(merged, proj.Programs[prog])
 			progDom := ProjectProgDomain(name, prog)
+			escProg := Escape(prog)
 			// Map any Nix store version of <prog> (bin/, libexec/, or .<prog>-wrapped) to /prog/<prog>.
-			addExcept(fmt.Sprintf(`aggregator /nix/store/\{\*\}/%s /prog/%s`, Escape(prog), Escape(prog)))
-			addExcept(fmt.Sprintf(`aggregator /nix/store/\{\*\}/.%s-wrapped /prog/%s`, Escape(prog), Escape(prog)))
-			addExcept(fmt.Sprintf("no_keep_domain /prog/%s from %s", Escape(prog), dom))
+			addExcept(fmt.Sprintf(`aggregator /nix/store/\{\*\}/%s /prog/%s`, escProg, escProg))
+			addExcept(fmt.Sprintf(`aggregator /nix/store/\{\*\}/.%s-wrapped /prog/%s`, escProg, escProg))
+			// Only transition from the project base domain into /prog/<prog> when
+			// code-injection env vars (LD_PRELOAD, BASH_ENV, PYTHONPATH, ...) are unset;
+			// dirty environments fall through to `file execute /prog/\* keep` and stay
+			// in the unprivileged project base domain.
+			transRule := fmt.Sprintf("file execute /prog/%s /prog/%s", escProg, escProg)
+			if envCond != "" {
+				transRule += " " + envCond
+			}
+			addDom(dom, transRule)
 			addExcept("keep_domain any from " + progDom)
 			emitDomain(progDom, "proj/"+name+"/"+prog, merged, nil, extraRW, extraUnix, false)
 		}
@@ -705,26 +778,7 @@ func (s *Syncer) Sync(st config.Store, defs Defaults) error {
 		allDoms[d] = true
 	}
 	for _, d := range config.SortedKeys(allDoms) {
-		oldSet := s.domains[d]
-		newSet := newDomains[d]
-		var ops []string
-		// Write use_profile first for new domains.
-		if newSet["use_profile 1"] && !oldSet["use_profile 1"] {
-			ops = append(ops, "use_profile 1")
-		}
-		for line := range newSet {
-			if line == "use_profile 1" {
-				continue
-			}
-			if !oldSet[line] {
-				ops = append(ops, line)
-			}
-		}
-		for line := range oldSet {
-			if !newSet[line] && !strings.HasPrefix(line, "use_profile ") {
-				ops = append(ops, "delete "+line)
-			}
-		}
+		ops := diffDomainOps(s.domains[d], newDomains[d])
 		if len(ops) == 0 {
 			continue
 		}
@@ -743,6 +797,59 @@ func (s *Syncer) Sync(st config.Store, defs Defaults) error {
 	}
 	s.domains = newDomains
 	return nil
+}
+
+func isProgTransitionRule(line string) bool {
+	return strings.HasPrefix(line, "file execute /prog/") && line != progKeepFallback
+}
+
+// diffDomainOps computes ordered domain_policy lines to transform oldSet into newSet.
+// Conditional `/prog/<prog>` transition rules are always placed BEFORE the
+// unconditional `file execute /prog/\* keep` fallback; when new transition rules
+// are added incrementally, any existing fallback is deleted and re-appended last
+// so kernel ACL list order stays exact.
+func diffDomainOps(oldSet, newSet map[string]bool) []string {
+	var ops []string
+	if newSet["use_profile 1"] && !oldSet["use_profile 1"] {
+		ops = append(ops, "use_profile 1")
+	}
+
+	var deletes, transitions, normals []string
+	for line := range oldSet {
+		if !newSet[line] && !strings.HasPrefix(line, "use_profile ") {
+			deletes = append(deletes, line)
+		}
+	}
+	for line := range newSet {
+		if line == "use_profile 1" || line == progKeepFallback {
+			continue
+		}
+		if !oldSet[line] {
+			if isProgTransitionRule(line) {
+				transitions = append(transitions, line)
+			} else {
+				normals = append(normals, line)
+			}
+		}
+	}
+
+	sort.Strings(deletes)
+	sort.Strings(transitions)
+	sort.Strings(normals)
+
+	reemitFallback := len(transitions) > 0 && oldSet[progKeepFallback] && newSet[progKeepFallback]
+	for _, line := range deletes {
+		ops = append(ops, "delete "+line)
+	}
+	if reemitFallback {
+		ops = append(ops, "delete "+progKeepFallback)
+	}
+	ops = append(ops, transitions...)
+	ops = append(ops, normals...)
+	if newSet[progKeepFallback] && (!oldSet[progKeepFallback] || reemitFallback) {
+		ops = append(ops, progKeepFallback)
+	}
+	return ops
 }
 
 func writePolicy(path, body string) error {

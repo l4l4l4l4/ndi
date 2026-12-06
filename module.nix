@@ -101,6 +101,7 @@ let
       ++ map (x: "gpg auth ${x}") (p.gpgAuth or [ ])
       ++ map (x: "session-shell ${x}") (p.sessionShells or [ ])
       ++ map (x: "exact ${x}") (p.exactPaths or [ ])
+      ++ map (x: "block-exec-env ${x}") (p.blockExecEnv or [ ])
       ++ lib.optional ((p.extraConfig or "") != "") p.extraConfig
     ) + "\n";
 
@@ -456,6 +457,29 @@ in
             "~/.config/sops"
           ];
           description = "Sensitive path roots under which interactive Allow/Deny-always prompts keep the exact file instead of widening to the parent directory.";
+        };
+        blockExecEnv = mkOption {
+          type = types.listOf types.str;
+          default = [
+            "LD_PRELOAD"
+            "LD_AUDIT"
+            "LD_LIBRARY_PATH"
+            "GCONV_PATH"
+            "BASH_ENV"
+            "ENV"
+            "SHELLOPTS"
+            "BASH_FUNC_*"
+            "PYTHONPATH"
+            "PYTHONSTARTUP"
+            "PYTHONHOME"
+            "PYTHONINSPECT"
+            "NODE_OPTIONS"
+            "PERL5OPT"
+            "RUBYOPT"
+            "PASSWORD_STORE_DIR"
+            "PASSWORD_STORE_GPG_OPTS"
+          ];
+          description = "Environment variables (exact or '*' wildcard) that prevent a project process from elevating into a /prog/<prog> subdomain on execve (falls back to keeping the project base domain).";
         };
       };
 
