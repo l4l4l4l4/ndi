@@ -468,6 +468,11 @@ func (s *Syncer) EnsureProfile() error {
 	return writePolicy(ProfilePath, prof)
 }
 
+func isVirtualProgPath(raw string) bool {
+	c := strings.TrimSuffix(filepath.Clean(strings.TrimSpace(raw)), "/")
+	return c == "/prog" || strings.HasPrefix(c, "/prog/")
+}
+
 // Compile builds the desired exception_policy and domain_policy sets for st + defs.
 func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[string]map[string]bool) {
 	newExcepts := make(map[string]bool)
@@ -609,6 +614,12 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 		roGrp := groupTag("RO", tag)
 		hasRO := false
 		for _, r := range append(append([]string(nil), extraRO...), p.RO...) {
+			if isVirtualProgPath(r) {
+				// /prog/* is TOMOYO's virtual aggregator namespace, handled explicitly
+				// by guarded `file execute /prog/<prog>` + `progKeepFallback`. Allowing
+				// legacy `ro /prog` into @NDI_RO_* would shadow incremental transitions.
+				continue
+			}
 			for _, pat := range ExpandPathPatterns(r) {
 				addExcept("path_group " + roGrp + " " + pat)
 				hasRO = true
@@ -621,6 +632,9 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 		rwGrp := groupTag("RW", tag)
 		hasRW := false
 		for _, r := range append(append([]string(nil), extraRW...), p.RW...) {
+			if isVirtualProgPath(r) {
+				continue
+			}
 			for _, pat := range ExpandPathPatterns(r) {
 				addExcept("path_group " + rwGrp + " " + pat)
 				hasRW = true

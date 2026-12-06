@@ -445,4 +445,21 @@ func TestProgTransitionEnvGuardAndOrdering(t *testing.T) {
 	if !(delFallback >= 0 && delFallback < addGit && addGit < addFallback) {
 		t.Fatalf("incremental ops ordering broken: del=%d addGit=%d addFallback=%d ops=%v", delFallback, addGit, addFallback, incOps)
 	}
+
+	// Verify legacy `ro /prog` rules in ~/.config/ndi are filtered out of NDI_RO_*
+	// so they can never shadow guarded `/prog/<prog>` domain transitions.
+	st3 := config.Store{
+		Programs: map[string]config.Policy{
+			"zsh": {RO: []string{"/prog", "/home/u/.config/zsh"}},
+			"nnn": {RW: []string{"/home/u/.config/nnn"}},
+		},
+		Projects: st.Projects,
+	}
+	ex3, _ := s.Compile(st3, Defaults{})
+	roPrefix := "path_group " + groupTag("RO", "proj/demo") + " /prog"
+	for line := range ex3 {
+		if strings.HasPrefix(line, roPrefix) {
+			t.Fatalf("legacy virtual /prog path must not leak into NDI_RO path_group: %q", line)
+		}
+	}
 }
