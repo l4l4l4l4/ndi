@@ -463,3 +463,57 @@ func TestProgTransitionEnvGuardAndOrdering(t *testing.T) {
 		}
 	}
 }
+
+func TestParseKernelSeedPolicies(t *testing.T) {
+	exRaw := strings.Join([]string{
+		"<kernel> keep_domain any from <kernel>",
+		"<kernel> path_group NDI_RO_deadbeef /prog/\\*",
+		"<kernel> aggregator /nix/store/\\{\\*\\}/nnn /prog/nnn",
+		"<kernel> no_keep_domain /prog/nnn from <kernel> /iso/project/def",
+		"<kernel> keep_domain any from <kernel> /iso/project/def",
+		"<kernel> path_group CUSTOM_USER_GROUP /opt/foo",
+	}, "\n")
+	gotEx := parseKernelExceptionPolicy(exRaw)
+	if gotEx["keep_domain any from <kernel>"] {
+		t.Fatalf("must never manage root <kernel> boot keep_domain line")
+	}
+	if gotEx["path_group CUSTOM_USER_GROUP /opt/foo"] {
+		t.Fatalf("must not manage non-NDI path_group")
+	}
+	for _, want := range []string{
+		`path_group NDI_RO_deadbeef /prog/\*`,
+		`aggregator /nix/store/\{\*\}/nnn /prog/nnn`,
+		`no_keep_domain /prog/nnn from <kernel> /iso/project/def`,
+		`keep_domain any from <kernel> /iso/project/def`,
+	} {
+		if !gotEx[want] {
+			t.Fatalf("missing seeded exception line %q in %v", want, gotEx)
+		}
+	}
+
+	domRaw := strings.Join([]string{
+		"<kernel>",
+		"use_profile 0",
+		"",
+		"task manual_domain_transition <kernel> /iso/project/def",
+		"",
+		"<kernel> /iso/project/def",
+		"use_profile 1",
+		"",
+		"file execute/read @NDI_BASE_RO",
+		`file execute /prog/nnn /prog/nnn exec.envp["LD_PRELOAD"]=NULL`,
+		`file execute /prog/\* keep`,
+		"",
+	}, "\n")
+	gotDom := parseKernelDomainPolicy(domRaw)
+	if len(gotDom["<kernel>"]) != 0 {
+		t.Fatalf("must not seed root <kernel> domain rules")
+	}
+	defRules := gotDom["<kernel> /iso/project/def"]
+	if !defRules[`file execute /prog/nnn /prog/nnn exec.envp["LD_PRELOAD"]=NULL`] || !defRules[progKeepFallback] {
+		t.Fatalf("missing seeded /prog execute rules: %v", defRules)
+	}
+	if defRules["file execute/read @NDI_BASE_RO"] {
+		t.Fatalf("must not seed non-/prog ACLs with kernel-reordered perm strings")
+	}
+}

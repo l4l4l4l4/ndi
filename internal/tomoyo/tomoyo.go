@@ -752,6 +752,95 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 	return newExcepts, newDomains
 }
 
+// SeedFromKernel loads existing ndi-managed exception_policy lines and
+// /prog/* domain transition ACLs from the live kernel so that restarting
+// ndi-daemon without rebooting cleanly reconciles (deletes) stale kernel rules
+// such as legacy path_group /prog/* entries or old no_keep_domain directives.
+func (s *Syncer) SeedFromKernel() (exceptCount, domRuleCount int, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if raw, rerr := os.ReadFile(ExceptPolicyPath); rerr == nil {
+		for line := range parseKernelExceptionPolicy(string(raw)) {
+			s.excepts[line] = true
+			exceptCount++
+		}
+	} else {
+		err = fmt.Errorf("read exception_policy: %w", rerr)
+	}
+
+	if raw, rerr := os.ReadFile(DomainPolicyPath); rerr == nil {
+		for dom, rules := range parseKernelDomainPolicy(string(raw)) {
+			if s.domains[dom] == nil {
+				s.domains[dom] = make(map[string]bool)
+			}
+			for rule := range rules {
+				s.domains[dom][rule] = true
+				domRuleCount++
+			}
+		}
+	} else if err == nil {
+		err = fmt.Errorf("read domain_policy: %w", rerr)
+	}
+
+	return exceptCount, domRuleCount, err
+}
+
+func isManagedExceptLine(line string) bool {
+	switch {
+	case strings.HasPrefix(line, "path_group NDI_"):
+		return true
+	case strings.HasPrefix(line, "aggregator /nix/store/") && strings.Contains(line, " /prog/"):
+		return true
+	case strings.HasPrefix(line, "no_keep_domain /prog/") && strings.Contains(line, " from <kernel> /iso/"):
+		return true
+	case strings.HasPrefix(line, "keep_domain any from <kernel> /iso/"):
+		return true
+	}
+	return false
+}
+
+func parseKernelExceptionPolicy(raw string) map[string]bool {
+	out := make(map[string]bool)
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		line = strings.TrimPrefix(line, "<kernel> ")
+		if isManagedExceptLine(line) {
+			out[line] = true
+		}
+	}
+	return out
+}
+
+func parseKernelDomainPolicy(raw string) map[string]map[string]bool {
+	out := make(map[string]map[string]bool)
+	var curDom string
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "<kernel>") {
+			if strings.HasPrefix(line, "<kernel> /iso/") {
+				curDom = line
+			} else {
+				curDom = ""
+			}
+			continue
+		}
+		if curDom == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "file execute /prog/") {
+			if out[curDom] == nil {
+				out[curDom] = make(map[string]bool)
+			}
+			out[curDom][line] = true
+		}
+	}
+	return out
+}
+
 // Sync compiles the entire Store into TOMOYO exception_policy & domain_policy
 // and applies only the diff (adds + deletes) to the live kernel.
 func (s *Syncer) Sync(st config.Store, defs Defaults) error {

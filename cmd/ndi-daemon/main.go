@@ -1300,6 +1300,11 @@ func main() {
 	if err := d.syncer.EnsureProfile(); err != nil {
 		log.Fatalf("ndi-daemon: TOMOYO profile setup failed (is this binary listed in /sys/kernel/security/tomoyo/manager?): %v", err)
 	}
+	if exN, domN, err := d.syncer.SeedFromKernel(); err != nil {
+		log.Printf("ndi-daemon: seed from live kernel warning: %v", err)
+	} else if exN > 0 || domN > 0 {
+		log.Printf("ndi-daemon: seeded %d exception lines and %d /prog rules from live kernel", exN, domN)
+	}
 	config.EnsureOwnership(d.configDir, int(d.uid), int(d.gid))
 	if err := d.syncPolicy(); err != nil {
 		log.Printf("ndi-daemon: initial sync warning: %v", err)
