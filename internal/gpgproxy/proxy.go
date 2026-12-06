@@ -458,12 +458,13 @@ func classifyOption(rest string) optionAction {
 	case "putenv":
 		envName, _, _ := strings.Cut(val, "=")
 		switch strings.TrimSpace(envName) {
-		case "DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "DBUS_SESSION_BUS_ADDRESS",
+		case "DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE",
 			"TERM", "GPG_TTY", "XAUTHORITY", "COLORTERM", "PINENTRY_GEOM_HINT", "INSIDE_EMACS":
 			return optForward
-		case "QT_QPA_PLATFORM", "GTK_IM_MODULE", "QT_IM_MODULE", "XMODIFIERS", "PINENTRY_USER_DATA":
-			// Standard GnuPG 2.4 session-env variables: accept so gpg-connect-agent
-			// succeeds without letting sandboxes override host pinentry UI modules.
+		case "DBUS_SESSION_BUS_ADDRESS", "QT_QPA_PLATFORM", "GTK_IM_MODULE", "QT_IM_MODULE", "XMODIFIERS", "PINENTRY_USER_DATA":
+			// Standard GnuPG 2.4 session-env variables: accept so gpg/gpg-connect-agent
+			// succeed without letting sandboxes override host pinentry UI modules or
+			// redirect host pinentry-gnome3 onto a sandboxed D-Bus proxy.
 			return optSwallowOK
 		}
 		return optForbid

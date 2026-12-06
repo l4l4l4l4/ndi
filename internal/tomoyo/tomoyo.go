@@ -114,7 +114,9 @@ func ProcessDomain(pid uint32) (string, error) {
 	}
 	defer syscall.Close(fd)
 
-	if err := writeLine(fd, fmt.Sprintf("info %d\n", pid)); err != nil {
+	// Linux security/tomoyo/common.c (tomoyo_read_pid) expects "<pid>\n" or
+	// "global-pid <pid>\n" and replies "<pid> <profile> <domainname>".
+	if err := writeLine(fd, formatProcessStatusQuery(pid)); err != nil {
 		return "", err
 	}
 	buf := make([]byte, 8192)
@@ -128,6 +130,10 @@ func ProcessDomain(pid uint32) (string, error) {
 		}
 		return parseProcessStatus(string(buf[:n]), pid)
 	}
+}
+
+func formatProcessStatusQuery(pid uint32) string {
+	return fmt.Sprintf("global-pid %d\n", pid)
 }
 
 func parseProcessStatus(raw string, wantPID uint32) (string, error) {

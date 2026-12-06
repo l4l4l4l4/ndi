@@ -328,7 +328,10 @@ func TestCompileCameraGrant(t *testing.T) {
 }
 
 func TestParseProcessStatus(t *testing.T) {
-	dom, err := parseProcessStatus("12345 1 <kernel> /iso/project/def /prog/agy\n", 12345)
+	if q := formatProcessStatusQuery(12345); q != "global-pid 12345\n" {
+		t.Fatalf("unexpected .process_status query: %q", q)
+	}
+	dom, err := parseProcessStatus("12345 1 <kernel> /iso/project/def /prog/agy", 12345)
 	if err != nil || dom != "<kernel> /iso/project/def /prog/agy" {
 		t.Fatalf("unexpected parse: dom=%q err=%v", dom, err)
 	}

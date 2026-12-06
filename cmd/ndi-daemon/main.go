@@ -1228,11 +1228,13 @@ func (d *daemon) handler() http.Handler {
 					return
 				}
 				if callerDom, err := d.getProcessDomain(callerPID); err != nil || callerDom != "<kernel>" {
+					log.Printf("ndi-daemon: /query gpg rejected caller pid=%d dom=%q err=%v", callerPID, callerDom, err)
 					http.Error(w, "forbidden", http.StatusForbidden)
 					return
 				}
 				kind, name, prog, unconfined, ok := d.resolveCallerByPID(qr.PID)
 				if !ok {
+					log.Printf("ndi-daemon: /query gpg could not resolve peer pid=%d", qr.PID)
 					allow = false
 				} else if unconfined {
 					allow = true
