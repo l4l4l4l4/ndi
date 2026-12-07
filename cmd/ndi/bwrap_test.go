@@ -111,6 +111,19 @@ func TestAppHelpers(t *testing.T) {
 	if got := extractPortalURI([]string{"chromium", "--version"}); got != "" {
 		t.Fatalf("expected empty URI, got %q", got)
 	}
+	tmpFile := filepath.Join(t.TempDir(), "board.kicad_pcb")
+	if err := os.WriteFile(tmpFile, []byte("(kicad_pcb)"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if got := extractPortalTarget([]string{"pcbnew", tmpFile}); got != tmpFile {
+		t.Fatalf("extractPortalTarget(file) = %q, want %q", got, tmpFile)
+	}
+	if got := extractPortalTarget([]string{"pcbnew", "--headless", tmpFile}); got != "" {
+		t.Fatalf("extractPortalTarget(--headless file) = %q, want empty", got)
+	}
+	if got := extractPortalTarget([]string{"pcbnew"}); got != "" {
+		t.Fatalf("extractPortalTarget(no args) = %q, want empty", got)
+	}
 }
 
 func TestAppendHomeMirrorBinds(t *testing.T) {

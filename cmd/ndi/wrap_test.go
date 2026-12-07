@@ -31,7 +31,7 @@ func TestGenerateGuiWrappers(t *testing.T) {
 	_ = os.WriteFile(manifestPath, data, 0644)
 
 	outDir := filepath.Join(tmp, "out")
-	if err := generateGuiWrappers(manifestPath, "", "", "/nix/store/ndi/bin/ndi", "/bin/sh", outDir); err != nil {
+	if err := generateGuiWrappers(manifestPath, "", "", "", "/nix/store/ndi/bin/ndi", "/bin/sh", outDir); err != nil {
 		t.Fatalf("generateGuiWrappers: %v", err)
 	}
 
@@ -70,7 +70,7 @@ func TestGenerateGuiWrappersAutoDBusOwn(t *testing.T) {
 	_ = os.WriteFile(manifestPath, data, 0644)
 
 	outDir := filepath.Join(tmp, "out")
-	if err := generateGuiWrappers(manifestPath, "", "", "/nix/store/ndi/bin/ndi", "/bin/sh", outDir); err != nil {
+	if err := generateGuiWrappers(manifestPath, "", "", "", "/nix/store/ndi/bin/ndi", "/bin/sh", outDir); err != nil {
 		t.Fatalf("generateGuiWrappers: %v", err)
 	}
 
@@ -99,7 +99,7 @@ func TestGenerateGuiWrappersMimeInfoCache(t *testing.T) {
 	_ = os.WriteFile(manifestPath, data, 0644)
 
 	outDir := filepath.Join(tmp, "out")
-	if err := generateGuiWrappers(manifestPath, "", "", "/nix/store/ndi/bin/ndi", "/bin/sh", outDir); err != nil {
+	if err := generateGuiWrappers(manifestPath, "", "", "", "/nix/store/ndi/bin/ndi", "/bin/sh", outDir); err != nil {
 		t.Fatalf("generateGuiWrappers: %v", err)
 	}
 
@@ -114,5 +114,49 @@ func TestGenerateGuiWrappersMimeInfoCache(t *testing.T) {
 		"x-scheme-handler/tonsite=com.ayugram.desktop.desktop;\n"
 	if string(got) != want {
 		t.Fatalf("mimeinfo.cache mismatch:\ngot:\n%s\nwant:\n%s", string(got), want)
+	}
+}
+
+func TestGenerateGuiWrappersAppAliases(t *testing.T) {
+	tmp := t.TempDir()
+	pkgDir := filepath.Join(tmp, "kicad")
+	_ = os.MkdirAll(filepath.Join(pkgDir, "bin"), 0755)
+	_ = os.MkdirAll(filepath.Join(pkgDir, "share", "applications"), 0755)
+	pcbBin := filepath.Join(pkgDir, "bin", "pcbnew")
+	_ = os.WriteFile(pcbBin, []byte("#!/bin/sh\n"), 0755)
+
+	desktop := "[Desktop Entry]\nType=Application\nName=PCB Editor\nExec=pcbnew %f\nMimeType=application/x-kicad-pcb;\n"
+	_ = os.WriteFile(filepath.Join(pkgDir, "share", "applications", "org.kicad.pcbnew.desktop"), []byte(desktop), 0644)
+
+	manifestPath := filepath.Join(tmp, "manifest.json")
+	data, _ := json.Marshal([]wrapPkg{{Out: pkgDir, Bin: pkgDir}})
+	_ = os.WriteFile(manifestPath, data, 0644)
+
+	aliasesPath := filepath.Join(tmp, "aliases.json")
+	adata, _ := json.Marshal(map[string]string{"pcbnew": "kicad"})
+	_ = os.WriteFile(aliasesPath, adata, 0644)
+
+	outDir := filepath.Join(tmp, "out")
+	if err := generateGuiWrappers(manifestPath, "", "", aliasesPath, "/nix/store/ndi/bin/ndi", "/bin/sh", outDir); err != nil {
+		t.Fatalf("generateGuiWrappers: %v", err)
+	}
+
+	gotDesktop, err := os.ReadFile(filepath.Join(outDir, "share", "applications", "org.kicad.pcbnew.desktop"))
+	if err != nil {
+		t.Fatalf("read desktop: %v", err)
+	}
+	if !strings.Contains(string(gotDesktop), "Exec=/nix/store/ndi/bin/ndi app kicad -- "+pcbBin+" %f") {
+		t.Fatalf("expected pcbnew desktop to share kicad sandbox:\n%s", string(gotDesktop))
+	}
+
+	gotShim, err := os.ReadFile(filepath.Join(outDir, "bin", "pcbnew"))
+	if err != nil {
+		t.Fatalf("read shim: %v", err)
+	}
+	if !strings.Contains(string(gotShim), `if [ "${NDI_SCOPE:-}" = 'app:kicad' ]; then exec '`+pcbBin+`' "$@"; fi`) {
+		t.Fatalf("expected pcbnew shim to only bypass ndi inside app:kicad:\n%s", string(gotShim))
+	}
+	if !strings.Contains(string(gotShim), "exec '/nix/store/ndi/bin/ndi' app 'kicad' -- '"+pcbBin+"' \"$@\"") {
+		t.Fatalf("expected pcbnew shim to launch app kicad:\n%s", string(gotShim))
 	}
 }

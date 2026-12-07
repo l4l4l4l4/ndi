@@ -20,20 +20,36 @@ func cmdWrapGui(args []string) int {
 	manifestPath := fs.String("manifest", "", "JSON array of {out,bin} packages")
 	excludePath := fs.String("exclude", "", "JSON array of excluded app/stem names")
 	neverWrapPath := fs.String("never-wrap", "", "JSON array of forbidden bin shim names")
+	aliasesPath := fs.String("aliases", "", "JSON object mapping secondary app/stem names to shared sandbox app name")
 	ndiBin := fs.String("ndi-bin", "", "absolute path to ndi binary")
 	shellBin := fs.String("shell", "/bin/sh", "runtime shell for bin shims")
 	outDir := fs.String("out", "", "output directory")
 	_ = fs.Parse(args)
 
 	if *manifestPath == "" || *ndiBin == "" || *outDir == "" {
-		fmt.Fprintln(os.Stderr, "usage: ndi wrap-gui --manifest=... --ndi-bin=... --out=... [--exclude=...] [--never-wrap=...] [--shell=...]")
+		fmt.Fprintln(os.Stderr, "usage: ndi wrap-gui --manifest=... --ndi-bin=... --out=... [--exclude=...] [--never-wrap=...] [--aliases=...] [--shell=...]")
 		return 2
 	}
-	if err := generateGuiWrappers(*manifestPath, *excludePath, *neverWrapPath, *ndiBin, *shellBin, *outDir); err != nil {
+	if err := generateGuiWrappers(*manifestPath, *excludePath, *neverWrapPath, *aliasesPath, *ndiBin, *shellBin, *outDir); err != nil {
 		fmt.Fprintf(os.Stderr, "ndi wrap-gui: %v\n", err)
 		return 1
 	}
 	return 0
+}
+
+func readJSONStringMap(path string) (map[string]string, error) {
+	out := map[string]string{}
+	if path == "" {
+		return out, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func readJSONStrings(path string) (map[string]bool, error) {
@@ -55,7 +71,7 @@ func readJSONStrings(path string) (map[string]bool, error) {
 	return out, nil
 }
 
-func generateGuiWrappers(manifestPath, excludePath, neverWrapPath, ndiBin, shellBin, outDir string) error {
+func generateGuiWrappers(manifestPath, excludePath, neverWrapPath, aliasesPath, ndiBin, shellBin, outDir string) error {
 	rawManifest, err := os.ReadFile(manifestPath)
 	if err != nil {
 		return err
@@ -69,6 +85,10 @@ func generateGuiWrappers(manifestPath, excludePath, neverWrapPath, ndiBin, shell
 		return err
 	}
 	neverWrap, err := readJSONStrings(neverWrapPath)
+	if err != nil {
+		return err
+	}
+	aliases, err := readJSONStringMap(aliasesPath)
 	if err != nil {
 		return err
 	}
@@ -174,6 +194,13 @@ func generateGuiWrappers(manifestPath, excludePath, neverWrapPath, ndiBin, shell
 			if excludes[binName] || excludes[stem] || excludes[appName] {
 				continue
 			}
+			if target, ok := aliases[appName]; ok && target != "" {
+				appName = safeWrapName(target)
+			} else if target, ok := aliases[stem]; ok && target != "" {
+				appName = safeWrapName(target)
+			} else if target, ok := aliases[binName]; ok && target != "" {
+				appName = safeWrapName(target)
+			}
 
 			seenDesktop[name] = true
 			for _, mt := range mimeTypes {
@@ -204,8 +231,8 @@ func generateGuiWrappers(manifestPath, excludePath, neverWrapPath, ndiBin, shell
 			realBin := resolveExec(cmd, entry.Bin)
 			if !neverWrap[binName] && !wrappedBins[binName] && filepath.IsAbs(realBin) && !strings.Contains(binName, "/") {
 				wrappedBins[binName] = true
-				shim := fmt.Sprintf("#!%s\nif [ -n \"${NDI_SCOPE:-}\" ]; then exec %s \"$@\"; fi\nexec %s app %s -- %s \"$@\"\n",
-					shellBin, shQuote(realBin), shQuote(ndiBin), shQuote(appName), shQuote(realBin))
+				shim := fmt.Sprintf("#!%s\nif [ \"${NDI_SCOPE:-}\" = %s ]; then exec %s \"$@\"; fi\nexec %s app %s -- %s \"$@\"\n",
+					shellBin, shQuote("app:"+appName), shQuote(realBin), shQuote(ndiBin), shQuote(appName), shQuote(realBin))
 				if err := os.WriteFile(filepath.Join(binOut, binName), []byte(shim), 0755); err != nil {
 					return err
 				}

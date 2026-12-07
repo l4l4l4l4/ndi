@@ -72,12 +72,14 @@ let
 
   excludeFile = pkgs.writeText "ndi-exclude.json" (builtins.toJSON cfg.excludeApps);
   neverWrapFile = pkgs.writeText "ndi-never-wrap.json" (builtins.toJSON cfg.neverWrapBins);
+  aliasesFile = pkgs.writeText "ndi-aliases.json" (builtins.toJSON cfg.appAliases);
 
   guiWrappers = pkgs.runCommand "ndi-gui-wrappers" { } ''
     ${ndiPackage}/bin/ndi wrap-gui \
       --manifest="${pkgManifest}" \
       --exclude="${excludeFile}" \
       --never-wrap="${neverWrapFile}" \
+      --aliases="${aliasesFile}" \
       --ndi-bin="${ndiPackage}/bin/ndi" \
       --shell="${pkgs.runtimeShell}" \
       --out="$out"
@@ -264,6 +266,21 @@ in
         "footclient" "tmux" "ndi"
       ];
       description = "Executable basenames that must never receive bin/ shims in /run/current-system/ndi/bin.";
+    };
+
+    appAliases = mkOption {
+      type = types.attrsOf types.str;
+      default = {
+        pcbnew = "kicad";
+        eeschema = "kicad";
+        gerbview = "kicad";
+        pcb_calculator = "kicad";
+        bitmap2component = "kicad";
+        ebook-edit = "calibre";
+        ebook-viewer = "calibre";
+        lrfviewer = "calibre";
+      };
+      description = "Map secondary suite executable/app names or .desktop stems to a shared ndi GUI app sandbox (e.g. pcbnew/eeschema -> kicad).";
     };
 
     seedApps = mkOption {
@@ -488,6 +505,10 @@ in
         rw = mkOption { type = types.listOf types.str; default = [ "~/Downloads" "/tmp" ]; };
         deny = mkOption { type = types.listOf types.str; default = [ ]; };
         unix = mkOption { type = types.listOf types.str; default = [ "/tmp/*" "@*/bus/*/*" ]; };
+        dbusTalk = mkOption {
+          type = types.listOf types.str;
+          default = [ "org.freedesktop.portal.Desktop" ];
+        };
         gpgDecrypt = mkOption { type = types.listOf types.str; default = [ ]; };
         gpgSign = mkOption { type = types.listOf types.str; default = [ ]; };
         gpgAuth = mkOption { type = types.listOf types.str; default = [ ]; };

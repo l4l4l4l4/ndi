@@ -659,6 +659,37 @@ func extractPortalURI(cmdArgs []string) string {
 	return ""
 }
 
+// extractPortalTarget returns a URI or a single existing local file path when a
+// wrapped GUI app is invoked cleanly from another ndi sandbox (no CLI flags),
+// so ndi can delegate to the host xdg-desktop-portal instead of spawning the
+// GUI app inside the caller's sandbox.
+func extractPortalTarget(cmdArgs []string) string {
+	if uri := extractPortalURI(cmdArgs); uri != "" {
+		return uri
+	}
+	var fileArg string
+	for _, a := range cmdArgs[1:] {
+		if strings.HasPrefix(a, "-") {
+			return ""
+		}
+		if fileArg != "" {
+			return ""
+		}
+		fileArg = a
+	}
+	if fileArg == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(fileArg)
+	if err != nil {
+		return ""
+	}
+	if st, err := os.Stat(abs); err == nil && st.Mode().IsRegular() {
+		return abs
+	}
+	return ""
+}
+
 func appSharesHostTmp(pol config.Policy) bool {
 	for _, p := range pol.RW {
 		if filepath.Clean(p) == "/tmp" {
@@ -690,16 +721,17 @@ func cmdApp(cfg envCfg, args []string) int {
 		cmdArgs = []string{app}
 	}
 	// If already inside an ndi sandbox:
-	// - Cross-app URI launches (e.g. ayugram -> chromium via $BROWSER/desktop)
-	//   delegate to the host's xdg-desktop-portal instead of spawning the target
-	//   app inside the caller's sandbox & TOMOYO domain.
-	// - Same-app launches exec the unwrapped binary directly.
+	// - Cross-app URI or local-file launches (e.g. ayugram -> chromium, or
+	//   project -> pcbnew/kicad board.kicad_pcb) delegate to the host's
+	//   xdg-desktop-portal instead of spawning the target GUI app inside the
+	//   caller's sandbox & TOMOYO domain.
+	// - Same-app launches (or CLI flag invocations like --headless) exec directly.
 	if scope := os.Getenv("NDI_SCOPE"); scope != "" {
 		env := stripWrapperPath(os.Environ())
 		if scope != "app:"+app && os.Getenv("DBUS_SESSION_BUS_ADDRESS") != "" {
-			if uri := extractPortalURI(cmdArgs); uri != "" {
+			if target := extractPortalTarget(cmdArgs); target != "" {
 				if xdgOpen, err := lookPathInEnv("xdg-open", env); err == nil {
-					cmd := exec.Command(xdgOpen, uri)
+					cmd := exec.Command(xdgOpen, target)
 					cmd.Env = setEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL", "1")
 					cmd.Stdout = os.Stdout
 					cmd.Stderr = os.Stderr
@@ -1237,16 +1269,20 @@ func cmdProject(cfg envCfg, args []string) int {
 		outSock := filepath.Join(projTmp, "bus")
 		if unixSocketAlive(outSock) {
 			env = setEnv(env, "DBUS_SESSION_BUS_ADDRESS", "unix:path="+outSock)
+			env = setEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL", "1")
 		} else if psrv, err := startDBusProxy(hostBus, outSock, cfg, "project", name, nil, pol); err == nil {
 			env = setEnv(env, "DBUS_SESSION_BUS_ADDRESS", "unix:path="+outSock)
+			env = setEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL", "1")
 			proxyClean = func() {
 				_ = psrv.Close()
 			}
 		} else {
 			env = unsetEnv(env, "DBUS_SESSION_BUS_ADDRESS")
+			env = unsetEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL")
 		}
 	} else {
 		env = unsetEnv(env, "DBUS_SESSION_BUS_ADDRESS")
+		env = unsetEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL")
 	}
 	if proxyClean != nil {
 		defer proxyClean()
