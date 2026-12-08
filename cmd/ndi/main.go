@@ -1257,7 +1257,6 @@ func cmdProject(cfg envCfg, args []string) int {
 	if hasProjGnupg {
 		env = setEnv(env, "GNUPGHOME", projGnupg)
 	}
-	env = setEnv(env, "HISTFILE", filepath.Join(projState, "zsh_history"))
 	env = setEnv(env, "XDG_CACHE_HOME", filepath.Join(projState, "cache"))
 	env = setEnv(env, "XDG_STATE_HOME", filepath.Join(projState, "state"))
 	env = setEnv(env, "ZSH_COMPDUMP", filepath.Join(projState, "cache/zcompdump"))
