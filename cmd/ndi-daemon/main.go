@@ -201,6 +201,9 @@ func (d *daemon) effectivePolicy(kind, name, prog string) (config.Policy, bool) 
 		if d.home != "" && name != "" {
 			pol.RW = append(pol.RW, filepath.Join(d.home, ".local/share/ndi/homes", name))
 		}
+		if name != "" {
+			pol.RW = append(pol.RW, filepath.Join(fmt.Sprintf("/run/user/%d/doc/by-app", d.uid), config.DocAppID(name)))
+		}
 		return pol, true
 	case "project":
 		proj := d.store.Projects[name]

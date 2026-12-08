@@ -517,3 +517,29 @@ func TestParseKernelSeedPolicies(t *testing.T) {
 		t.Fatalf("must not seed non-/prog ACLs with kernel-reordered perm strings")
 	}
 }
+
+func TestAppDomainAllowsPerAppDocumentPortalDir(t *testing.T) {
+	s := NewSyncer(1000, "/home/u")
+	st := config.Store{
+		Apps: map[string]config.Policy{
+			"chromium": {},
+			"gimp":     {},
+		},
+	}
+	ex, _ := s.Compile(st, Defaults{})
+	chromGrp := groupTag("RW", "app/chromium")
+	gimpGrp := groupTag("RW", "app/gimp")
+
+	wantChrom := "path_group " + chromGrp + ` /run/user/1000/doc/by-app/org.ndi.app_chromium/\{\*\}/\*`
+	if !ex[wantChrom] {
+		t.Fatalf("missing per-app doc portal RW rule %q", wantChrom)
+	}
+	wrongCross := "path_group " + chromGrp + ` /run/user/1000/doc/by-app/org.ndi.app_gimp/\{\*\}/\*`
+	if ex[wrongCross] {
+		t.Fatalf("chromium must not receive gimp's doc portal dir")
+	}
+	wantGimp := "path_group " + gimpGrp + ` /run/user/1000/doc/by-app/org.ndi.app_gimp/\{\*\}/\*`
+	if !ex[wantGimp] {
+		t.Fatalf("missing gimp doc portal RW rule %q", wantGimp)
+	}
+}

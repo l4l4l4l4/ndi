@@ -272,14 +272,47 @@ func loadAutoDBusOwn(app string) []string {
 	return out
 }
 
-func startDBusProxy(hostBus, outSock string, cfg envCfg, kind, name string, autoOwn []string, fallback config.Policy) (*dbusproxy.Server, error) {
+func startDBusProxy(hostBus, outSock string, cfg envCfg, kind, name string, autoOwn []string, fallback config.Policy, fc dbusproxy.FileChooserConfig) (*dbusproxy.Server, error) {
 	dec := dbusproxy.NewDaemonDecider(cfg.socket, kind, name, autoOwn, fallback)
 	return dbusproxy.Start(dbusproxy.Config{
 		HostBus:        hostBus,
 		ListenPath:     outSock,
 		Decider:        dec,
 		ResolveProgram: kind == "project",
+		FileChooser:    fc,
 	})
+}
+
+// collectDirectSandboxPaths returns the host RO/RW paths actually accessible
+// inside the app sandbox at their canonical host paths, so FileChooser only
+// exports out-of-sandbox paths through xdg-document-portal.
+func collectDirectSandboxPaths(pol config.Policy, home, appHome, runUser string, ownBwrap bool) (ro, rw []string) {
+	rw = append(rw, appHome)
+	if !ownBwrap && appSharesHostTmp(pol) {
+		rw = append(rw, "/tmp")
+	}
+	collect := func(list []string) []string {
+		var out []string
+		for _, raw := range list {
+			if strings.ContainsAny(raw, "*?") {
+				continue
+			}
+			p := filepath.Clean(raw)
+			if !filepath.IsAbs(p) {
+				continue
+			}
+			if !ownBwrap && (isProtectedSandboxRoot(p, home, appHome, runUser) || isManagedDevPath(p)) {
+				continue
+			}
+			if _, err := os.Stat(p); err == nil {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	ro = append(ro, collect(pol.RO)...)
+	rw = append(rw, collect(pol.RW)...)
+	return ro, rw
 }
 
 func unixSocketAlive(path string) bool {
@@ -794,13 +827,40 @@ func cmdApp(cfg envCfg, args []string) int {
 		}
 	}()
 
+	cleanEnv := stripWrapperPath(os.Environ())
+	ownBwrap := usesOwnBwrap(cmdArgs, cleanEnv)
+	uidStr := strconv.Itoa(cfg.uid)
+	runUser := "/run/user/" + uidStr
+	docAppID := config.DocAppID(app)
+	docHostDir := filepath.Join(rt, "doc", "by-app", docAppID)
+	docMountRoot := runUser + "/doc/by-app/" + docAppID
+	if ownBwrap {
+		docMountRoot = docHostDir
+	}
+	docAvailable := false
+	if st, err := os.Stat(docHostDir); err == nil && st.IsDir() {
+		docAvailable = true
+	}
+
 	// Filtered interactive D-Bus proxy (prompts via ndi-daemon on undecided names).
 	autoOwn := loadAutoDBusOwn(app)
 	dbusSock := ""
 	hostBus := filepath.Join(rt, "bus")
 	if _, err := os.Stat(hostBus); err == nil {
 		outSock := filepath.Join(tmpWork, "bus")
-		psrv, err := startDBusProxy(hostBus, outSock, cfg, "app", app, autoOwn, pol)
+		directRO, directRW := collectDirectSandboxPaths(pol, cfg.home, appHome, runUser, ownBwrap)
+		fcCfg := dbusproxy.FileChooserConfig{
+			Kind:        "app",
+			Name:        app,
+			ContextFile: filepath.Join(rt, "ndi-picker-ctx"),
+			DirectRO:    directRO,
+			DirectRW:    directRW,
+		}
+		if docAvailable {
+			fcCfg.DocAppID = docAppID
+			fcCfg.DocMountRoot = docMountRoot
+		}
+		psrv, err := startDBusProxy(hostBus, outSock, cfg, "app", app, autoOwn, pol, fcCfg)
 		if err == nil {
 			dbusSock = outSock
 			cleanups = append(cleanups, func() {
@@ -842,8 +902,7 @@ func cmdApp(cfg envCfg, args []string) int {
 	// Steam, Bottles, AppImages), skip outer bwrap to avoid double-bwrap
 	// failures while keeping TOMOYO MAC, isolated HOME, isolated
 	// XDG_RUNTIME_DIR, way-secure, and xdg-dbus-proxy.
-	cleanEnv := stripWrapperPath(os.Environ())
-	if usesOwnBwrap(cmdArgs, cleanEnv) {
+	if ownBwrap {
 		appRT := filepath.Join("/tmp/ndi", "app-"+app, "run")
 		setupIsolatedRuntimeDir(appRT, rt, "", pol.Audio || pol.Camera, pol.Audio)
 		gpgProxySock := filepath.Join(rt, "ndi-gpg-agent.sock")
@@ -933,8 +992,6 @@ func cmdApp(cfg envCfg, args []string) int {
 	if shTarget == "" {
 		shTarget, _ = filepath.EvalSymlinks("/bin/sh")
 	}
-	uidStr := strconv.Itoa(cfg.uid)
-	runUser := "/run/user/" + uidStr
 
 	bargs := []string{
 		"--die-with-parent",
@@ -1023,6 +1080,13 @@ func cmdApp(cfg envCfg, args []string) int {
 	}
 	if dbusSock != "" {
 		bargs = append(bargs, "--ro-bind", dbusSock, runUser+"/bus")
+	}
+	if docAvailable {
+		bargs = append(bargs,
+			"--dir", runUser+"/doc",
+			"--dir", runUser+"/doc/by-app",
+			"--bind", docHostDir, docMountRoot,
+		)
 	}
 	gpgProxySock := filepath.Join(rt, "ndi-gpg-agent.sock")
 	appGnupg := filepath.Join(appHome, ".gnupg")
@@ -1269,7 +1333,11 @@ func cmdProject(cfg envCfg, args []string) int {
 		if unixSocketAlive(outSock) {
 			env = setEnv(env, "DBUS_SESSION_BUS_ADDRESS", "unix:path="+outSock)
 			env = setEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL", "1")
-		} else if psrv, err := startDBusProxy(hostBus, outSock, cfg, "project", name, nil, pol); err == nil {
+		} else if psrv, err := startDBusProxy(hostBus, outSock, cfg, "project", name, nil, pol, dbusproxy.FileChooserConfig{
+			Kind:        "project",
+			Name:        name,
+			ContextFile: filepath.Join(hostRT, "ndi-picker-ctx"),
+		}); err == nil {
 			env = setEnv(env, "DBUS_SESSION_BUS_ADDRESS", "unix:path="+outSock)
 			env = setEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL", "1")
 			proxyClean = func() {
@@ -1869,6 +1937,97 @@ func cmdEdit(cfg envCfg, args []string) int {
 	return 0
 }
 
+func cmdGrant(cfg envCfg, args []string) int {
+	if len(args) == 0 {
+		return cmdEdit(cfg, nil)
+	}
+	var kind, name, prog string
+	var pos []string
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--app":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "ndi grant: --app requires a name")
+				return 2
+			}
+			kind = "app"
+			i++
+			name = args[i]
+		case "--project":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "ndi grant: --project requires a name")
+				return 2
+			}
+			kind = "project"
+			i++
+			name = args[i]
+		case "--program":
+			if i+1 >= len(args) {
+				fmt.Fprintln(os.Stderr, "ndi grant: --program requires a name")
+				return 2
+			}
+			i++
+			prog = args[i]
+		default:
+			pos = append(pos, args[i])
+		}
+	}
+	if kind == "" {
+		// Backward-compatible: `ndi grant <policy-rel-path>` opens interactive edit.
+		return cmdEdit(cfg, args)
+	}
+	if !config.ValidName(name) {
+		fmt.Fprintf(os.Stderr, "ndi grant: invalid %s name %q\n", kind, name)
+		return 2
+	}
+	if prog != "" && !config.ValidName(prog) {
+		fmt.Fprintf(os.Stderr, "ndi grant: invalid program name %q\n", prog)
+		return 2
+	}
+	if len(pos) != 2 || (pos[0] != "ro" && pos[0] != "rw") {
+		fmt.Fprintln(os.Stderr, "usage: ndi grant (--app <name> | --project <name> [--program <prog>]) <ro|rw> <path>")
+		return 2
+	}
+	mode := pos[0]
+	rawPath := config.ExpandHome(pos[1], cfg.home)
+	absPath, err := filepath.Abs(rawPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ndi grant: resolve %s: %v\n", pos[1], err)
+		return 1
+	}
+	absPath = filepath.Clean(absPath)
+
+	var target, scope string
+	if kind == "app" {
+		target = ensureAppConfig(cfg, name)
+		scope = "app:" + name
+	} else {
+		dir := filepath.Join(cfg.configDir, "projects", name)
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			fmt.Fprintf(os.Stderr, "ndi grant: mkdir %s: %v\n", dir, err)
+			return 1
+		}
+		if prog != "" {
+			target = filepath.Join(dir, prog)
+			scope = "project:" + name + "/" + prog
+		} else {
+			target = filepath.Join(dir, "_project")
+			scope = "project:" + name
+		}
+	}
+
+	contracted := config.ContractHome(absPath, cfg.home)
+	if err := config.AppendRule(target, mode+" "+contracted, -1, -1); err != nil {
+		fmt.Fprintf(os.Stderr, "ndi grant: write %s: %v\n", target, err)
+		return 1
+	}
+	if cfg.socket != "" {
+		_, _ = ctlRequest(cfg.socket, "POST", "/sync", nil, 5*time.Second)
+	}
+	fmt.Printf("granted %s %s -> %s\n", mode, contracted, scope)
+	return 0
+}
+
 // -----------------------------------------------------------------------------
 // ndi prompt (interactive TOMOYO query UI daemon)
 // -----------------------------------------------------------------------------
@@ -2322,6 +2481,8 @@ Usage:
   ndi project <name> [-- cmd ...]   Open a project terminal (or run cmd) under TOMOYO
   ndi pick                          Pick or create a project (bind to Win+Enter)
   ndi edit [policy-rel-path]        Edit or grant permissions in ~/.config/ndi (bind to Win+G)
+  ndi grant --app <name> <ro|rw> <path>
+                                    Grant a path rule and sync TOMOYO live
   ndi prompt                        Run interactive TOMOYO prompt listener (systemd user service)
   ndi status                        Show TOMOYO/daemon status and audit systemd services
   ndi reload                        Sync ~/.config/ndi into kernel TOMOYO immediately
@@ -2342,8 +2503,10 @@ func main() {
 		os.Exit(cmdProject(cfg, os.Args[2:]))
 	case "pick":
 		os.Exit(cmdPick(cfg))
-	case "edit", "grant":
+	case "edit":
 		os.Exit(cmdEdit(cfg, os.Args[2:]))
+	case "grant":
+		os.Exit(cmdGrant(cfg, os.Args[2:]))
 	case "prompt":
 		os.Exit(cmdPrompt(cfg))
 	case "status":

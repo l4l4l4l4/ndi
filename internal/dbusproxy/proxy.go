@@ -44,6 +44,7 @@ type Config struct {
 	ListenPath     string
 	Decider        Decider
 	ResolveProgram bool // resolve peer executable basename via SO_PEERCRED (projects)
+	FileChooser    FileChooserConfig
 }
 
 // Server listens on a Unix socket and proxies filtered D-Bus connections to HostBus.
@@ -52,6 +53,7 @@ type Server struct {
 	ln         *net.UnixListener
 	sockIno    uint64
 	prober     *hostProber
+	docClient  *docPortalClient
 	ctx        context.Context
 	cancel     context.CancelFunc
 	wg         sync.WaitGroup
@@ -82,14 +84,19 @@ func Start(cfg Config) (*Server, error) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	var docClient *docPortalClient
+	if cfg.FileChooser.DocAppID != "" && cfg.FileChooser.Exporter == nil {
+		docClient = newDocPortalClient(cfg.HostBus)
+	}
 	s := &Server{
-		cfg:     cfg,
-		ln:      ln,
-		sockIno: ino,
-		prober:  newHostProber(cfg.HostBus),
-		ctx:     ctx,
-		cancel:  cancel,
-		conns:   make(map[*net.UnixConn]struct{}),
+		cfg:       cfg,
+		ln:        ln,
+		sockIno:   ino,
+		prober:    newHostProber(cfg.HostBus),
+		docClient: docClient,
+		ctx:       ctx,
+		cancel:    cancel,
+		conns:     make(map[*net.UnixConn]struct{}),
 	}
 	s.wg.Add(1)
 	go s.acceptLoop()
@@ -108,6 +115,9 @@ func (s *Server) Close() error {
 		s.mu.Unlock()
 		s.wg.Wait()
 		s.prober.Close()
+		if s.docClient != nil {
+			s.docClient.Close()
+		}
 		if s.sockIno != 0 {
 			if st, err := os.Stat(s.cfg.ListenPath); err == nil {
 				if sys, ok := st.Sys().(*syscall.Stat_t); ok && sys.Ino == s.sockIno {
@@ -187,11 +197,13 @@ const (
 	callHello
 	callGetNameOwner
 	callListNames
+	callFileChooser
 )
 
 type pendingCall struct {
-	kind   callKind
-	target string
+	kind    callKind
+	target  string
+	fileReq *fileChooserReq
 }
 
 type promptKey struct {
@@ -218,13 +230,15 @@ type session struct {
 	hostWriteMu   sync.Mutex
 	synthSerial   atomic.Uint32
 
-	mu            sync.Mutex
-	myUniqueName  string
-	pendingCalls  map[uint32]pendingCall
-	uniqueOwners  map[string]map[string]bool
-	incomingCalls map[uint32]string
-	denyCooldown  map[promptKey]time.Time
-	inflight      map[promptKey]*inflightDecision
+	mu              sync.Mutex
+	myUniqueName    string
+	pendingCalls    map[uint32]pendingCall
+	uniqueOwners    map[string]map[string]bool
+	incomingCalls   map[uint32]string
+	denyCooldown    map[promptKey]time.Time
+	inflight        map[promptKey]*inflightDecision
+	pendingFileReqs map[string]*fileChooserReq
+	activeCtxTokens map[string]struct{}
 }
 
 func (s *Server) serveConn(client *net.UnixConn) {
@@ -252,19 +266,22 @@ func (s *Server) serveConn(client *net.UnixConn) {
 	defer cancel()
 
 	sess := &session{
-		srv:           s,
-		client:        client,
-		host:          host,
-		program:       prog,
-		ctx:           ctx,
-		cancel:        cancel,
-		pendingCalls:  make(map[uint32]pendingCall),
-		uniqueOwners:  make(map[string]map[string]bool),
-		incomingCalls: make(map[uint32]string),
-		denyCooldown:  make(map[promptKey]time.Time),
-		inflight:      make(map[promptKey]*inflightDecision),
+		srv:             s,
+		client:          client,
+		host:            host,
+		program:         prog,
+		ctx:             ctx,
+		cancel:          cancel,
+		pendingCalls:    make(map[uint32]pendingCall),
+		uniqueOwners:    make(map[string]map[string]bool),
+		incomingCalls:   make(map[uint32]string),
+		denyCooldown:    make(map[promptKey]time.Time),
+		inflight:        make(map[promptKey]*inflightDecision),
+		pendingFileReqs: make(map[string]*fileChooserReq),
+		activeCtxTokens: make(map[string]struct{}),
 	}
 	sess.synthSerial.Store(0x70000000)
+	defer sess.cleanupPickerContexts()
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -418,10 +435,100 @@ func (sess *session) recordPending(serial uint32, pc pendingCall) {
 	sess.mu.Unlock()
 }
 
+func (sess *session) cleanupPickerContexts() {
+	sess.mu.Lock()
+	tokens := make([]string, 0, len(sess.activeCtxTokens))
+	for tok := range sess.activeCtxTokens {
+		tokens = append(tokens, tok)
+	}
+	sess.activeCtxTokens = make(map[string]struct{})
+	sess.pendingFileReqs = make(map[string]*fileChooserReq)
+	sess.mu.Unlock()
+	for _, tok := range tokens {
+		sess.srv.cfg.FileChooser.clearPickerContext(tok)
+	}
+}
+
+func (sess *session) clearFileChooserReq(req *fileChooserReq) {
+	if req == nil {
+		return
+	}
+	sess.mu.Lock()
+	for p, r := range sess.pendingFileReqs {
+		if r == req {
+			delete(sess.pendingFileReqs, p)
+		}
+	}
+	delete(sess.activeCtxTokens, req.ctxToken)
+	sess.mu.Unlock()
+	sess.srv.cfg.FileChooser.clearPickerContext(req.ctxToken)
+}
+
+func (sess *session) prepareFileChooserCall(msg *Message) *fileChooserReq {
+	fc := sess.srv.cfg.FileChooser
+	if fc.ContextFile == "" && fc.DocAppID == "" && fc.Exporter == nil {
+		return nil
+	}
+	handleToken, directory := parseFileChooserOptions(msg)
+	req := &fileChooserReq{
+		mode:      fileChooserMode(msg.Member),
+		directory: directory,
+		ctxToken:  newCtxToken(),
+	}
+	sess.mu.Lock()
+	sess.activeCtxTokens[req.ctxToken] = struct{}{}
+	if handleToken != "" && sess.myUniqueName != "" {
+		sender := strings.ReplaceAll(strings.TrimPrefix(sess.myUniqueName, ":"), ".", "_")
+		predicted := "/org/freedesktop/portal/desktop/request/" + sender + "/" + handleToken
+		sess.pendingFileReqs[predicted] = req
+	}
+	sess.mu.Unlock()
+	fc.writePickerContext(req.mode, req.ctxToken)
+	return req
+}
+
+func (sess *session) rewriteFileChooserSignal(msg *Message, req *fileChooserReq) []byte {
+	fc := sess.srv.cfg.FileChooser
+	if fc.DocAppID == "" && fc.Exporter == nil {
+		return nil
+	}
+	needWrite := req.mode == "save" || req.mode == "savefiles"
+	rewritten, ok := rewriteFileChooserResponse(msg, func(rawURI string) string {
+		hostPath, ok := fileURIToPath(rawURI)
+		if !ok {
+			return rawURI
+		}
+		if fc.isDirectlyAccessible(hostPath, needWrite) {
+			return rawURI
+		}
+		var exported string
+		var err error
+		if fc.Exporter != nil {
+			exported, err = fc.Exporter(hostPath, needWrite)
+		} else if sess.srv.docClient != nil {
+			exported, err = sess.srv.docClient.Export(hostPath, fc.DocAppID, fc.DocMountRoot, needWrite)
+		}
+		if err != nil || exported == "" {
+			return rawURI
+		}
+		return pathToFileURI(exported)
+	})
+	if !ok {
+		return nil
+	}
+	return rewritten
+}
+
 func (sess *session) forwardNormal(msg *Message, kind callKind, target string) {
 	defer msg.CloseFDs()
+	var freq *fileChooserReq
+	if kind == callNormal && isFileChooserCall(msg) {
+		if freq = sess.prepareFileChooserCall(msg); freq != nil {
+			kind = callFileChooser
+		}
+	}
 	if msg.Type == MsgMethodCall && msg.Flags&FlagNoReplyExpected == 0 {
-		sess.recordPending(msg.Serial, pendingCall{kind: kind, target: target})
+		sess.recordPending(msg.Serial, pendingCall{kind: kind, target: target, fileReq: freq})
 	}
 	_ = sess.writeHost(msg.Raw, msg.FDs)
 }
@@ -821,11 +928,24 @@ func (sess *session) handleHostMessage(msg *Message) {
 					_ = sess.writeClient(raw, msg.FDs)
 					return
 				}
+			case callFileChooser:
+				if pc.target != "" && strings.HasPrefix(msg.Sender, ":") {
+					sess.recordOwner(msg.Sender, pc.target)
+				}
+				if pc.fileReq != nil {
+					if handle, ok := msg.BodyFirstString(); ok && handle != "" {
+						sess.mu.Lock()
+						sess.pendingFileReqs[handle] = pc.fileReq
+						sess.mu.Unlock()
+					}
+				}
 			case callNormal:
 				if pc.target != "" && strings.HasPrefix(msg.Sender, ":") {
 					sess.recordOwner(msg.Sender, pc.target)
 				}
 			}
+		} else if pc.kind == callFileChooser && pc.fileReq != nil {
+			sess.clearFileChooserReq(pc.fileReq)
 		}
 		_ = sess.writeClient(msg.Raw, msg.FDs)
 
@@ -864,6 +984,18 @@ func (sess *session) handleHostMessage(msg *Message) {
 			return
 		}
 		if sess.uniqueIsAllowed(msg.Sender) {
+			if msg.Interface == portalRequestIf && msg.Member == "Response" && msg.Path != "" {
+				sess.mu.Lock()
+				freq := sess.pendingFileReqs[msg.Path]
+				sess.mu.Unlock()
+				if freq != nil {
+					sess.clearFileChooserReq(freq)
+					if rewritten := sess.rewriteFileChooserSignal(msg, freq); rewritten != nil {
+						_ = sess.writeClient(rewritten, msg.FDs)
+						return
+					}
+				}
+			}
 			_ = sess.writeClient(msg.Raw, msg.FDs)
 		}
 	}

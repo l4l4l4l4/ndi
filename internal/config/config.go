@@ -62,6 +62,22 @@ func ValidName(s string) bool {
 	return s != "" && s != "." && s != ".." && len(s) <= 128 && validName.MatchString(s)
 }
 
+// DocAppID returns a canonical, injective xdg-document-portal application ID
+// for GUI app name (3-segment D-Bus/Flatpak format, e.g. "org.ndi.app_chromium").
+func DocAppID(app string) string {
+	var b strings.Builder
+	b.WriteString("org.ndi.app_")
+	for i := 0; i < len(app); i++ {
+		c := app[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			b.WriteByte(c)
+		} else {
+			fmt.Fprintf(&b, "_%02x", c)
+		}
+	}
+	return b.String()
+}
+
 // ExpandHome replaces a leading "~" or "~/" with home.
 func ExpandHome(p, home string) string {
 	if p == "~" {

@@ -680,8 +680,10 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 		addExcept("keep_domain any from " + dom)
 
 		appHome := filepath.Join(s.home, ".local/share/ndi/homes", app)
-		// Inside bwrap, appHome is mounted at appHome, so TOMOYO sees paths under appHome.
-		emitDomain(dom, "app/"+app, p, nil, []string{appHome}, nil, true)
+		appDocDir := filepath.Join(fmt.Sprintf("/run/user/%d/doc/by-app", s.uid), config.DocAppID(app))
+		// Inside bwrap, appHome and appDocDir are mounted at their canonical paths,
+		// so TOMOYO sees identical paths for both bwrap and usesOwnBwrap apps.
+		emitDomain(dom, "app/"+app, p, nil, []string{appHome, appDocDir}, nil, true)
 	}
 
 	// 3. CLI Projects + per-project-program subdomains

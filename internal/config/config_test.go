@@ -142,3 +142,17 @@ func TestLoadStore(t *testing.T) {
 	}
 	_ = os.RemoveAll(dir)
 }
+
+func TestDocAppID(t *testing.T) {
+	if got := DocAppID("chromium"); got != "org.ndi.app_chromium" {
+		t.Fatalf("DocAppID(chromium) = %q", got)
+	}
+	a := DocAppID("orca-slicer")
+	b := DocAppID("orca_slicer")
+	if a == b {
+		t.Fatalf("DocAppID collision: %q == %q", a, b)
+	}
+	if a != "org.ndi.app_orca_2dslicer" || b != "org.ndi.app_orca_5fslicer" {
+		t.Fatalf("unexpected encoded DocAppIDs: %q, %q", a, b)
+	}
+}

@@ -196,3 +196,47 @@ func TestSetupIsolatedRuntimeDir(t *testing.T) {
 		t.Fatalf("expected no pipewire-0 when disabled")
 	}
 }
+
+func TestCmdGrant(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	cfgDir := filepath.Join(home, ".config/ndi")
+	docs := filepath.Join(home, "Documents/work")
+	if err := os.MkdirAll(docs, 0755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := envCfg{
+		home:      home,
+		uid:       1000,
+		configDir: cfgDir,
+	}
+
+	if rc := cmdGrant(cfg, []string{"--app", "chromium", "rw", docs}); rc != 0 {
+		t.Fatalf("cmdGrant app failed with %d", rc)
+	}
+	pol, err := config.ParseFile(filepath.Join(cfgDir, "apps", "chromium"), home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(pol.RW, []string{docs}) {
+		t.Fatalf("expected RW [%s], got %v", docs, pol.RW)
+	}
+
+	if rc := cmdGrant(cfg, []string{"--project", "demo", "ro", docs}); rc != 0 {
+		t.Fatalf("cmdGrant project failed with %d", rc)
+	}
+	ppol, err := config.ParseFile(filepath.Join(cfgDir, "projects", "demo", "_project"), home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(ppol.RO, []string{docs}) {
+		t.Fatalf("expected project RO [%s], got %v", docs, ppol.RO)
+	}
+
+	if rc := cmdGrant(cfg, []string{"--app", "bad/name", "ro", docs}); rc == 0 {
+		t.Fatalf("expected invalid app name to fail")
+	}
+	if rc := cmdGrant(cfg, []string{"--app", "chromium", "exec", docs}); rc == 0 {
+		t.Fatalf("expected invalid mode to fail")
+	}
+}
