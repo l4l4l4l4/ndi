@@ -240,3 +240,28 @@ func TestCmdGrant(t *testing.T) {
 		t.Fatalf("expected invalid mode to fail")
 	}
 }
+
+func TestAppendPolicyBindsFilteredLiveRoot(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	appHome := filepath.Join(home, ".local/share/ndi/homes/chromium")
+	review := filepath.Join(home, "projects/def/qpcr/vibe/review")
+	downloads := filepath.Join(home, "Downloads")
+	for _, d := range []string{appHome, review, downloads} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pol := config.Policy{
+		RO: []string{review, "/etc/hosts"},
+		RW: []string{downloads},
+	}
+	// When live root is active (onlyBwrapManaged=true), home/data paths are served
+	// live by /run/ndi/mounts/<app> and must NOT be statically overmounted by bwrap.
+	got := appendPolicyBindsFiltered(nil, pol, home, appHome, "/run/user/1000", true)
+	want := []string{"--ro-bind", "/etc/hosts", "/etc/hosts"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("unexpected filtered bwrap binds:\ngot:  %v\nwant: %v", got, want)
+	}
+}

@@ -24,6 +24,7 @@ import (
 	"ndi/internal/config"
 	"ndi/internal/dbusproxy"
 	"ndi/internal/gpgproxy"
+	"ndi/internal/livemount"
 	"ndi/internal/tomoyo"
 )
 
@@ -44,6 +45,7 @@ type envCfg struct {
 	appDefaults     string
 	hooksDir        string
 	socket          string
+	liveMountsDir   string
 	suspendTimeout  int
 }
 
@@ -73,6 +75,10 @@ func loadEnv() envCfg {
 	if sock == "" {
 		sock = defaultSocket
 	}
+	liveMountsDir := os.Getenv("NDI_LIVE_MOUNTS_DIR")
+	if liveMountsDir == "" {
+		liveMountsDir = livemount.DefaultBaseDir
+	}
 	suspendTimeout := 60
 	if raw := strings.TrimSpace(os.Getenv("NDI_SUSPEND_TIMEOUT")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
@@ -88,6 +94,7 @@ func loadEnv() envCfg {
 		appDefaults:     appDef,
 		hooksDir:        hooksDir,
 		socket:          sock,
+		liveMountsDir:   liveMountsDir,
 		suspendTimeout:  suspendTimeout,
 	}
 }
@@ -508,37 +515,19 @@ func startWaySecure(app, outSock string) (*exec.Cmd, error) {
 	return nil, errors.New("way-secure socket timeout")
 }
 
-// isProtectedSandboxRoot returns true for mount roots managed by ndi's base
-// bwrap setup (--dev /dev, --proc /proc, --tmpfs /run, --tmpfs /tmp, --bind appHome, etc.).
-// Overwriting them (or any ancestor of appHome) with --bind/--ro-bind destroys
-// private mounts, applies MS_NODEV over /dev, or shadows appHome read-only.
 func isProtectedSandboxRoot(p, home, appHome, runUser string) bool {
-	switch p {
-	case "", "/", home, "/dev", "/proc", "/run", "/run/user", runUser, "/tmp":
-		return true
-	}
-	if appHome != "" {
-		ah := filepath.Clean(appHome)
-		if p == ah || strings.HasPrefix(ah, p+"/") {
-			return true
-		}
-	}
-	return false
+	return livemount.IsProtectedSandboxRoot(p, home, appHome, runUser)
 }
 
-// isManagedDevPath returns true for standard device nodes and virtual subtrees
-// already provisioned by bwrap's --dev /dev and --tmpfs /dev/shm.
 func isManagedDevPath(p string) bool {
-	switch p {
-	case "/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom",
-		"/dev/tty", "/dev/ptmx", "/dev/pts", "/dev/shm",
-		"/dev/fd", "/dev/stdin", "/dev/stdout", "/dev/stderr":
-		return true
-	}
-	return strings.HasPrefix(p, "/dev/pts/")
+	return livemount.IsManagedDevPath(p)
 }
 
 func appendPolicyBinds(bargs []string, pol config.Policy, home, appHome, runUser string) []string {
+	return appendPolicyBindsFiltered(bargs, pol, home, appHome, runUser, false)
+}
+
+func appendPolicyBindsFiltered(bargs []string, pol config.Policy, home, appHome, runUser string, onlyBwrapManaged bool) []string {
 	bound := map[string]bool{}
 	bindOne := func(p, flag string) {
 		p = filepath.Clean(p)
@@ -556,6 +545,9 @@ func appendPolicyBinds(bargs []string, pol config.Policy, home, appHome, runUser
 			}
 		}
 		if isProtectedSandboxRoot(p, home, appHome, runUser) || isManagedDevPath(p) {
+			return
+		}
+		if onlyBwrapManaged && !(livemount.IsBwrapManagedPath(p) && !isUnderDir(p, home)) {
 			return
 		}
 		// Device nodes cannot be opened on MS_NODEV mounts (--bind / --ro-bind).
@@ -993,6 +985,9 @@ func cmdApp(cfg envCfg, args []string) int {
 		shTarget, _ = filepath.EvalSymlinks("/bin/sh")
 	}
 
+	liveRoot := livemount.AppRoot(cfg.liveMountsDir, app)
+	useLiveRoot := livemount.IsMountedRoot(liveRoot)
+
 	bargs := []string{
 		"--die-with-parent",
 		"--unshare-pid",
@@ -1000,6 +995,13 @@ func cmdApp(cfg envCfg, args []string) int {
 		"--unshare-uts",
 		"--unshare-cgroup",
 		"--cap-drop", "ALL",
+	}
+	if useLiveRoot {
+		// Use ndi-daemon's per-app MS_SHARED tmpfs as / so future policy
+		// ro/rw grants and revocations propagate live into this sandbox.
+		bargs = append(bargs, "--bind", liveRoot, "/")
+	}
+	bargs = append(bargs,
 		"--ro-bind", "/nix/store", "/nix/store",
 		"--ro-bind", "/etc", "/etc",
 		"--tmpfs", "/run",
@@ -1009,7 +1011,7 @@ func cmdApp(cfg envCfg, args []string) int {
 		"--dev", "/dev",
 		"--tmpfs", "/dev/shm", "--chmod", "1777", "/dev/shm",
 		"--ro-bind", "/sys", "/sys",
-	}
+	)
 	if appSharesHostTmp(pol) {
 		bargs = append(bargs, "--bind", "/tmp", "/tmp")
 		if _, err := os.Stat("/tmp/ndi"); err == nil {
@@ -1026,10 +1028,17 @@ func cmdApp(cfg envCfg, args []string) int {
 	if sysTarget != "" {
 		bargs = append(bargs, "--symlink", sysTarget, "/run/current-system")
 	}
-	if shTarget != "" {
-		bargs = append(bargs, "--dir", "/bin", "--symlink", shTarget, "/bin/sh")
+	if useLiveRoot {
+		if shTarget != "" {
+			bargs = append(bargs, "--tmpfs", "/bin", "--symlink", shTarget, "/bin/sh")
+		}
+		bargs = append(bargs, "--tmpfs", "/usr", "--dir", "/usr/bin", "--symlink", "/run/current-system/sw/bin/env", "/usr/bin/env")
+	} else {
+		if shTarget != "" {
+			bargs = append(bargs, "--dir", "/bin", "--symlink", shTarget, "/bin/sh")
+		}
+		bargs = append(bargs, "--dir", "/usr", "--dir", "/usr/bin", "--symlink", "/run/current-system/sw/bin/env", "/usr/bin/env")
 	}
-	bargs = append(bargs, "--dir", "/usr", "--dir", "/usr/bin", "--symlink", "/run/current-system/sw/bin/env", "/usr/bin/env")
 
 	for _, p := range []string{"/run/systemd/resolve", "/run/udev"} {
 		if _, err := os.Stat(p); err == nil {
@@ -1115,9 +1124,16 @@ func cmdApp(cfg envCfg, args []string) int {
 		}
 	}
 
-	// Bind declared ro / rw / unix paths.
-	bargs = appendPolicyBinds(bargs, pol, cfg.home, appHome, runUser)
+	// Bind declared ro / rw / unix paths. When useLiveRoot is active, paths
+	// outside bwrap-managed roots are already mounted (and live-updated) via
+	// liveRoot, so only /run/*, /dev/*, etc. need static bwrap binds.
+	bargs = appendPolicyBindsFiltered(bargs, pol, cfg.home, appHome, runUser, useLiveRoot)
 	bargs = appendHomeMirrorBinds(bargs, pol, cfg.home, appHome)
+	if useLiveRoot {
+		// Remount only / read-only (non-recursively) so the app cannot write to
+		// the live tmpfs root while keeping rw policy mounts writable.
+		bargs = append(bargs, "--remount-ro", "/")
+	}
 
 	bargs = append(bargs, "--chdir", appHome, "--", texecBin, "--wait", "3", tomoyo.AppDomain(app), "--")
 	bargs = append(bargs, cmdArgs...)
