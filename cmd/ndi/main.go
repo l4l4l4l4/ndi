@@ -672,49 +672,6 @@ func hasDconfTalk(talk []string) bool {
 	return false
 }
 
-func extractPortalURI(cmdArgs []string) string {
-	for _, a := range cmdArgs[1:] {
-		if strings.HasPrefix(a, "-") {
-			continue
-		}
-		if strings.Contains(a, "://") || strings.HasPrefix(a, "mailto:") {
-			return a
-		}
-	}
-	return ""
-}
-
-// extractPortalTarget returns a URI or a single existing local file path when a
-// wrapped GUI app is invoked cleanly from another ndi sandbox (no CLI flags),
-// so ndi can delegate to the host xdg-desktop-portal instead of spawning the
-// GUI app inside the caller's sandbox.
-func extractPortalTarget(cmdArgs []string) string {
-	if uri := extractPortalURI(cmdArgs); uri != "" {
-		return uri
-	}
-	var fileArg string
-	for _, a := range cmdArgs[1:] {
-		if strings.HasPrefix(a, "-") {
-			return ""
-		}
-		if fileArg != "" {
-			return ""
-		}
-		fileArg = a
-	}
-	if fileArg == "" {
-		return ""
-	}
-	abs, err := filepath.Abs(fileArg)
-	if err != nil {
-		return ""
-	}
-	if st, err := os.Stat(abs); err == nil && st.Mode().IsRegular() {
-		return abs
-	}
-	return ""
-}
-
 func appSharesHostTmp(pol config.Policy) bool {
 	for _, p := range pol.RW {
 		if filepath.Clean(p) == "/tmp" {
@@ -745,6 +702,7 @@ func cmdApp(cfg envCfg, args []string) int {
 	if len(cmdArgs) == 0 {
 		cmdArgs = []string{app}
 	}
+	cmdArgs, desktopTargets := takeDesktopTargets(cmdArgs)
 	// If already inside an ndi sandbox:
 	// - Cross-app URI or local-file launches (e.g. ayugram -> chromium, or
 	//   project -> pcbnew/kicad board.kicad_pcb) delegate to the host's
@@ -753,17 +711,9 @@ func cmdApp(cfg envCfg, args []string) int {
 	// - Same-app launches (or CLI flag invocations like --headless) exec directly.
 	if scope := os.Getenv("NDI_SCOPE"); scope != "" {
 		env := stripWrapperPath(os.Environ())
-		if scope != "app:"+app && os.Getenv("DBUS_SESSION_BUS_ADDRESS") != "" {
+		if scope != "app:"+app {
 			if target := extractPortalTarget(cmdArgs); target != "" {
-				if xdgOpen, err := lookPathInEnv("xdg-open", env); err == nil {
-					cmd := exec.Command(xdgOpen, target)
-					cmd.Env = setEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL", "1")
-					cmd.Stdout = os.Stdout
-					cmd.Stderr = os.Stderr
-					if err := cmd.Run(); err == nil {
-						return 0
-					}
-				}
+				return cmdOpen([]string{"--", target})
 			}
 		}
 		bin := cmdArgs[0]
@@ -832,15 +782,21 @@ func cmdApp(cfg envCfg, args []string) int {
 	docAvailable := false
 	if st, err := os.Stat(docHostDir); err == nil && st.IsDir() {
 		docAvailable = true
+	} else {
+		docMountRoot = ""
 	}
 
 	// Filtered interactive D-Bus proxy (prompts via ndi-daemon on undecided names).
 	autoOwn := loadAutoDBusOwn(app)
 	dbusSock := ""
 	hostBus := filepath.Join(rt, "bus")
+	directRO, directRW := collectDirectSandboxPaths(pol, cfg.home, appHome, runUser, ownBwrap)
+	if err := prepareDesktopTargets(cfg, app, desktopTargets, hostBus, docMountRoot, directRO, directRW, ownBwrap); err != nil {
+		notifyError(fmt.Sprintf("ndi: open in %s: %v", app, err))
+		return 1
+	}
 	if _, err := os.Stat(hostBus); err == nil {
 		outSock := filepath.Join(tmpWork, "bus")
-		directRO, directRW := collectDirectSandboxPaths(pol, cfg.home, appHome, runUser, ownBwrap)
 		fcCfg := dbusproxy.FileChooserConfig{
 			Kind:        "app",
 			Name:        app,
@@ -908,6 +864,7 @@ func cmdApp(cfg envCfg, args []string) int {
 		env = setEnv(env, "HOME", appHome)
 		env = setEnv(env, "XDG_RUNTIME_DIR", appRT)
 		env = setEnv(env, "NDI_SCOPE", "app:"+app)
+		env = setEnv(env, "BROWSER", portalBrowser)
 		if useGPGProxy {
 			env = setEnv(env, "GNUPGHOME", appGnupg)
 		}
@@ -1142,6 +1099,7 @@ func cmdApp(cfg envCfg, args []string) int {
 	env = setEnv(env, "HOME", appHome)
 	env = setEnv(env, "XDG_RUNTIME_DIR", runUser)
 	env = setEnv(env, "NDI_SCOPE", "app:"+app)
+	env = setEnv(env, "BROWSER", portalBrowser)
 	env = unsetEnv(env, "XDG_CONFIG_HOME")
 	env = unsetEnv(env, "XDG_CACHE_HOME")
 	env = unsetEnv(env, "XDG_DATA_HOME")
@@ -1329,6 +1287,7 @@ func cmdProject(cfg envCfg, args []string) int {
 
 	env := stripWrapperPath(os.Environ())
 	env = setEnv(env, "NDI_SCOPE", "project:"+name)
+	env = setEnv(env, "BROWSER", portalBrowser)
 	env = setEnv(env, "NDI_PROJECT", name)
 	env = setEnv(env, "TMUX_TMPDIR", projTmp)
 	env = setEnv(env, "TMPDIR", projSubTmp)
@@ -2495,6 +2454,7 @@ func usage() {
 Usage:
   ndi app <name> [-- cmd ...]       Run a GUI app in bubblewrap + TOMOYO
   ndi project <name> [-- cmd ...]   Open a project terminal (or run cmd) under TOMOYO
+  ndi open <file|URL>              Open a file or URL through the desktop portal
   ndi pick                          Pick or create a project (bind to Win+Enter)
   ndi edit [policy-rel-path]        Edit or grant permissions in ~/.config/ndi (bind to Win+G)
   ndi grant --app <name> <ro|rw> <path>
@@ -2517,6 +2477,8 @@ func main() {
 		os.Exit(cmdApp(cfg, os.Args[2:]))
 	case "project":
 		os.Exit(cmdProject(cfg, os.Args[2:]))
+	case "open":
+		os.Exit(cmdOpen(os.Args[2:]))
 	case "pick":
 		os.Exit(cmdPick(cfg))
 	case "edit":

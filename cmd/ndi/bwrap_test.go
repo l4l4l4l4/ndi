@@ -105,10 +105,10 @@ func TestAppHelpers(t *testing.T) {
 	if hasDconfTalk([]string{"org.freedesktop.Notifications"}) {
 		t.Fatalf("unexpected dconf match")
 	}
-	if got := extractPortalURI([]string{"chromium", "--new-tab", "https://example.com"}); got != "https://example.com" {
+	if got := extractPortalTarget([]string{"chromium", "--new-tab", "https://example.com"}); got != "https://example.com" {
 		t.Fatalf("got %q, want https://example.com", got)
 	}
-	if got := extractPortalURI([]string{"chromium", "--version"}); got != "" {
+	if got := extractPortalTarget([]string{"chromium", "--version"}); got != "" {
 		t.Fatalf("expected empty URI, got %q", got)
 	}
 	tmpFile := filepath.Join(t.TempDir(), "board.kicad_pcb")

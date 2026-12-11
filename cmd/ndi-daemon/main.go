@@ -827,7 +827,7 @@ func (d *daemon) applyDecision(dec Decision) error {
 	case "file":
 		paths := tomoyo.FilePathArgs(ev.Operation, ev.Args)
 		if len(paths) == 0 {
-			pq.result <- false
+			pq.finish(false)
 			return errors.New("missing file path")
 		}
 		rw := !isReadOnlyOp(ev.Operation)
@@ -849,13 +849,13 @@ func (d *daemon) applyDecision(dec Decision) error {
 		switch dec.Action {
 		case "folder":
 			if dec.Value == "" {
-				pq.result <- false
+				pq.finish(false)
 				return errors.New("empty folder")
 			}
 			path = filepath.Clean(config.ExpandHome(dec.Value, d.home))
 		case "pattern":
 			if dec.Value == "" {
-				pq.result <- false
+				pq.finish(false)
 				return errors.New("empty pattern")
 			}
 			path = config.ExpandHome(dec.Value, d.home)
@@ -1213,6 +1213,23 @@ func (d *daemon) handler() http.Handler {
 		}
 		var allow bool
 		switch qr.Type {
+		case "file":
+			if qr.Kind != "app" || !config.ValidName(qr.Name) || qr.Operation != "read" || len(qr.Args) != 1 ||
+				!filepath.IsAbs(qr.Args[0]) || strings.ContainsAny(qr.Args[0], "\x00\r\n") {
+				http.Error(w, "invalid file query", http.StatusBadRequest)
+				return
+			}
+			pid, ok := peerPID(r)
+			if !ok {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			domain, err := d.getProcessDomain(pid)
+			if err != nil || domain != "<kernel>" {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			allow = d.decideInteractive(r.Context(), "app", qr.Name, "", "file", "read", []string{filepath.Clean(qr.Args[0])})
 		case "dbus":
 			if (qr.Kind != "app" && qr.Kind != "project") || !config.ValidName(qr.Name) ||
 				(qr.Operation != "talk" && qr.Operation != "own") ||

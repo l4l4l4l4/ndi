@@ -592,22 +592,16 @@ func (c *docPortalClient) roundTripLocked(serial uint32, raw []byte, fds []int) 
 		c.closeLocked()
 		return nil, err
 	}
-	for {
-		msg, err := c.reader.ReadMessage()
-		if err != nil {
-			c.closeLocked()
-			return nil, err
-		}
-		if (msg.Type == MsgMethodReturn || msg.Type == MsgError) && msg.ReplySerial == serial {
-			if msg.Type == MsgError {
-				errText, _ := msg.BodyFirstString()
-				msg.CloseFDs()
-				return nil, fmt.Errorf("dbus error %s: %s", msg.ErrorName, errText)
-			}
-			return msg, nil
-		}
-		msg.CloseFDs()
+	msg, err := c.reader.readMethodReply(serial)
+	if err != nil {
+		c.closeLocked()
+		return nil, err
 	}
+	if err := msg.methodError(); err != nil {
+		msg.CloseFDs()
+		return nil, err
+	}
+	return msg, nil
 }
 
 func buildDocumentsAddFull(serial uint32, flags uint32, appID string, perms []string) []byte {
@@ -672,6 +666,52 @@ func buildDocumentsAddNamedFull(serial uint32, name string, flags uint32, appID 
 	return assembleMessage(MsgMethodCall, 0, serial, fields, body)
 }
 
+// ExportReadOnlyDocument makes an authorized handle visible under the app's
+// document portal mount, without granting the app write access to the source.
+func ExportReadOnlyDocument(busPath string, file *os.File, appID, mountRoot string) (string, error) {
+	st, err := file.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !st.Mode().IsRegular() && !st.IsDir() {
+		return "", fmt.Errorf("cannot export %q: expected a regular file or directory", file.Name())
+	}
+	flags := docFlagReuseExisting
+	if st.IsDir() {
+		flags |= docFlagExportDir
+	}
+	fd, err := syscall.Open(fmt.Sprintf("/proc/self/fd/%d", file.Fd()), linuxOPath|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return "", err
+	}
+	defer syscall.Close(fd)
+	c := newDocPortalClient(busPath)
+	defer c.Close()
+	if err := c.ensureConnLocked(); err != nil {
+		return "", err
+	}
+	id, err := c.addOpenFileLocked(fd, flags, appID, []string{"read"})
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(mountRoot, id, filepath.Base(file.Name())), nil
+}
+
+func (c *docPortalClient) addOpenFileLocked(fd int, flags uint32, appID string, perms []string) (string, error) {
+	c.serial++
+	call := buildDocumentsAddFull(c.serial, flags, appID, perms)
+	reply, err := c.roundTripLocked(c.serial, call, []int{fd})
+	if err != nil {
+		return "", err
+	}
+	defer reply.CloseFDs()
+	ids, ok := reply.BodyStringArray()
+	if !ok || len(ids) == 0 || ids[0] == "" {
+		return "", errors.New("docportal: AddFull returned empty doc_id")
+	}
+	return ids[0], nil
+}
+
 // Export registers hostPath with xdg-document-portal for appID and returns the
 // exported path under mountRoot (e.g. /run/user/1000/doc/by-app/<appID>/<id>/<base>).
 func (c *docPortalClient) Export(hostPath, appID, mountRoot string, needWrite bool) (string, error) {
@@ -713,18 +753,10 @@ func (c *docPortalClient) Export(hostPath, appID, mountRoot string, needWrite bo
 		if needWrite || isDir || syscall.Access(hostPath, syscallAccessWritable) == nil {
 			perms = []string{"read", "write"}
 		}
-		c.serial++
-		call := buildDocumentsAddFull(c.serial, flags, appID, perms)
-		reply, err := c.roundTripLocked(c.serial, call, []int{fd})
+		docID, err = c.addOpenFileLocked(fd, flags, appID, perms)
 		if err != nil {
 			return "", err
 		}
-		ids, ok := reply.BodyStringArray()
-		reply.CloseFDs()
-		if !ok || len(ids) == 0 || ids[0] == "" {
-			return "", errors.New("docportal: AddFull returned empty doc_id")
-		}
-		docID = ids[0]
 	} else {
 		parentDir := filepath.Dir(hostPath)
 		parentFD, err := syscall.Open(parentDir, linuxOPath|syscall.O_CLOEXEC, 0)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -389,7 +390,10 @@ func extractDesktopCmd(execVal string) (string, []string) {
 	return toks[idx], toks
 }
 
+var desktopFileField = regexp.MustCompile(`(^|[ \t])(%[fFuU])($|[ \t])`)
+
 func rewriteDesktopExec(val, appName, ndiBin, pkgBin string, resolve func(string, string) string) string {
+	val = desktopFileField.ReplaceAllString(val, "${1}"+desktopTargetsStart+" ${2} "+desktopTargetsEnd+"${3}")
 	cmd, toks := extractDesktopCmd(val)
 	if cmd == "" {
 		return val

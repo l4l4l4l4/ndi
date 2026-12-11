@@ -40,7 +40,7 @@ func TestGenerateGuiWrappers(t *testing.T) {
 		t.Fatalf("missing wrapped desktop: %v", err)
 	}
 	s := string(gotDesktop)
-	if !strings.Contains(s, "Exec=/nix/store/ndi/bin/ndi app strawberry -- "+binPath+" %U") {
+	if !strings.Contains(s, "Exec=/nix/store/ndi/bin/ndi app strawberry -- "+binPath+" "+desktopTargetsStart+" %U "+desktopTargetsEnd) {
 		t.Fatalf("unexpected Exec line:\n%s", s)
 	}
 	if strings.Contains(s, "TryExec=") || strings.Contains(s, "DBusActivatable=") {
@@ -145,7 +145,7 @@ func TestGenerateGuiWrappersAppAliases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read desktop: %v", err)
 	}
-	if !strings.Contains(string(gotDesktop), "Exec=/nix/store/ndi/bin/ndi app kicad -- "+pcbBin+" %f") {
+	if !strings.Contains(string(gotDesktop), "Exec=/nix/store/ndi/bin/ndi app kicad -- "+pcbBin+" "+desktopTargetsStart+" %f "+desktopTargetsEnd) {
 		t.Fatalf("expected pcbnew desktop to share kicad sandbox:\n%s", string(gotDesktop))
 	}
 

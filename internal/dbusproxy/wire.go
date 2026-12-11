@@ -381,6 +381,27 @@ func (m *Message) BodyFirstString() (string, bool) {
 	return s, ok
 }
 
+func (r *ConnReader) readMethodReply(serial uint32) (*Message, error) {
+	for {
+		msg, err := r.ReadMessage()
+		if err != nil {
+			return nil, err
+		}
+		if msg.ReplySerial == serial && (msg.Type == MsgMethodReturn || msg.Type == MsgError) {
+			return msg, nil
+		}
+		msg.CloseFDs()
+	}
+}
+
+func (m *Message) methodError() error {
+	if m.Type != MsgError {
+		return nil
+	}
+	errText, _ := m.BodyFirstString()
+	return fmt.Errorf("dbus error %s: %s", m.ErrorName, errText)
+}
+
 // BodyThreeStrings decodes three leading 's' arguments (e.g. NameOwnerChanged).
 func (m *Message) BodyThreeStrings() (string, string, string, bool) {
 	if m.BodyStart > len(m.Raw) {

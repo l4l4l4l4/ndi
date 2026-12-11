@@ -85,6 +85,16 @@ let
       --out="$out"
   '';
 
+  xdgOpen = pkgs.writeShellScriptBin "xdg-open" ''
+    if [ -z "''${NDI_SCOPE:-}" ]; then
+      exec ${pkgs.xdg-utils}/bin/xdg-open "$@"
+    fi
+    case "''${1-}" in
+      --help|--manual|--version) exec ${pkgs.xdg-utils}/bin/xdg-open "$@" ;;
+    esac
+    exec ${ndiPackage}/bin/ndi open "$@"
+  '';
+
   renderPolicy = p:
     lib.concatStringsSep "\n" (
       lib.optional (p.gpu or false) "gpu"
@@ -590,6 +600,7 @@ in
     environment.systemPackages =
       [
         ndiPackage
+        (lib.hiPrio xdgOpen)
         pkgs.bubblewrap
         pkgs.fuzzel
         pkgs.foot

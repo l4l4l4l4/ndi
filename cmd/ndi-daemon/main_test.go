@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,43 @@ import (
 	"ndi/internal/gpgproxy"
 	"ndi/internal/tomoyo"
 )
+
+func TestDesktopFileQueryUsesAppPolicy(t *testing.T) {
+	d := &daemon{
+		uid: 1000,
+		defs: tomoyo.Defaults{App: config.Policy{
+			RO:   []string{"/home/test/Shared"},
+			Deny: []string{"/home/test/Private"},
+		}},
+		procDomain: func(pid uint32) (string, error) {
+			if pid == 1 {
+				return "<kernel>", nil
+			}
+			return "<kernel> /iso/project/test", nil
+		},
+	}
+	handler := d.handler()
+	for _, tc := range []struct {
+		pid  int32
+		path string
+		code int
+		body string
+	}{
+		{1, "/home/test/Shared/document.html", http.StatusOK, `{"allow":true}`},
+		{1, "/home/test/Private/document.html", http.StatusOK, `{"allow":false}`},
+		{2, "/home/test/Shared/document.html", http.StatusForbidden, "forbidden"},
+		{1, "relative.html", http.StatusBadRequest, "invalid file query"},
+	} {
+		body := `{"type":"file","kind":"app","name":"browser","operation":"read","args":["` + tc.path + `"]}`
+		req := httptest.NewRequest(http.MethodPost, "/query", strings.NewReader(body))
+		req = req.WithContext(context.WithValue(req.Context(), credKey{}, &syscall.Ucred{Uid: d.uid, Pid: tc.pid}))
+		resp := httptest.NewRecorder()
+		handler.ServeHTTP(resp, req)
+		if resp.Code != tc.code || strings.TrimSpace(resp.Body.String()) != tc.body {
+			t.Errorf("open file %q from pid %d got %d %q, want %d %q", tc.path, tc.pid, resp.Code, resp.Body, tc.code, tc.body)
+		}
+	}
+}
 
 func TestMatchSimple(t *testing.T) {
 	cases := []struct {
