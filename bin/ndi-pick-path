@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Floating Tab-completing folder & pattern picker for ndi prompts.
+# Floating readline folder & pattern picker for ndi prompts.
 # Inherits the user's foot theme (no hardcoded palette).
 #   ndi-pick-path [START]
 #   ndi-pick-path --new [START]
@@ -28,13 +28,27 @@ else
 fi
 
 if [[ -z $inside ]]; then
-  out=$(mktemp "${TMPDIR:-/tmp}/ndi-pick-path.XXXXXX") || exit 1
-  trap 'rm -f -- "$out"' EXIT
-  if [[ -n ${SWAYSOCK:-} ]] && command -v swaymsg >/dev/null 2>&1; then
-    swaymsg -q 'for_window [app_id="ndi-path-picker"] floating enable' >/dev/null 2>&1 || true
-    swaymsg -q 'for_window [app_id="ndi-path-picker"] move position center' >/dev/null 2>&1 || true
-  fi
+  tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/ndi-pick-path.XXXXXX") || exit 1
+  trap 'rm -rf -- "$tmpdir"' EXIT
+  out="$tmpdir/out"
+  rc="$tmpdir/inputrc"
+
+  cat >"$rc" <<'EOF'
+set bind-tty-special-chars off
+set keyseq-timeout 40
+set show-all-if-ambiguous on
+set show-all-if-unmodified on
+set colored-stats on
+set mark-directories on
+set completion-ignore-case on
+set page-completions off
+set bell-style none
+"\C-w": unix-filename-rubout
+"\C-u": unix-line-discard
+"\e": "\C-u\C-d"
+EOF
   if [[ $mode == text ]]; then
+    printf 'set disable-completion on\n' >>"$rc"
     size=76x5
     args=(--text "$initial")
   elif [[ $mode == new ]]; then
@@ -44,7 +58,8 @@ if [[ -z $inside ]]; then
     size=76x14
     args=("$initial")
   fi
-  "$foot" --app-id=ndi-path-picker --window-size-chars="$size" \
+
+  INPUTRC="$rc" "$foot" --app-id=ndi-path-picker --window-size-chars="$size" \
     -e "$self" --inside "$out" "${args[@]}" || true
   [[ -s $out ]] || exit 1
   cat -- "$out"
@@ -71,156 +86,57 @@ line=
 start_real=
 if [[ $mode == path || $mode == new ]]; then
   start=$initial
-  if [[ ! -d $start ]]; then
-    start=$HOME
-  fi
+  [[ -d $start ]] || start=$HOME
   cd -- "$start" || exit 1
   start_real=$(realpath -e -- "$start" 2>/dev/null || printf '%s' "$start")
   line=$(contract "$start")
-  if [[ $line != */ ]]; then
-    line+=/
-  fi
+  [[ $line == */ ]] || line+=/
 else
   line=$initial
 fi
 
-matches=()
-
-complete() {
-  local dir prefix parent listing target name path
-  if [[ $line == '~' ]]; then
-    parent='~/'; listing=$HOME; prefix=
-  elif [[ $line == */* ]]; then
-    dir=${line%/*}; prefix=${line##*/}
-    if [[ -z $dir ]]; then
-      dir=/
-    fi
-    parent="${line%/*}/"; listing=$(expand "$dir")
-  else
-    parent=; listing=.; prefix=$line
-  fi
-  target="${listing%/}/$prefix"
-  matches=()
-  while IFS= read -r path; do
-    if [[ ! -d $path ]]; then
-      continue
-    fi
-    name=${path##*/}
-    if [[ $prefix == .* || $name != .* ]]; then
-      matches+=("$name")
-    fi
-  done < <(compgen -d -- "$target" 2>/dev/null | LC_ALL=C sort)
-  if ((${#matches[@]} == 0)); then
-    printf '\a'
-    return
-  fi
-  local lcp=${matches[0]} m
-  for m in "${matches[@]:1}"; do
-    while [[ ${m:0:${#lcp}} != "$lcp" ]]; do
-      lcp=${lcp:0:${#lcp}-1}
-    done
-  done
-  if ((${#matches[@]} == 1)); then
-    line="$parent${matches[0]}/"
-    matches=()
-    return
-  fi
-  if ((${#lcp} > ${#prefix})); then
-    line="$parent$lcp"
-  fi
-}
-
-draw() {
-  local hint
-  if [[ $mode == text ]]; then
-    hint='Pattern (Enter accept · Esc cancel)'
-  elif [[ $mode == new ]]; then
-    hint='New project (Tab complete · Enter create · Esc cancel)'
-  else
-    hint='Folder (Tab complete · Enter pick · Esc cancel)'
-  fi
-  printf '\033[H\033[2J\033[2m%s\033[0m\n\033[1m❯\033[0m %s' "$hint" "$line"
-  if ((${#matches[@]} == 0)); then
-    return 0
-  fi
-  printf '\033[s\n'
-  local shown=0 m
-  for m in "${matches[@]}"; do
-    if ((shown >= 10)); then
-      printf '  …\n'
-      break
-    fi
-    printf '  %s/\n' "$m"
-    shown=$((shown + 1))
-  done
-  printf '\033[u'
-}
+if [[ $mode == text ]]; then
+  hint='Pattern (Enter accept · Esc cancel)'
+elif [[ $mode == new ]]; then
+  hint='New project (Tab complete · ^W segment · Enter create · Esc cancel)'
+else
+  hint='Folder (Tab complete · ^W segment · Enter pick · Esc cancel)'
+fi
 
 trap 'exit 1' INT TERM HUP
+err_msg=
 while :; do
-  draw
-  ch=
-  IFS= read -rsn1 ch || exit 1
-  case $ch in
-    '')
-      if [[ $mode == text ]]; then
-        if [[ -n $line ]]; then
-          printf '%s\n' "$line" >"$out"
-          exit 0
-        fi
-      elif [[ $mode == new ]]; then
-        if [[ -n $line ]]; then
-          cand=$(expand "$line")
-          if resolved=$(realpath -m -- "$cand" 2>/dev/null) \
-            && [[ -n $resolved && $resolved != / && $resolved != "$HOME" && $resolved != "$start_real" ]] \
-            && [[ ! -e $resolved || -d $resolved ]]; then
-            printf '%s\n' "$resolved" >"$out"
-            exit 0
-          fi
-        fi
-      else
-        cand=$(expand "${line:-.}")
-        if resolved=$(realpath -e -- "$cand" 2>/dev/null) && [[ -d $resolved && $resolved != / ]]; then
-          printf '%s\n' "$resolved" >"$out"
-          exit 0
-        fi
-      fi
-      printf '\a'
-      matches=()
-      ;;
-    $'\t')
-      if [[ $mode == path || $mode == new ]]; then
-        complete
-      fi
-      ;;
-    $'\x7f' | $'\b')
-      line=${line%?}
-      matches=()
-      ;;
-    $'\x15')
-      line=
-      matches=()
-      ;;
-    $'\x17')
-      line=${line%[[:space:]]}
-      line=${line%[^[:space:]]*}
-      matches=()
-      ;;
-    $'\x1b')
-      # Bare Esc cancels; escape sequences (e.g. arrow keys) are drained and ignored.
-      if ! read -rsn2 -t 0.03 _; then
-        exit 1
-      fi
-      matches=()
-      ;;
-    $'\x04')
-      exit 1
-      ;;
-    [[:cntrl:]])
-      ;;
-    *)
-      line+=$ch
-      matches=()
-      ;;
-  esac
+  printf '\033[H\033[2J\033[2m%s\033[0m\n' "$hint"
+  if [[ -n $err_msg ]]; then
+    printf '\033[31m%s\033[0m\n' "$err_msg"
+  fi
+  err_msg=
+
+  IFS= read -r -e -i "$line" -p $'\001\033[1m\002❯\001\033[0m\002 ' line || exit 1
+
+  if [[ $mode == text ]]; then
+    if [[ -n $line ]]; then
+      printf '%s\n' "$line" >"$out"
+      exit 0
+    fi
+    err_msg='Pattern cannot be empty'
+  elif [[ $mode == new ]]; then
+    cand=$(expand "$line")
+    if [[ -n $line ]] \
+      && resolved=$(realpath -m -- "$cand" 2>/dev/null) \
+      && [[ -n $resolved && $resolved != / && $resolved != "$HOME" && $resolved != "$start_real" ]] \
+      && [[ ! -e $resolved || -d $resolved ]]; then
+      printf '%s\n' "$resolved" >"$out"
+      exit 0
+    fi
+    err_msg='Enter a new or existing subfolder path'
+  else
+    cand=$(expand "${line:-.}")
+    if resolved=$(realpath -e -- "$cand" 2>/dev/null) && [[ -d $resolved && $resolved != / ]]; then
+      printf '%s\n' "$resolved" >"$out"
+      exit 0
+    fi
+    err_msg='Directory does not exist'
+  fi
+  printf '\a'
 done
