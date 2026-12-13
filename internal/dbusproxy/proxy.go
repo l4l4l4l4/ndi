@@ -45,6 +45,14 @@ type Config struct {
 	Decider        Decider
 	ResolveProgram bool // resolve peer executable basename via SO_PEERCRED (projects)
 	FileChooser    FileChooserConfig
+	// OpenURIRoots lists additional host mount roots (besides FileChooser's
+	// DirectRO/DirectRW/DocMountRoot) used to remap detached-namespace FDs in
+	// org.freedesktop.portal.OpenURI.{OpenFile,OpenDirectory} back to host FDs.
+	OpenURIRoots []string
+	// LiveMountRoot is the per-app livemount root (e.g. /run/ndi/mounts/<app>)
+	// whose active mounts in /proc/self/mountinfo are checked when remapping
+	// detached-namespace OpenURI FDs.
+	LiveMountRoot string
 }
 
 // Server listens on a Unix socket and proxies filtered D-Bus connections to HostBus.
@@ -519,6 +527,25 @@ func (sess *session) rewriteFileChooserSignal(msg *Message, req *fileChooserReq)
 	return rewritten
 }
 
+func (sess *session) remapOpenURIFD(msg *Message) {
+	fc := sess.srv.cfg.FileChooser
+	roots := make([]string, 0, len(fc.DirectRW)+len(fc.DirectRO)+len(sess.srv.cfg.OpenURIRoots)+3)
+	roots = append(roots, fc.DirectRW...)
+	roots = append(roots, fc.DirectRO...)
+	if fc.DocMountRoot != "" {
+		roots = append(roots, fc.DocMountRoot)
+	}
+	roots = append(roots, sess.srv.cfg.OpenURIRoots...)
+	roots = append(roots, "/nix/store", "/etc")
+
+	hostFD, ok := remapOpenURIFD(msg.FDs[0], roots, sess.srv.cfg.LiveMountRoot)
+	if !ok {
+		return
+	}
+	_ = syscall.Close(msg.FDs[0])
+	msg.FDs[0] = hostFD
+}
+
 func (sess *session) forwardNormal(msg *Message, kind callKind, target string) {
 	defer msg.CloseFDs()
 	var freq *fileChooserReq
@@ -526,6 +553,9 @@ func (sess *session) forwardNormal(msg *Message, kind callKind, target string) {
 		if freq = sess.prepareFileChooserCall(msg); freq != nil {
 			kind = callFileChooser
 		}
+	}
+	if kind == callNormal && isOpenURIFDCall(msg) {
+		sess.remapOpenURIFD(msg)
 	}
 	if msg.Type == MsgMethodCall && msg.Flags&FlagNoReplyExpected == 0 {
 		sess.recordPending(msg.Serial, pendingCall{kind: kind, target: target, fileReq: freq})

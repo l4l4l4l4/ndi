@@ -63,3 +63,16 @@ func TestAppOpenDoesNotFallBackToLaunchingBrowser(t *testing.T) {
 		t.Fatalf("cmdApp returned %d, want opening error without attempting exec", got)
 	}
 }
+
+func TestAppOpenDesktopTargetsWithFlagsDelegatesToPortal(t *testing.T) {
+	t.Setenv("NDI_SCOPE", "app:ayugram")
+	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
+	bin := filepath.Join(t.TempDir(), "missing-browser")
+	got := cmdApp(envCfg{}, []string{
+		"librewolf", "--", bin, "--name", "librewolf",
+		desktopTargetsStart, "https://example.com", desktopTargetsEnd,
+	})
+	if got != 1 {
+		t.Fatalf("cmdApp returned %d, want portal open error (1) without attempting exec (127)", got)
+	}
+}

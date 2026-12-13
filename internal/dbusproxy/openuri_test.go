@@ -2,9 +2,13 @@ package dbusproxy
 
 import (
 	"encoding/binary"
+	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -128,4 +132,253 @@ func TestOpenInPortal(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLiveMountHostRoots(t *testing.T) {
+	mountInfo := filepath.Join(t.TempDir(), "mountinfo")
+	content := strings.Join([]string{
+		`1443 45 0:100 / /run/ndi/mounts/ayugram rw,nosuid,nodev shared:1 - tmpfs tmpfs rw`,
+		`1472 1443 259:4 /music /run/ndi/mounts/ayugram/booba/My\040Music rw shared:2 - ext4 /dev/nvme1n1p1 rw`,
+		`1476 1443 254:0 /home/u/Downloads /run/ndi/mounts/ayugram/home/u/Downloads rw shared:3 - ext4 /dev/dm-0 rw`,
+		`1477 1443 254:0 /home/u/Downloads /run/ndi/mounts/ayugram/home/u/Downloads rw shared:3 - ext4 /dev/dm-0 rw`,
+		`1490 45 254:0 /home/u/Docs /run/ndi/mounts/other/home/u/Docs ro shared:4 - ext4 /dev/dm-0 rw`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(mountInfo, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got := liveMountHostRoots(mountInfo, "/run/ndi/mounts/ayugram")
+	want := []string{"/booba/My Music", "/home/u/Downloads"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("liveMountHostRoots = %q, want %q", got, want)
+	}
+}
+
+func openFDInBwrap(t *testing.T, bwrapArgs []string, openPath string) int {
+	t.Helper()
+	bwrapBin, err := exec.LookPath("bwrap")
+	if err != nil {
+		t.Skip("bwrap not available")
+	}
+	pyBin, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available")
+	}
+
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentSock := os.NewFile(uintptr(fds[0]), "parent-sock")
+	childSock := os.NewFile(uintptr(fds[1]), "child-sock")
+	defer parentSock.Close()
+
+	args := append([]string{"--ro-bind", "/", "/"}, bwrapArgs...)
+	script := `import os, socket, array, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+s = socket.fromfd(3, socket.AF_UNIX, socket.SOCK_STREAM)
+s.sendmsg([b"x"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))])
+os.close(fd)
+`
+	args = append(args, "--", pyBin, "-c", script, openPath)
+	cmd := exec.Command(bwrapBin, args...)
+	cmd.ExtraFiles = []*os.File{childSock}
+	if err := cmd.Start(); err != nil {
+		childSock.Close()
+		t.Skipf("bwrap failed to start: %v", err)
+	}
+	childSock.Close()
+
+	buf := make([]byte, 16)
+	oob := make([]byte, syscall.CmsgSpace(4))
+	_, oobn, _, _, err := syscall.Recvmsg(int(parentSock.Fd()), buf, oob, 0)
+	waitErr := cmd.Wait()
+	if err != nil || waitErr != nil {
+		t.Skipf("bwrap fd handoff failed (recv=%v, wait=%v)", err, waitErr)
+	}
+	scms, err := syscall.ParseSocketControlMessage(oob[:oobn])
+	if err != nil || len(scms) == 0 {
+		t.Fatalf("parse SCM_RIGHTS: %v", err)
+	}
+	gotFDs, err := syscall.ParseUnixRights(&scms[0])
+	if err != nil || len(gotFDs) != 1 {
+		t.Fatalf("parse unix rights: %v (%v)", err, gotFDs)
+	}
+	return gotFDs[0]
+}
+
+func TestRemapOpenURIFDBwrap(t *testing.T) {
+	base := t.TempDir()
+	downloads := filepath.Join(base, "Downloads")
+	appHome := filepath.Join(base, "appHome")
+	subDir := filepath.Join(downloads, "AyuGram Desktop")
+	if err := os.MkdirAll(subDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(appHome, "Downloads"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	pcbHostPath := filepath.Join(subDir, "tpb (2).kicad_pcb")
+	if err := os.WriteFile(pcbHostPath, []byte("(kicad_pcb)\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	singleHostPath := filepath.Join(base, "single.html")
+	if err := os.WriteFile(singleHostPath, []byte("<html></html>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	singleMountDst := filepath.Join(appHome, "single.html")
+	if err := os.WriteFile(singleMountDst, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("BindMountedDirectoryFile", func(t *testing.T) {
+		inSandbox := filepath.Join(appHome, "Downloads", "AyuGram Desktop", "tpb (2).kicad_pcb")
+		clientFD := openFDInBwrap(t, []string{"--bind", downloads, filepath.Join(appHome, "Downloads")}, inSandbox)
+		defer syscall.Close(clientFD)
+
+		raw, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", clientFD))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if raw == pcbHostPath {
+			t.Skip("kernel exposed full host path across bwrap bind mount")
+		}
+		hostFD, ok := remapOpenURIFD(clientFD, []string{appHome, downloads}, "")
+		if !ok {
+			t.Fatalf("remapOpenURIFD failed for raw=%q", raw)
+		}
+		defer syscall.Close(hostFD)
+		gotPath, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", hostFD))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotPath != pcbHostPath {
+			t.Fatalf("remapped /proc/self/fd path = %q, want %q", gotPath, pcbHostPath)
+		}
+	})
+
+	t.Run("SingleFileBindMount", func(t *testing.T) {
+		clientFD := openFDInBwrap(t, []string{"--ro-bind", singleHostPath, singleMountDst}, singleMountDst)
+		defer syscall.Close(clientFD)
+
+		hostFD, ok := remapOpenURIFD(clientFD, []string{appHome, singleHostPath}, "")
+		if !ok {
+			t.Fatalf("remapOpenURIFD failed for single-file bind mount")
+		}
+		defer syscall.Close(hostFD)
+		gotPath, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", hostFD))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotPath != singleHostPath {
+			t.Fatalf("remapped /proc/self/fd path = %q, want %q", gotPath, singleHostPath)
+		}
+	})
+
+	t.Run("ProxyForwardsRemappedHostFD", func(t *testing.T) {
+		inSandbox := filepath.Join(appHome, "Downloads", "AyuGram Desktop", "tpb (2).kicad_pcb")
+		clientFD := openFDInBwrap(t, []string{"--bind", downloads, filepath.Join(appHome, "Downloads")}, inSandbox)
+		defer syscall.Close(clientFD)
+
+		hostSock := filepath.Join(base, "host-bus")
+		proxySock := filepath.Join(base, "proxy-bus")
+		hostLn, err := net.ListenUnix("unix", &net.UnixAddr{Name: hostSock, Net: "unix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hostLn.Close()
+		_ = hostLn.SetDeadline(time.Now().Add(5 * time.Second))
+
+		gotHostPath := make(chan string, 1)
+		go func() {
+			for {
+				conn, err := hostLn.AcceptUnix()
+				if err != nil {
+					return
+				}
+				go func(conn *net.UnixConn) {
+					defer conn.Close()
+					_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+					r, _, err := AcceptClientSASL(conn, "", true)
+					if err != nil {
+						return
+					}
+					defer r.CloseFDs()
+					const sender = ":1.42"
+					const client = ":1.99"
+					for {
+						msg, err := r.ReadMessage()
+						if err != nil {
+							return
+						}
+						switch msg.Member {
+						case "Hello":
+							msg.CloseFDs()
+							_ = WriteMessage(conn, buildStringReply(1, msg.Serial, "org.freedesktop.DBus", client, client), nil)
+						case "GetNameOwner":
+							msg.CloseFDs()
+							_ = WriteMessage(conn, buildStringReply(2, msg.Serial, "org.freedesktop.DBus", client, sender), nil)
+						case "AddMatch":
+							msg.CloseFDs()
+							fields := appendFieldUint32(nil, FieldReplySerial, msg.Serial)
+							_ = WriteMessage(conn, assembleMessage(MsgMethodReturn, 0, 3, fields, nil), nil)
+						case "OpenFile":
+							if len(msg.FDs) == 1 {
+								p, _ := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", msg.FDs[0]))
+								gotHostPath <- p
+							}
+							msg.CloseFDs()
+							fields := appendFieldUint32(nil, FieldReplySerial, msg.Serial)
+							fields = appendFieldString(fields, FieldSender, 's', sender)
+							fields = appendFieldSignature(fields, FieldSignature, "o")
+							_ = WriteMessage(conn, assembleMessage(MsgMethodReturn, 0, 4, fields, appendStringLE(nil, portalDesktopPath+"/request/1_99/open")), nil)
+
+							sigFields := appendFieldString(nil, FieldSender, 's', sender)
+							sigFields = appendFieldString(sigFields, FieldPath, 'o', portalDesktopPath+"/request/1_99/open")
+							sigFields = appendFieldString(sigFields, FieldInterface, 's', portalRequestIf)
+							sigFields = appendFieldString(sigFields, FieldMember, 's', "Response")
+							sigFields = appendFieldSignature(sigFields, FieldSignature, "ua{sv}")
+							body := binary.LittleEndian.AppendUint32(nil, 0)
+							body = binary.LittleEndian.AppendUint32(body, 0)
+							_ = WriteMessage(conn, assembleMessage(MsgSignal, 0, 5, sigFields, body), nil)
+							return
+						default:
+							msg.CloseFDs()
+						}
+					}
+				}(conn)
+			}
+		}()
+
+		dec := newFakeDecider()
+		dec.talk[portalDesktopDest] = true
+		srv, err := Start(Config{
+			HostBus:    hostSock,
+			ListenPath: proxySock,
+			Decider:    dec,
+			FileChooser: FileChooserConfig{
+				Kind:     "app",
+				Name:     "ayugram",
+				DirectRW: []string{appHome, downloads},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+
+		file := os.NewFile(uintptr(clientFD), inSandbox)
+		// OpenInPortal does not close file; avoid double-closing clientFD.
+		err = OpenInPortal(proxySock, "", file, "")
+		if err != nil {
+			t.Fatalf("OpenInPortal through proxy: %v", err)
+		}
+		select {
+		case got := <-gotHostPath:
+			if got != pcbHostPath {
+				t.Fatalf("host bus received FD path %q, want %q", got, pcbHostPath)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("host bus did not receive OpenFile call")
+		}
+	})
 }

@@ -280,7 +280,7 @@ func loadAutoDBusOwn(app string) []string {
 	return out
 }
 
-func startDBusProxy(hostBus, outSock string, cfg envCfg, kind, name string, autoOwn []string, fallback config.Policy, fc dbusproxy.FileChooserConfig) (*dbusproxy.Server, error) {
+func startDBusProxy(hostBus, outSock string, cfg envCfg, kind, name string, autoOwn []string, fallback config.Policy, fc dbusproxy.FileChooserConfig, openURIRoots []string, liveMountRoot string) (*dbusproxy.Server, error) {
 	dec := dbusproxy.NewDaemonDecider(cfg.socket, kind, name, autoOwn, fallback)
 	return dbusproxy.Start(dbusproxy.Config{
 		HostBus:        hostBus,
@@ -288,6 +288,8 @@ func startDBusProxy(hostBus, outSock string, cfg envCfg, kind, name string, auto
 		Decider:        dec,
 		ResolveProgram: kind == "project",
 		FileChooser:    fc,
+		OpenURIRoots:   openURIRoots,
+		LiveMountRoot:  liveMountRoot,
 	})
 }
 
@@ -713,6 +715,14 @@ func cmdApp(cfg envCfg, args []string) int {
 	if scope := os.Getenv("NDI_SCOPE"); scope != "" {
 		env := stripWrapperPath(os.Environ())
 		if scope != "app:"+app {
+			if len(desktopTargets) > 0 {
+				for _, target := range desktopTargets {
+					if rc := cmdOpen([]string{"--", target}); rc != 0 {
+						return rc
+					}
+				}
+				return 0
+			}
 			if target := extractPortalTarget(cmdArgs); target != "" {
 				return cmdOpen([]string{"--", target})
 			}
@@ -809,7 +819,15 @@ func cmdApp(cfg envCfg, args []string) int {
 			fcCfg.DocAppID = docAppID
 			fcCfg.DocMountRoot = docMountRoot
 		}
-		psrv, err := startDBusProxy(hostBus, outSock, cfg, "app", app, autoOwn, pol, fcCfg)
+		var openURIRoots []string
+		liveMountRoot := ""
+		if !ownBwrap {
+			liveMountRoot = livemount.AppRoot(cfg.liveMountsDir, app)
+			if !appSharesHostTmp(pol) {
+				openURIRoots = append(openURIRoots, filepath.Join("/tmp/ndi", "app-"+app))
+			}
+		}
+		psrv, err := startDBusProxy(hostBus, outSock, cfg, "app", app, autoOwn, pol, fcCfg, openURIRoots, liveMountRoot)
 		if err == nil {
 			dbusSock = outSock
 			cleanups = append(cleanups, func() {
@@ -1360,7 +1378,7 @@ doneFlags:
 			Kind:        "project",
 			Name:        name,
 			ContextFile: filepath.Join(hostRT, "ndi-picker-ctx"),
-		}); err == nil {
+		}, nil, ""); err == nil {
 			env = setEnv(env, "DBUS_SESSION_BUS_ADDRESS", "unix:path="+outSock)
 			env = setEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL", "1")
 			proxyClean = func() {

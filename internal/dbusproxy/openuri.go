@@ -1,11 +1,15 @@
 package dbusproxy
 
 import (
+	"bufio"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -127,4 +131,176 @@ func buildOpenPortalCall(serial uint32, uri string, hasFile bool, activationToke
 	body = appendPad(body, 8)
 	body = append(body, options...)
 	return assembleMessage(MsgMethodCall, 0, serial, fields, body)
+}
+
+func isOpenURIFDCall(msg *Message) bool {
+	if msg.Type != MsgMethodCall || msg.Interface != portalOpenURIIf || len(msg.FDs) != 1 {
+		return false
+	}
+	return msg.Member == "OpenFile" || msg.Member == "OpenDirectory"
+}
+
+// unescapeMountInfoPath decodes Linux /proc/self/mountinfo octal escapes
+// (such as \040 for space, \011 for tab, \012 for newline, \134 for backslash).
+func unescapeMountInfoPath(s string) string {
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) {
+			if v, err := strconv.ParseUint(s[i+1:i+4], 8, 8); err == nil {
+				out.WriteByte(byte(v))
+				i += 3
+				continue
+			}
+		}
+		out.WriteByte(s[i])
+	}
+	return out.String()
+}
+
+// liveMountHostRoots reads /proc/self/mountinfo and returns the canonical host
+// paths currently bind-mounted inside liveMountRoot (e.g. /run/ndi/mounts/<app>).
+func liveMountHostRoots(mountInfoPath, liveMountRoot string) []string {
+	root := filepath.Clean(liveMountRoot)
+	if root == "" || root == "/" || !filepath.IsAbs(root) {
+		return nil
+	}
+	prefix := root + "/"
+	f, err := os.Open(mountInfoPath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	var out []string
+	seen := make(map[string]struct{})
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 5 {
+			continue
+		}
+		mp := unescapeMountInfoPath(fields[4])
+		if !strings.HasPrefix(mp, prefix) {
+			continue
+		}
+		hostPath := filepath.Clean("/" + strings.TrimPrefix(mp, prefix))
+		if hostPath == "/" {
+			continue
+		}
+		if _, dup := seen[hostPath]; dup {
+			continue
+		}
+		seen[hostPath] = struct{}{}
+		out = append(out, hostPath)
+	}
+	return out
+}
+
+func sameInodePath(path string, want syscall.Stat_t) bool {
+	var st syscall.Stat_t
+	if err := syscall.Stat(path, &st); err != nil {
+		return false
+	}
+	return st.Dev == want.Dev && st.Ino == want.Ino
+}
+
+func openFlagsForClientFD(clientFD int, isDir bool) int {
+	flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(clientFD), syscall.F_GETFL, 0)
+	if errno != 0 {
+		if isDir {
+			return syscall.O_RDONLY | syscall.O_DIRECTORY | syscall.O_CLOEXEC | syscall.O_NONBLOCK
+		}
+		return syscall.O_RDONLY | syscall.O_CLOEXEC | syscall.O_NONBLOCK
+	}
+	if flags&linuxOPath != 0 {
+		return linuxOPath | syscall.O_CLOEXEC
+	}
+	openFlags := int(flags&syscall.O_ACCMODE) | syscall.O_CLOEXEC | syscall.O_NONBLOCK
+	if isDir {
+		openFlags |= syscall.O_DIRECTORY
+	}
+	return openFlags
+}
+
+// remapOpenURIFD re-opens a file descriptor received from a bubblewrap mount
+// namespace in the host mount namespace so host xdg-desktop-portal resolves
+// /proc/self/fd/<fd> to its real host path instead of a bind-mount-relative
+// path (such as "/file.kicad_pcb" or "/"). The remapped FD is verified via
+// fstat(Dev, Ino) to refer to the exact same kernel inode as clientFD.
+func remapOpenURIFD(clientFD int, roots []string, liveMountRoot string) (int, bool) {
+	var clientSt syscall.Stat_t
+	if err := syscall.Fstat(clientFD, &clientSt); err != nil {
+		return -1, false
+	}
+	ft := clientSt.Mode & syscall.S_IFMT
+	if ft != syscall.S_IFREG && ft != syscall.S_IFDIR {
+		return -1, false
+	}
+	isDir := ft == syscall.S_IFDIR
+
+	rawPath, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", clientFD))
+	if err != nil || rawPath == "" || !strings.HasPrefix(rawPath, "/") || strings.HasSuffix(rawPath, " (deleted)") {
+		return -1, false
+	}
+	// Already resolved in the host mount namespace (e.g. non-bwrap project caller).
+	if sameInodePath(rawPath, clientSt) {
+		return -1, false
+	}
+
+	openFlags := openFlagsForClientFD(clientFD, isDir)
+	seen := make(map[string]struct{}, len(roots)+8)
+	tryRoot := func(root string) (int, bool) {
+		root = filepath.Clean(root)
+		if !filepath.IsAbs(root) || root == "/" {
+			return -1, false
+		}
+		if _, dup := seen[root]; dup {
+			return -1, false
+		}
+		seen[root] = struct{}{}
+
+		candidate := filepath.Join(root, rawPath)
+		if !pathWithin(candidate, root) || !sameInodePath(candidate, clientSt) {
+			return -1, false
+		}
+		hostFD, err := syscall.Open(candidate, openFlags, 0)
+		if err != nil {
+			return -1, false
+		}
+		var hostSt syscall.Stat_t
+		if err := syscall.Fstat(hostFD, &hostSt); err != nil || hostSt.Dev != clientSt.Dev || hostSt.Ino != clientSt.Ino {
+			_ = syscall.Close(hostFD)
+			return -1, false
+		}
+		return hostFD, true
+	}
+
+	tryWithReal := func(root string) (int, bool) {
+		if fd, ok := tryRoot(root); ok {
+			return fd, true
+		}
+		if realRoot, err := filepath.EvalSymlinks(root); err == nil && realRoot != root {
+			return tryRoot(realRoot)
+		}
+		return -1, false
+	}
+
+	for _, root := range roots {
+		if fd, ok := tryWithReal(root); ok {
+			return fd, true
+		}
+	}
+	if liveMountRoot != "" {
+		for _, root := range liveMountHostRoots("/proc/self/mountinfo", liveMountRoot) {
+			if fd, ok := tryWithReal(root); ok {
+				return fd, true
+			}
+		}
+	}
+	return -1, false
 }
