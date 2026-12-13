@@ -265,3 +265,66 @@ func TestAppendPolicyBindsFilteredLiveRoot(t *testing.T) {
 		t.Fatalf("unexpected filtered bwrap binds:\ngot:  %v\nwant: %v", got, want)
 	}
 }
+
+func TestAcquireAppTmpLifecycle(t *testing.T) {
+	tmp := t.TempDir()
+	appTmp := filepath.Join(tmp, "app-strawberry")
+	if err := os.MkdirAll(filepath.Join(appTmp, "ro-dir"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	staleLock := filepath.Join(appTmp, "kdsingleapp-boobay-strawberry.lock")
+	if err := os.WriteFile(staleLock, []byte("3\n.strawberry-wrapped\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	roFile := filepath.Join(appTmp, "ro-dir", "nested")
+	if err := os.WriteFile(roFile, []byte("x"), 0400); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(appTmp, "ro-dir"), 0500); err != nil {
+		t.Fatal(err)
+	}
+
+	// First instance with no active holder must wipe stale lockfiles/dirs.
+	release1, err := acquireAppTmp(appTmp)
+	if err != nil {
+		t.Fatalf("acquireAppTmp first: %v", err)
+	}
+	entries, err := os.ReadDir(appTmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected stale appTmp entries to be wiped, found %d", len(entries))
+	}
+
+	// Primary instance creates its live single-instance lockfile.
+	liveLock := filepath.Join(appTmp, "kdsingleapp-boobay-strawberry.lock")
+	if err := os.WriteFile(liveLock, []byte("3\n.strawberry-wrapped\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Concurrent secondary instance must preserve live files while primary runs.
+	release2, err := acquireAppTmp(appTmp)
+	if err != nil {
+		t.Fatalf("acquireAppTmp second: %v", err)
+	}
+	if _, err := os.Stat(liveLock); err != nil {
+		t.Fatalf("expected live lockfile to be preserved for secondary instance: %v", err)
+	}
+
+	// Secondary instance exiting must NOT wipe primary's live files.
+	release2()
+	if _, err := os.Stat(liveLock); err != nil {
+		t.Fatalf("expected live lockfile to survive secondary exit: %v", err)
+	}
+
+	// Last instance exiting must clean appTmp.
+	release1()
+	entries, err = os.ReadDir(appTmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected appTmp to be cleaned on last exit, found %d entries", len(entries))
+	}
+}

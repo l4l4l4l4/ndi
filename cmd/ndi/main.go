@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -684,6 +685,81 @@ func appSharesHostTmp(pol config.Policy) bool {
 	return false
 }
 
+func flockRetry(fd int, how int) error {
+	for {
+		err := syscall.Flock(fd, how)
+		if !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+	}
+}
+
+func clearDirContents(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		p := filepath.Join(dir, e.Name())
+		if err := os.RemoveAll(p); err != nil {
+			_ = filepath.WalkDir(p, func(path string, d fs.DirEntry, werr error) error {
+				if werr == nil && d.IsDir() {
+					_ = os.Chmod(path, 0700)
+				}
+				return nil
+			})
+			_ = os.RemoveAll(p)
+		}
+	}
+}
+
+// acquireAppTmp prepares a private per-app /tmp directory guarded by a host
+// flock at appTmp+".lock" (outside the bind-mounted directory so the sandbox
+// cannot tamper with it). Because bwrap runs with --unshare-pid, crashed apps
+// leave behind lockfiles/sockets whose low PID (e.g. PID 3) collides with the
+// next launch's own PID. When no other instance holds the lock, stale entries
+// are wiped before downgrading to a shared lock; while another instance runs,
+// existing entries are preserved for single-instance IPC.
+func acquireAppTmp(appTmp string) (func(), error) {
+	if err := os.MkdirAll(filepath.Dir(appTmp), 0700); err != nil {
+		return nil, err
+	}
+	lockPath := appTmp + ".lock"
+	fd, err := syscall.Open(lockPath, syscall.O_CREAT|syscall.O_RDWR|syscall.O_CLOEXEC, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err := flockRetry(fd, syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
+		if err := os.MkdirAll(appTmp, 0700); err != nil {
+			_ = syscall.Close(fd)
+			return nil, err
+		}
+		clearDirContents(appTmp)
+		if err := flockRetry(fd, syscall.LOCK_SH); err != nil {
+			_ = syscall.Close(fd)
+			return nil, err
+		}
+	} else if errors.Is(err, syscall.EWOULDBLOCK) {
+		if err := flockRetry(fd, syscall.LOCK_SH); err != nil {
+			_ = syscall.Close(fd)
+			return nil, err
+		}
+		if err := os.MkdirAll(appTmp, 0700); err != nil {
+			_ = syscall.Close(fd)
+			return nil, err
+		}
+	} else {
+		_ = syscall.Close(fd)
+		return nil, err
+	}
+	return func() {
+		if err := flockRetry(fd, syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
+			clearDirContents(appTmp)
+		}
+		_ = syscall.Close(fd)
+	}, nil
+}
+
 func cmdApp(cfg envCfg, args []string) int {
 	if len(args) < 1 {
 		fmt.Fprintln(os.Stderr, "usage: ndi app <name> [-- command [args...]]")
@@ -995,7 +1071,10 @@ func cmdApp(cfg envCfg, args []string) int {
 		}
 	} else {
 		appTmp := filepath.Join("/tmp/ndi", "app-"+app)
-		if err := os.MkdirAll(appTmp, 0700); err == nil {
+		if releaseAppTmp, err := acquireAppTmp(appTmp); err == nil {
+			cleanups = append(cleanups, releaseAppTmp)
+			bargs = append(bargs, "--bind", appTmp, "/tmp")
+		} else if err := os.MkdirAll(appTmp, 0700); err == nil {
 			bargs = append(bargs, "--bind", appTmp, "/tmp")
 		} else {
 			bargs = append(bargs, "--tmpfs", "/tmp", "--chmod", "1777", "/tmp")
