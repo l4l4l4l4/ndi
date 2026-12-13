@@ -44,17 +44,19 @@ type DaemonConfig struct {
 	GID          int
 	SelfBin      string
 	Tun2SocksBin string
-	UnshareBin   string
-	TmuxBin      string
-	Initial      []Proxy
+	UnshareBin    string
+	TmuxBin       string
+	Initial       []Proxy
+	HostLocalhost bool
 }
 
 // StatusResponse is returned by GET /status on netproxy.sock.
 type StatusResponse struct {
-	Project  string       `json:"project"`
-	NetnsPID int          `json:"netns_pid"`
-	Proxies  []ProxyInfo  `json:"proxies"`
-	Panes    []PaneStatus `json:"panes"`
+	Project       string       `json:"project"`
+	NetnsPID      int          `json:"netns_pid"`
+	HostLocalhost bool         `json:"host_localhost"`
+	Proxies       []ProxyInfo  `json:"proxies"`
+	Panes         []PaneStatus `json:"panes"`
 }
 
 // ProxyInfo is the credential-safe summary of a configured proxy.
@@ -67,6 +69,10 @@ type ProxyInfo struct {
 
 type mutateRequest struct {
 	Proxies []string `json:"proxies"`
+}
+
+type hostLocalhostRequest struct {
+	Enabled bool `json:"enabled"`
 }
 
 // SocketPath returns the control Unix socket path for a project's netproxy daemon.
@@ -103,8 +109,9 @@ func NSEnterSocketPath(projTmp string) string {
 // RunNetnsInit runs inside the rootless userns+netns+mntns (launched via unshare).
 // It creates tun0, brings up lo & tun0 + default route, masks systemd-resolved's
 // varlink socket, binds local stub DNS (127.0.0.53:53) relaying over dnsSockPath,
-// sends (tun0, userns, netns, mntns) FDs over tunSockPath, and blocks until terminated.
-func RunNetnsInit(projTmp, tunSockPath, dnsSockPath string) error {
+// optionally mirrors host loopback TCP ports over hostFwdSockPath, sends
+// (tun0, userns, netns, mntns) FDs over tunSockPath, and blocks until terminated.
+func RunNetnsInit(projTmp, tunSockPath, dnsSockPath, hostFwdSockPath string) error {
 	tunFD, err := createTunDevice("tun0")
 	if err != nil {
 		return fmt.Errorf("create tun0: %w", err)
@@ -160,6 +167,16 @@ func RunNetnsInit(projTmp, tunSockPath, dnsSockPath string) error {
 			_ = c.Close()
 		}
 	}()
+
+	// Start host loopback port forwarder if configured. Do an initial sync
+	// before handing off FDs so host services are immediately reachable.
+	if hostFwdSockPath != "" {
+		fwd := NewNetnsHostForwarder(hostFwdSockPath)
+		fwd.SyncOnce()
+		fwdStop := make(chan struct{})
+		go fwd.Run(fwdStop)
+		defer close(fwdStop)
+	}
 
 	// Open our own namespace FDs so the host daemon can hand them to sibling
 	// processes (e.g. systemd-run scopes) via SCM_RIGHTS without hitting Yama ptrace_scope.
@@ -443,6 +460,28 @@ func RunDaemon(cfg DaemonConfig) error {
 	}
 	defer socksSrv.Close()
 
+	var socksPort uint16
+	if _, ps, err := net.SplitHostPort(socksSrv.Addr()); err == nil {
+		if v, err := strconv.Atoi(ps); err == nil && v > 0 && v <= 65535 {
+			socksPort = uint16(v)
+		}
+	}
+
+	// 2b. Start host loopback port forwarder Unix listener (active when host-localhost is enabled)
+	hostFwd := NewHostForwarder(cfg.HostLocalhost, socksPort)
+	hostFwdSock := filepath.Join(cfg.ProjTmp, "hostfwd.sock")
+	_ = os.Remove(hostFwdSock)
+	hostFwdLn, err := net.Listen("unix", hostFwdSock)
+	if err != nil {
+		return fmt.Errorf("listen hostfwd.sock: %w", err)
+	}
+	_ = os.Chmod(hostFwdSock, 0600)
+	defer func() {
+		_ = hostFwdLn.Close()
+		_ = os.Remove(hostFwdSock)
+	}()
+	go hostFwd.ServeUnix(hostFwdLn)
+
 	// 3. Spawn rootless userns+netns holder to create tun0 and hand back its FD
 	tunSock := filepath.Join(cfg.ProjTmp, "tun-handoff.sock")
 	_ = os.Remove(tunSock)
@@ -465,6 +504,7 @@ func RunDaemon(cfg DaemonConfig) error {
 		"--proj-tmp", cfg.ProjTmp,
 		"--tun-sock", tunSock,
 		"--dns-sock", dnsSock,
+		"--hostfwd-sock", hostFwdSock,
 	)
 	netnsCmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
 	var netnsStderr bytes.Buffer
@@ -589,10 +629,11 @@ func RunDaemon(cfg DaemonConfig) error {
 			})
 		}
 		resp := StatusResponse{
-			Project:  cfg.Project,
-			NetnsPID: nsPID,
-			Proxies:  infos,
-			Panes:    tracker.Snapshot(),
+			Project:       cfg.Project,
+			NetnsPID:      nsPID,
+			HostLocalhost: hostFwd.Enabled(),
+			Proxies:       infos,
+			Panes:         tracker.Snapshot(),
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
@@ -633,6 +674,15 @@ func RunDaemon(cfg DaemonConfig) error {
 	mux.HandleFunc("/clear", func(w http.ResponseWriter, r *http.Request) {
 		pool.Set(nil)
 		tracker.SyncSessionDefault("")
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/host-localhost", func(w http.ResponseWriter, r *http.Request) {
+		var req hostLocalhostRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		hostFwd.SetEnabled(req.Enabled)
 		w.WriteHeader(http.StatusOK)
 	})
 
@@ -762,6 +812,21 @@ func CtlAdd(projTmp string, proxies []string) error {
 // CtlClear empties the live proxy list on a running project netproxy daemon.
 func CtlClear(projTmp string) error {
 	return ctlMutate(projTmp, "/clear", nil)
+}
+
+// CtlSetHostLocalhost toggles host loopback forwarding on a running project netproxy daemon.
+func CtlSetHostLocalhost(projTmp string, enabled bool) error {
+	body, _ := json.Marshal(hostLocalhostRequest{Enabled: enabled})
+	resp, err := ctlHTTPClient(SocketPath(projTmp)).Post("http://netproxy/host-localhost", "application/json", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("%s", strings.TrimSpace(string(b)))
+	}
+	return nil
 }
 
 func ctlMutate(projTmp, path string, proxies []string) error {

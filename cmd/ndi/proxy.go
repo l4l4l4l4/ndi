@@ -13,7 +13,7 @@ import (
 	"ndi/internal/netproxy"
 )
 
-func ensureProjectNetproxy(cfg envCfg, name, projTmp string, proxies []netproxy.Proxy, pushLive bool) (int, error) {
+func ensureProjectNetproxy(cfg envCfg, name, projTmp string, proxies []netproxy.Proxy, hostLocalhost, pushLive bool) (int, error) {
 	ctlSock := netproxy.SocketPath(projTmp)
 	if unixSocketAlive(ctlSock) {
 		if nsPID := netproxy.ReadNetnsPID(projTmp); nsPID > 0 {
@@ -24,6 +24,7 @@ func ensureProjectNetproxy(cfg envCfg, name, projTmp string, proxies []netproxy.
 				}
 				_ = netproxy.CtlSet(projTmp, raws)
 			}
+			_ = netproxy.CtlSetHostLocalhost(projTmp, hostLocalhost)
 			return nsPID, nil
 		}
 	}
@@ -38,6 +39,9 @@ func ensureProjectNetproxy(cfg envCfg, name, projTmp string, proxies []netproxy.
 		"--project", name,
 		"--proj-tmp", projTmp,
 		"--tmux-sock", tmuxSock,
+	}
+	if hostLocalhost {
+		args = append(args, "--host-localhost")
 	}
 	for _, p := range proxies {
 		args = append(args, "--proxy", p.Raw)
@@ -145,6 +149,7 @@ func cmdNetnsEnter(args []string) int {
 func cmdNetproxyDaemon(cfg envCfg, args []string) int {
 	var project, projTmp, tmuxSock string
 	var proxySpecs []string
+	var hostLocalhost bool
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--project":
@@ -167,10 +172,12 @@ func cmdNetproxyDaemon(cfg envCfg, args []string) int {
 				i++
 				proxySpecs = append(proxySpecs, args[i])
 			}
+		case "--host-localhost":
+			hostLocalhost = true
 		}
 	}
 	if project == "" || projTmp == "" {
-		fmt.Fprintln(os.Stderr, "usage: ndi netproxy-daemon --project <name> --proj-tmp <dir> [--tmux-sock <sock>] [--proxy <spec>...]")
+		fmt.Fprintln(os.Stderr, "usage: ndi netproxy-daemon --project <name> --proj-tmp <dir> [--tmux-sock <sock>] [--host-localhost] [--proxy <spec>...]")
 		return 2
 	}
 	proxies, err := netproxy.ResolveProxies(proxySpecs, nil)
@@ -185,14 +192,15 @@ func cmdNetproxyDaemon(cfg envCfg, args []string) int {
 	}
 	tmuxBin, _ := exec.LookPath("tmux")
 	err = netproxy.RunDaemon(netproxy.DaemonConfig{
-		Project:  project,
-		ProjTmp:  projTmp,
-		TmuxSock: tmuxSock,
-		UID:      os.Getuid(),
-		GID:      os.Getgid(),
-		SelfBin:  selfBin,
-		TmuxBin:  tmuxBin,
-		Initial:  proxies,
+		Project:       project,
+		ProjTmp:       projTmp,
+		TmuxSock:      tmuxSock,
+		UID:           os.Getuid(),
+		GID:           os.Getgid(),
+		SelfBin:       selfBin,
+		TmuxBin:       tmuxBin,
+		Initial:       proxies,
+		HostLocalhost: hostLocalhost,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ndi netproxy-daemon: %v\n", err)
@@ -202,7 +210,7 @@ func cmdNetproxyDaemon(cfg envCfg, args []string) int {
 }
 
 func cmdNetnsInit(args []string) int {
-	var projTmp, tunSock, dnsSock string
+	var projTmp, tunSock, dnsSock, hostFwdSock string
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--proj-tmp":
@@ -220,13 +228,18 @@ func cmdNetnsInit(args []string) int {
 				i++
 				dnsSock = args[i]
 			}
+		case "--hostfwd-sock":
+			if i+1 < len(args) {
+				i++
+				hostFwdSock = args[i]
+			}
 		}
 	}
 	if projTmp == "" || tunSock == "" || dnsSock == "" {
-		fmt.Fprintln(os.Stderr, "usage: ndi netns-init --proj-tmp <dir> --tun-sock <path> --dns-sock <path>")
+		fmt.Fprintln(os.Stderr, "usage: ndi netns-init --proj-tmp <dir> --tun-sock <path> --dns-sock <path> [--hostfwd-sock <path>]")
 		return 2
 	}
-	if err := netproxy.RunNetnsInit(projTmp, tunSock, dnsSock); err != nil {
+	if err := netproxy.RunNetnsInit(projTmp, tunSock, dnsSock, hostFwdSock); err != nil {
 		fmt.Fprintf(os.Stderr, "ndi netns-init: %v\n", err)
 		return 1
 	}
@@ -239,6 +252,7 @@ func proxyUsage() {
   ndi proxy [--project <name>] set [--temp] [--file <path>] [proxy1 proxy2 ...]
   ndi proxy [--project <name>] add [--temp] [--file <path>] [proxy1 proxy2 ...]
   ndi proxy [--project <name>] clear [--temp]
+  ndi proxy [--project <name>] host-localhost [on|off] [--temp]
 
 Proxy formats:
   socks5://[user:pass@]host:port[#label]
@@ -288,6 +302,11 @@ func cmdProxy(cfg envCfg, args []string) int {
 				return 1
 			}
 			fmt.Printf("project: %s (netns active, pid %d)\n", st.Project, st.NetnsPID)
+			hlState := "disabled"
+			if st.HostLocalhost {
+				hlState = "enabled"
+			}
+			fmt.Printf("host-localhost: %s\n", hlState)
 			if len(st.Proxies) == 0 {
 				fmt.Println("proxies: (empty)")
 			} else {
@@ -319,6 +338,11 @@ func cmdProxy(cfg envCfg, args []string) int {
 			return 1
 		}
 		fmt.Printf("project: %s (netproxy not running)\n", project)
+		if pol.HostLocalhost {
+			fmt.Println("host-localhost: enabled (configured)")
+		} else {
+			fmt.Println("host-localhost: disabled")
+		}
 		if len(ps) == 0 {
 			fmt.Println("proxies: (none configured)")
 		} else {
@@ -416,6 +440,49 @@ func cmdProxy(cfg envCfg, args []string) int {
 			}
 		}
 		fmt.Printf("cleared proxies for project %s\n", project)
+		return 0
+
+	case "host-localhost":
+		tempOnly := false
+		var mode string
+		for _, a := range rest {
+			switch a {
+			case "--temp":
+				tempOnly = true
+			case "on", "true", "1", "enable":
+				mode = "on"
+			case "off", "false", "0", "disable":
+				mode = "off"
+			default:
+				fmt.Fprintf(os.Stderr, "ndi proxy host-localhost: unexpected argument %q (use on|off)\n", a)
+				return 2
+			}
+		}
+		if mode == "" {
+			mode = "on"
+		}
+		enabled := mode == "on"
+		if running {
+			if err := netproxy.CtlSetHostLocalhost(projTmp, enabled); err != nil {
+				fmt.Fprintf(os.Stderr, "ndi proxy host-localhost: %v\n", err)
+				return 1
+			}
+		}
+		if !tempOnly {
+			if err := config.SetHostLocalhostDirective(cfgFile, enabled); err != nil {
+				fmt.Fprintf(os.Stderr, "ndi proxy host-localhost: save %s: %v\n", cfgFile, err)
+				return 1
+			}
+		}
+		state := "disabled"
+		if enabled {
+			state = "enabled"
+		}
+		if running {
+			fmt.Printf("host-localhost %s live for project %s\n", state, project)
+		} else {
+			fmt.Printf("host-localhost %s in %s\n", state, cfgFile)
+		}
 		return 0
 
 	default:

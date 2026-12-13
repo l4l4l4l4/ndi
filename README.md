@@ -63,6 +63,7 @@ rw ~/Downloads
 internet
 proxy socks5://user:pass@1.2.3.4:1080#nl1
 proxy-list ~/proxies.txt
+host-localhost
 unix /run/user/1000/gnupg/S.gpg-agent.ssh
 gpg decrypt AABBCCDDEEFF00112233445566778899AABBCCDD
 gpg sign 11223344556677889900AABBCCDDEEFF11223344

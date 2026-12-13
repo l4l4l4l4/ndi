@@ -1205,12 +1205,16 @@ func ensureProjectConfig(cfg envCfg, name, rootOverride string) (string, string,
 
 func cmdProject(cfg envCfg, args []string) int {
 	gui := false
+	cliHostLocalhost := false
 	var cliProxies []string
 	var cliProxyLists []string
 	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
 		switch args[0] {
 		case "--gui":
 			gui = true
+			args = args[1:]
+		case "--host-localhost":
+			cliHostLocalhost = true
 			args = args[1:]
 		case "--proxy":
 			if len(args) < 2 {
@@ -1232,7 +1236,7 @@ func cmdProject(cfg envCfg, args []string) int {
 	}
 doneFlags:
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "usage: ndi project [--gui] [--proxy <spec>] [--proxy-list <file>] <name> [-- command [args...]]")
+		fmt.Fprintln(os.Stderr, "usage: ndi project [--gui] [--host-localhost] [--proxy <spec>] [--proxy-list <file>] <name> [-- command [args...]]")
 		return 2
 	}
 	rawName := args[0]
@@ -1300,16 +1304,20 @@ doneFlags:
 	_ = os.MkdirAll(filepath.Join(projState, "state"), 0700)
 	touchMRU(cfg, name)
 
+	hostLocalhost := pol.HostLocalhost || cliHostLocalhost
 	nsPID := 0
 	if len(proxies) > 0 {
 		pushLive := len(cliProxies) > 0 || len(cliProxyLists) > 0
-		nsPID, err = ensureProjectNetproxy(cfg, name, projTmp, proxies, pushLive)
+		nsPID, err = ensureProjectNetproxy(cfg, name, projTmp, proxies, hostLocalhost, pushLive)
 		if err != nil {
 			notifyError(fmt.Sprintf("ndi: project %s proxy setup failed: %v", name, err))
 			return 1
 		}
 	} else if existingNS := netproxy.ReadNetnsPID(projTmp); existingNS > 0 && unixSocketAlive(netproxy.SocketPath(projTmp)) {
 		nsPID = existingNS
+		if hostLocalhost {
+			_ = netproxy.CtlSetHostLocalhost(projTmp, true)
+		}
 	}
 
 	// Isolate XDG_RUNTIME_DIR per project so tools like nvim create their RPC

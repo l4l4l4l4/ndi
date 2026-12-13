@@ -40,6 +40,7 @@ type Policy struct {
 	Internet      bool
 	DenyInternet  bool
 	Localhost     bool
+	HostLocalhost bool
 	Audio         bool
 	GPU           bool
 	Camera        bool
@@ -129,6 +130,8 @@ func ParseFile(path, home string) (Policy, error) {
 			p.Internet = true
 		case "localhost":
 			p.Localhost = true
+		case "host-localhost":
+			p.HostLocalhost = true
 		case "audio":
 			p.Audio = true
 		case "gpu":
@@ -249,10 +252,11 @@ func appendUnique(dst []string, v string) []string {
 func Merge(base, extra Policy) Policy {
 	out := Policy{
 		Root:         base.Root,
-		Internet:     base.Internet || extra.Internet,
-		DenyInternet: base.DenyInternet || extra.DenyInternet,
-		Localhost:    base.Localhost || extra.Localhost,
-		Audio:        base.Audio || extra.Audio,
+		Internet:      base.Internet || extra.Internet,
+		DenyInternet:  base.DenyInternet || extra.DenyInternet,
+		Localhost:     base.Localhost || extra.Localhost,
+		HostLocalhost: base.HostLocalhost || extra.HostLocalhost,
+		Audio:         base.Audio || extra.Audio,
 		GPU:          base.GPU || extra.GPU,
 		Camera:       base.Camera || extra.Camera,
 	}
@@ -568,6 +572,36 @@ func ReplaceProxyDirectives(path, home string, proxies, proxyLists []string) err
 		if pl != "" {
 			kept = append(kept, "proxy-list "+ContractHome(pl, home))
 		}
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	content := strings.Join(kept, "\n")
+	if content != "" {
+		content += "\n"
+	}
+	return os.WriteFile(path, []byte(content), 0644)
+}
+
+// SetHostLocalhostDirective adds or removes the `host-localhost` line in a
+// policy file while preserving all other lines and comments.
+func SetHostLocalhostDirective(path string, enabled bool) error {
+	var kept []string
+	if data, err := os.ReadFile(path); err == nil {
+		sc := bufio.NewScanner(strings.NewReader(string(data)))
+		for sc.Scan() {
+			line := sc.Text()
+			fields := strings.Fields(strings.TrimSpace(line))
+			if len(fields) > 0 && fields[0] == "host-localhost" {
+				continue
+			}
+			kept = append(kept, line)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if enabled {
+		kept = append(kept, "host-localhost")
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err

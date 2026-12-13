@@ -664,7 +664,7 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 			addDom(dom, "network inet dgram bind/send 0.0.0.0-255.255.255.255 0-65535")
 			addDom(dom, "network inet stream bind/listen/connect ::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff 0-65535")
 			addDom(dom, "network inet dgram bind/send ::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff 0-65535")
-		} else if p.Localhost {
+		} else if p.Localhost || p.HostLocalhost {
 			addDom(dom, "network inet stream bind/listen/connect 127.0.0.1 0-65535")
 			addDom(dom, "network inet dgram bind/send 127.0.0.1 0-65535")
 			addDom(dom, "network inet stream bind/listen/connect ::1 0-65535")

@@ -102,6 +102,7 @@ let
       ++ lib.optional (p.camera or false) "camera"
       ++ lib.optional (p.internet or false) "internet"
       ++ lib.optional (p.localhost or false) "localhost"
+      ++ lib.optional (p.hostLocalhost or false) "host-localhost"
       ++ map (x: "ro ${x}") (p.ro or [ ])
       ++ map (x: "rw ${x}") (p.rw or [ ])
       ++ map (x: "deny ${x}") (p.deny or [ ])
@@ -526,6 +527,7 @@ in
         gpgAuth = mkOption { type = types.listOf types.str; default = [ ]; };
         internet = mkOption { type = types.bool; default = false; };
         localhost = mkOption { type = types.bool; default = false; };
+        hostLocalhost = mkOption { type = types.bool; default = false; };
         proxies = mkOption { type = types.listOf types.str; default = [ ]; };
         proxyLists = mkOption { type = types.listOf types.str; default = [ ]; };
         extraConfig = mkOption { type = types.lines; default = ""; };
