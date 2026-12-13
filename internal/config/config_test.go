@@ -156,3 +156,35 @@ func TestDocAppID(t *testing.T) {
 		t.Fatalf("unexpected encoded DocAppIDs: %q, %q", a, b)
 	}
 }
+
+func TestProxyDirectives(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "_project")
+	initial := "# header\nroot ~/projects/demo\ninternet\nproxy socks5://1.2.3.4:1080#nl1\nproxy-list ~/proxies.txt\n"
+	if err := os.WriteFile(path, []byte(initial), 0644); err != nil {
+		t.Fatal(err)
+	}
+	pol, err := ParseFile(path, "/home/alice")
+	if err != nil {
+		t.Fatalf("ParseFile: %v", err)
+	}
+	if !reflect.DeepEqual(pol.Proxies, []string{"socks5://1.2.3.4:1080#nl1"}) {
+		t.Fatalf("unexpected Proxies: %+v", pol.Proxies)
+	}
+	if !reflect.DeepEqual(pol.ProxyLists, []string{"/home/alice/proxies.txt"}) {
+		t.Fatalf("unexpected ProxyLists: %+v", pol.ProxyLists)
+	}
+	if err := ReplaceProxyDirectives(path, "/home/alice", []string{"http://5.6.7.8:8080"}, []string{"/home/alice/new.txt"}); err != nil {
+		t.Fatalf("ReplaceProxyDirectives: %v", err)
+	}
+	pol2, err := ParseFile(path, "/home/alice")
+	if err != nil {
+		t.Fatalf("ParseFile after replace: %v", err)
+	}
+	if pol2.Root != "/home/alice/projects/demo" || !pol2.Internet {
+		t.Fatalf("non-proxy directives were not preserved: %+v", pol2)
+	}
+	if !reflect.DeepEqual(pol2.Proxies, []string{"http://5.6.7.8:8080"}) || !reflect.DeepEqual(pol2.ProxyLists, []string{"/home/alice/new.txt"}) {
+		t.Fatalf("unexpected replaced directives: %+v", pol2)
+	}
+}

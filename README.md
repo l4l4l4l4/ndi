@@ -61,6 +61,8 @@ root ~/projects/my-app
 ro ~/notes
 rw ~/Downloads
 internet
+proxy socks5://user:pass@1.2.3.4:1080#nl1
+proxy-list ~/proxies.txt
 unix /run/user/1000/gnupg/S.gpg-agent.ssh
 gpg decrypt AABBCCDDEEFF00112233445566778899AABBCCDD
 gpg sign 11223344556677889900AABBCCDDEEFF11223344
@@ -76,7 +78,8 @@ audio
 
 - `ndi pick` — pick an existing project or create a new one (`Win+Enter`)
 - `ndi app <name> [-- cmd]` — run a GUI app sandboxed
-- `ndi project <name> [-- cmd]` — open a project terminal or run a command inside it
+- `ndi project <name> [-- cmd]` — open a project terminal or run a command inside it (supports `--proxy` / `--proxy-list`)
+- `ndi proxy [status|set|add|clear]` — manage rotating network proxies for a project live
 - `ndi edit` — edit a policy file or grant a folder/internet (`Win+G`)
 - `ndi status` — inspect TOMOYO status, loaded apps/projects, and audit systemd service hardening
 - `ndi reload` — sync `~/.config/ndi` into kernel TOMOYO immediately (also auto-synced every 2s)

@@ -114,6 +114,8 @@ let
       ++ map (x: "session-shell ${x}") (p.sessionShells or [ ])
       ++ map (x: "exact ${x}") (p.exactPaths or [ ])
       ++ map (x: "block-exec-env ${x}") (p.blockExecEnv or [ ])
+      ++ map (x: "proxy ${x}") (p.proxies or [ ])
+      ++ map (x: "proxy-list ${x}") (p.proxyLists or [ ])
       ++ lib.optional ((p.extraConfig or "") != "") p.extraConfig
     ) + "\n";
 
@@ -524,6 +526,8 @@ in
         gpgAuth = mkOption { type = types.listOf types.str; default = [ ]; };
         internet = mkOption { type = types.bool; default = false; };
         localhost = mkOption { type = types.bool; default = false; };
+        proxies = mkOption { type = types.listOf types.str; default = [ ]; };
+        proxyLists = mkOption { type = types.listOf types.str; default = [ ]; };
         extraConfig = mkOption { type = types.lines; default = ""; };
       };
 
@@ -606,6 +610,8 @@ in
         pkgs.foot
         pkgs.tmux
         pkgs.libnotify
+        pkgs.tun2socks
+        pkgs.iproute2
       ]
       ++ lib.optional cfg.waySecure.enable waySecurePackage;
 
@@ -616,6 +622,8 @@ in
       NDI_APP_DEFAULTS = "/etc/ndi/defaults/app";
       NDI_HOOKS_DIR = "/etc/ndi/hooks";
       NDI_SUSPEND_TIMEOUT = toString cfg.projectSuspendTimeout;
+      NDI_TUN2SOCKS_BIN = "${pkgs.tun2socks}/bin/tun2socks";
+      NDI_IP_BIN = "${pkgs.iproute2}/bin/ip";
     };
 
     system.systemBuilderCommands = mkIf cfg.autoWrapGuiApps ''

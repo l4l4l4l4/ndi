@@ -670,6 +670,10 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 			addDom(dom, "network inet stream bind/listen/connect ::1 0-65535")
 			addDom(dom, "network inet dgram bind/send ::1 0-65535")
 		}
+		if len(p.Proxies) > 0 || len(p.ProxyLists) > 0 {
+			addDom(dom, "network inet stream connect 127.0.0.53 53")
+			addDom(dom, "network inet dgram send 127.0.0.53 53")
+		}
 	}
 
 	// 2. GUI Apps

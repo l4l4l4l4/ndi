@@ -35,6 +35,8 @@ type Policy struct {
 	SessionShells  []string // binaries folded into project base instead of /prog/<name>
 	ExactPaths     []string // sensitive path roots where Allow/Deny-always keeps the exact file instead of widening to parent dir
 	BlockExecEnv   []string // env var names/globs that block elevation into /prog/<prog> subdomains
+	Proxies        []string // proxy URLs/specs (socks5://, http://, https://, host:port[:user:pass])
+	ProxyLists     []string // paths to files containing one proxy per line
 	Internet      bool
 	DenyInternet  bool
 	Localhost     bool
@@ -144,6 +146,14 @@ func ParseFile(path, home string) (Policy, error) {
 		case "block-exec-env":
 			if len(fields) >= 2 {
 				p.BlockExecEnv = appendUnique(p.BlockExecEnv, strings.TrimSpace(fields[1]))
+			}
+		case "proxy":
+			if len(fields) >= 2 {
+				p.Proxies = appendUnique(p.Proxies, strings.TrimSpace(fields[1]))
+			}
+		case "proxy-list":
+			if len(fields) >= 2 {
+				p.ProxyLists = appendUnique(p.ProxyLists, filepath.Clean(ExpandHome(strings.Join(fields[1:], " "), home)))
 			}
 		case "root":
 			if len(fields) >= 2 {
@@ -276,6 +286,8 @@ func Merge(base, extra Policy) Policy {
 	out.SessionShells = mergeSlice(base.SessionShells, extra.SessionShells)
 	out.ExactPaths = mergeSlice(base.ExactPaths, extra.ExactPaths)
 	out.BlockExecEnv = mergeSlice(base.BlockExecEnv, extra.BlockExecEnv)
+	out.Proxies = mergeSlice(base.Proxies, extra.Proxies)
+	out.ProxyLists = mergeSlice(base.ProxyLists, extra.ProxyLists)
 	return out
 }
 
@@ -526,6 +538,45 @@ func mkdirAllChown(dir string, perm os.FileMode, uid, gid int) error {
 		}
 	}
 	return nil
+}
+
+// ReplaceProxyDirectives rewrites proxy / proxy-list lines in a policy file
+// while preserving all other lines and comments.
+func ReplaceProxyDirectives(path, home string, proxies, proxyLists []string) error {
+	var kept []string
+	if data, err := os.ReadFile(path); err == nil {
+		sc := bufio.NewScanner(strings.NewReader(string(data)))
+		for sc.Scan() {
+			line := sc.Text()
+			fields := strings.Fields(strings.TrimSpace(line))
+			if len(fields) > 0 && (fields[0] == "proxy" || fields[0] == "proxy-list") {
+				continue
+			}
+			kept = append(kept, line)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, p := range proxies {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			kept = append(kept, "proxy "+p)
+		}
+	}
+	for _, pl := range proxyLists {
+		pl = strings.TrimSpace(pl)
+		if pl != "" {
+			kept = append(kept, "proxy-list "+ContractHome(pl, home))
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return err
+	}
+	content := strings.Join(kept, "\n")
+	if content != "" {
+		content += "\n"
+	}
+	return os.WriteFile(path, []byte(content), 0644)
 }
 
 // SortedKeys returns sorted map keys for deterministic policy generation.

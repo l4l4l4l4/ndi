@@ -25,6 +25,7 @@ import (
 	"ndi/internal/dbusproxy"
 	"ndi/internal/gpgproxy"
 	"ndi/internal/livemount"
+	"ndi/internal/netproxy"
 	"ndi/internal/tomoyo"
 )
 
@@ -1204,16 +1205,34 @@ func ensureProjectConfig(cfg envCfg, name, rootOverride string) (string, string,
 
 func cmdProject(cfg envCfg, args []string) int {
 	gui := false
+	var cliProxies []string
+	var cliProxyLists []string
 	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
-		if args[0] == "--gui" {
+		switch args[0] {
+		case "--gui":
 			gui = true
 			args = args[1:]
-		} else {
-			break
+		case "--proxy":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "ndi project: --proxy requires a value")
+				return 2
+			}
+			cliProxies = append(cliProxies, args[1])
+			args = args[2:]
+		case "--proxy-list":
+			if len(args) < 2 {
+				fmt.Fprintln(os.Stderr, "ndi project: --proxy-list requires a file path")
+				return 2
+			}
+			cliProxyLists = append(cliProxyLists, config.ExpandHome(args[1], cfg.home))
+			args = args[2:]
+		default:
+			goto doneFlags
 		}
 	}
+doneFlags:
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "usage: ndi project [--gui] <name> [-- command [args...]]")
+		fmt.Fprintln(os.Stderr, "usage: ndi project [--gui] [--proxy <spec>] [--proxy-list <file>] <name> [-- command [args...]]")
 		return 2
 	}
 	rawName := args[0]
@@ -1263,6 +1282,14 @@ func cmdProject(cfg envCfg, args []string) int {
 		pol = config.Merge(projDefPol, pol)
 	}
 
+	inlineProxies := append(append([]string(nil), pol.Proxies...), cliProxies...)
+	proxyListFiles := append(append([]string(nil), pol.ProxyLists...), cliProxyLists...)
+	proxies, err := netproxy.ResolveProxies(inlineProxies, proxyListFiles)
+	if err != nil {
+		notifyError(fmt.Sprintf("ndi: project %s proxy config: %v", name, err))
+		return 1
+	}
+
 	projTmp := filepath.Join("/tmp/ndi", "project-"+name)
 	projSubTmp := filepath.Join(projTmp, "tmp")
 	projRT := filepath.Join(projTmp, "run")
@@ -1272,6 +1299,18 @@ func cmdProject(cfg envCfg, args []string) int {
 	_ = os.MkdirAll(filepath.Join(projState, "cache"), 0700)
 	_ = os.MkdirAll(filepath.Join(projState, "state"), 0700)
 	touchMRU(cfg, name)
+
+	nsPID := 0
+	if len(proxies) > 0 {
+		pushLive := len(cliProxies) > 0 || len(cliProxyLists) > 0
+		nsPID, err = ensureProjectNetproxy(cfg, name, projTmp, proxies, pushLive)
+		if err != nil {
+			notifyError(fmt.Sprintf("ndi: project %s proxy setup failed: %v", name, err))
+			return 1
+		}
+	} else if existingNS := netproxy.ReadNetnsPID(projTmp); existingNS > 0 && unixSocketAlive(netproxy.SocketPath(projTmp)) {
+		nsPID = existingNS
+	}
 
 	// Isolate XDG_RUNTIME_DIR per project so tools like nvim create their RPC
 	// sockets inside projTmp/run instead of locking host /run/user/<uid>.
@@ -1337,15 +1376,23 @@ func cmdProject(cfg envCfg, args []string) int {
 	}
 	dom := tomoyo.ProjectDomain(name)
 
-	// Explicit command: exec directly in TOMOYO domain.
+	// Explicit command: exec directly in TOMOYO domain (and proxy netns if enabled).
 	if len(cmdArgs) > 0 {
 		_ = os.Chdir(root)
 		argv := append([]string{texecBin, tomoyo.SelfDomainPath, dom, "--"}, cmdArgs...)
+		if nsPID > 0 {
+			var werr error
+			argv, werr = wrapWithNetns(nsPID, argv)
+			if werr != nil {
+				notifyError(fmt.Sprintf("ndi: project %s: %v", name, werr))
+				return 1
+			}
+		}
 		if proxyClean == nil {
-			_ = syscall.Exec(texecBin, argv, env)
+			_ = syscall.Exec(argv[0], argv, env)
 			return 127
 		}
-		cmd := exec.Command(texecBin, argv[1:]...)
+		cmd := exec.Command(argv[0], argv[1:]...)
 		cmd.Env = env
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 		if err := cmd.Run(); err != nil {
@@ -1361,9 +1408,17 @@ func cmdProject(cfg envCfg, args []string) int {
 	}
 	if cfg.suspendTimeout > 0 {
 		thawProjectScope(name, projTmp)
-		ensureProjectScope(cfg, name, root, dom, projTmp, env, texecBin, tmuxBin)
+		ensureProjectScope(cfg, name, root, dom, projTmp, env, texecBin, tmuxBin, nsPID)
 	}
 	tmuxArgs := []string{texecBin, tomoyo.SelfDomainPath, dom, "--", tmuxBin, "new-session", "-A", "-s", name, "-c", root}
+	if nsPID > 0 && cfg.suspendTimeout <= 0 {
+		var werr error
+		tmuxArgs, werr = wrapWithNetns(nsPID, tmuxArgs)
+		if werr != nil {
+			notifyError(fmt.Sprintf("ndi: project %s: %v", name, werr))
+			return 1
+		}
+	}
 
 	// Open host foot (fast, themed) running the TOMOYO-confined tmux session inside it.
 	isTTY := isTerminal(os.Stdin.Fd()) && isTerminal(os.Stdout.Fd())
@@ -1399,10 +1454,10 @@ func cmdProject(cfg envCfg, args []string) int {
 
 	_ = os.Chdir(root)
 	if proxyClean == nil && cfg.suspendTimeout <= 0 {
-		_ = syscall.Exec(texecBin, tmuxArgs, env)
+		_ = syscall.Exec(tmuxArgs[0], tmuxArgs, env)
 		return 127
 	}
-	cmd := exec.Command(texecBin, tmuxArgs[1:]...)
+	cmd := exec.Command(tmuxArgs[0], tmuxArgs[1:]...)
 	cmd.Env = env
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	err = cmd.Run()
@@ -1434,7 +1489,7 @@ func thawProjectScope(name, projTmp string) {
 	_ = exec.Command(sc, "--user", "thaw", scope).Run()
 }
 
-func ensureProjectScope(cfg envCfg, name, root, dom, projTmp string, projEnv []string, texecBin, tmuxBin string) {
+func ensureProjectScope(cfg envCfg, name, root, dom, projTmp string, projEnv []string, texecBin, tmuxBin string, nsPID int) {
 	if os.Getenv("NDI_SCOPE") != "" {
 		return
 	}
@@ -1455,6 +1510,15 @@ func ensureProjectScope(cfg envCfg, name, root, dom, projTmp string, projEnv []s
 	if err != nil {
 		return
 	}
+	innerCmd := []string{
+		texecBin, tomoyo.SelfDomainPath, dom, "--",
+		tmuxBin, "new-session", "-d", "-s", name, "-c", root,
+	}
+	if nsPID > 0 {
+		if wrapped, werr := wrapWithNetns(nsPID, innerCmd); werr == nil {
+			innerCmd = wrapped
+		}
+	}
 	args := []string{
 		"--user", "--scope", "--collect", "--quiet",
 		"--unit=" + strings.TrimSuffix(projectScopeUnit(name), ".scope"),
@@ -1464,10 +1528,7 @@ func ensureProjectScope(cfg envCfg, name, root, dom, projTmp string, projEnv []s
 		envBin, "-i",
 	}
 	args = append(args, projEnv...)
-	args = append(args,
-		texecBin, tomoyo.SelfDomainPath, dom, "--",
-		tmuxBin, "new-session", "-d", "-s", name, "-c", root,
-	)
+	args = append(args, innerCmd...)
 	cmd := exec.Command(srun, args...)
 	cmd.Dir = root
 	cmd.Env = os.Environ()
@@ -2454,6 +2515,7 @@ func usage() {
 Usage:
   ndi app <name> [-- cmd ...]       Run a GUI app in bubblewrap + TOMOYO
   ndi project <name> [-- cmd ...]   Open a project terminal (or run cmd) under TOMOYO
+  ndi proxy [status|set|add|clear]  Manage rotating network proxies for a project
   ndi open <file|URL>              Open a file or URL through the desktop portal
   ndi pick                          Pick or create a project (bind to Win+Enter)
   ndi edit [policy-rel-path]        Edit or grant permissions in ~/.config/ndi (bind to Win+G)
@@ -2477,6 +2539,12 @@ func main() {
 		os.Exit(cmdApp(cfg, os.Args[2:]))
 	case "project":
 		os.Exit(cmdProject(cfg, os.Args[2:]))
+	case "proxy":
+		os.Exit(cmdProxy(cfg, os.Args[2:]))
+	case "netproxy-daemon":
+		os.Exit(cmdNetproxyDaemon(cfg, os.Args[2:]))
+	case "netns-init":
+		os.Exit(cmdNetnsInit(os.Args[2:]))
 	case "open":
 		os.Exit(cmdOpen(os.Args[2:]))
 	case "pick":

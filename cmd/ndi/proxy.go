@@ -1,0 +1,395 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"ndi/internal/config"
+	"ndi/internal/netproxy"
+)
+
+func ensureProjectNetproxy(cfg envCfg, name, projTmp string, proxies []netproxy.Proxy, pushLive bool) (int, error) {
+	ctlSock := netproxy.SocketPath(projTmp)
+	if unixSocketAlive(ctlSock) {
+		if nsPID := netproxy.ReadNetnsPID(projTmp); nsPID > 0 {
+			if pushLive {
+				raws := make([]string, 0, len(proxies))
+				for _, p := range proxies {
+					raws = append(raws, p.Raw)
+				}
+				_ = netproxy.CtlSet(projTmp, raws)
+			}
+			return nsPID, nil
+		}
+	}
+
+	selfBin, err := os.Executable()
+	if err != nil {
+		return 0, fmt.Errorf("resolve ndi executable: %w", err)
+	}
+	tmuxSock := filepath.Join(projTmp, fmt.Sprintf("tmux-%d", cfg.uid), "default")
+	args := []string{
+		"netproxy-daemon",
+		"--project", name,
+		"--proj-tmp", projTmp,
+		"--tmux-sock", tmuxSock,
+	}
+	for _, p := range proxies {
+		args = append(args, "--proxy", p.Raw)
+	}
+
+	logPath := filepath.Join(projTmp, "netproxy.log")
+	logFile, _ := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+
+	cmd := exec.Command(selfBin, args...)
+	cmd.Env = os.Environ()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if logFile != nil {
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+	}
+	if err := cmd.Start(); err != nil {
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		return 0, fmt.Errorf("start netproxy-daemon: %w", err)
+	}
+	if logFile != nil {
+		_ = logFile.Close()
+	}
+
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		select {
+		case err := <-exited:
+			detail := ""
+			if b, rerr := os.ReadFile(logPath); rerr == nil {
+				detail = strings.TrimSpace(string(b))
+			}
+			if detail != "" {
+				return 0, fmt.Errorf("netproxy-daemon exited: %v (%s)", err, detail)
+			}
+			return 0, fmt.Errorf("netproxy-daemon exited: %v", err)
+		default:
+		}
+		if unixSocketAlive(ctlSock) {
+			if nsPID := netproxy.ReadNetnsPID(projTmp); nsPID > 0 {
+				return nsPID, nil
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return 0, fmt.Errorf("timed out waiting for project netproxy (see %s)", logPath)
+}
+
+func wrapWithNetns(nsPID int, argv []string) ([]string, error) {
+	if nsPID <= 0 {
+		return argv, nil
+	}
+	nsenterBin, err := exec.LookPath("nsenter")
+	if err != nil {
+		return nil, fmt.Errorf("nsenter not found in PATH")
+	}
+	prefix := []string{
+		nsenterBin,
+		fmt.Sprintf("--user=/proc/%d/ns/user", nsPID),
+		fmt.Sprintf("--net=/proc/%d/ns/net", nsPID),
+		"--preserve-credentials",
+		"--",
+	}
+	out := make([]string, 0, len(prefix)+len(argv))
+	out = append(out, prefix...)
+	out = append(out, argv...)
+	return out, nil
+}
+
+func cmdNetproxyDaemon(cfg envCfg, args []string) int {
+	var project, projTmp, tmuxSock string
+	var proxySpecs []string
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--project":
+			if i+1 < len(args) {
+				i++
+				project = args[i]
+			}
+		case "--proj-tmp":
+			if i+1 < len(args) {
+				i++
+				projTmp = args[i]
+			}
+		case "--tmux-sock":
+			if i+1 < len(args) {
+				i++
+				tmuxSock = args[i]
+			}
+		case "--proxy":
+			if i+1 < len(args) {
+				i++
+				proxySpecs = append(proxySpecs, args[i])
+			}
+		}
+	}
+	if project == "" || projTmp == "" {
+		fmt.Fprintln(os.Stderr, "usage: ndi netproxy-daemon --project <name> --proj-tmp <dir> [--tmux-sock <sock>] [--proxy <spec>...]")
+		return 2
+	}
+	proxies, err := netproxy.ResolveProxies(proxySpecs, nil)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ndi netproxy-daemon: %v\n", err)
+		return 1
+	}
+	selfBin, err := os.Executable()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ndi netproxy-daemon: %v\n", err)
+		return 1
+	}
+	tmuxBin, _ := exec.LookPath("tmux")
+	err = netproxy.RunDaemon(netproxy.DaemonConfig{
+		Project:  project,
+		ProjTmp:  projTmp,
+		TmuxSock: tmuxSock,
+		UID:      os.Getuid(),
+		GID:      os.Getgid(),
+		SelfBin:  selfBin,
+		TmuxBin:  tmuxBin,
+		Initial:  proxies,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ndi netproxy-daemon: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func cmdNetnsInit(args []string) int {
+	var projTmp, tunSock, dnsSock string
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--proj-tmp":
+			if i+1 < len(args) {
+				i++
+				projTmp = args[i]
+			}
+		case "--tun-sock":
+			if i+1 < len(args) {
+				i++
+				tunSock = args[i]
+			}
+		case "--dns-sock":
+			if i+1 < len(args) {
+				i++
+				dnsSock = args[i]
+			}
+		}
+	}
+	if projTmp == "" || tunSock == "" || dnsSock == "" {
+		fmt.Fprintln(os.Stderr, "usage: ndi netns-init --proj-tmp <dir> --tun-sock <path> --dns-sock <path>")
+		return 2
+	}
+	if err := netproxy.RunNetnsInit(projTmp, tunSock, dnsSock); err != nil {
+		fmt.Fprintf(os.Stderr, "ndi netns-init: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func proxyUsage() {
+	fmt.Fprint(os.Stderr, `usage:
+  ndi proxy [--project <name>] [status|list]
+  ndi proxy [--project <name>] set [--temp] [--file <path>] [proxy1 proxy2 ...]
+  ndi proxy [--project <name>] add [--temp] [--file <path>] [proxy1 proxy2 ...]
+  ndi proxy [--project <name>] clear [--temp]
+
+Proxy formats:
+  socks5://[user:pass@]host:port[#label]
+  http://[user:pass@]host:port[#label]
+  https://[user:pass@]host:port[#label]
+  host:port  |  host:port:user:pass
+`)
+}
+
+func cmdProxy(cfg envCfg, args []string) int {
+	project := os.Getenv("NDI_PROJECT")
+	var rest []string
+	for i := 0; i < len(args); i++ {
+		if (args[i] == "--project" || args[i] == "-p") && i+1 < len(args) {
+			i++
+			project = args[i]
+		} else {
+			rest = append(rest, args[i])
+		}
+	}
+	if len(rest) > 0 && (rest[0] == "-h" || rest[0] == "--help" || rest[0] == "help") {
+		proxyUsage()
+		return 0
+	}
+	if project == "" || !config.ValidName(project) {
+		fmt.Fprintln(os.Stderr, "ndi proxy: specify --project <name> or run inside an ndi project")
+		proxyUsage()
+		return 2
+	}
+
+	sub := "status"
+	if len(rest) > 0 {
+		sub = rest[0]
+		rest = rest[1:]
+	}
+
+	projTmp := filepath.Join("/tmp/ndi", "project-"+project)
+	cfgFile := filepath.Join(cfg.configDir, "projects", project, "_project")
+	running := unixSocketAlive(netproxy.SocketPath(projTmp))
+
+	switch sub {
+	case "status", "list":
+		if running {
+			st, err := netproxy.CtlStatus(projTmp)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "ndi proxy: %v\n", err)
+				return 1
+			}
+			fmt.Printf("project: %s (netns active, pid %d)\n", st.Project, st.NetnsPID)
+			if len(st.Proxies) == 0 {
+				fmt.Println("proxies: (empty)")
+			} else {
+				fmt.Printf("proxies (%d, rotating per connection):\n", len(st.Proxies))
+				for i, p := range st.Proxies {
+					auth := ""
+					if p.HasAuth {
+						auth = " [auth]"
+					}
+					fmt.Printf("  %d. %s://%s (%s)%s\n", i+1, p.Scheme, p.Addr, p.Label, auth)
+				}
+			}
+			if len(st.Panes) > 0 {
+				fmt.Println("panes:")
+				for _, pn := range st.Panes {
+					state := "idle"
+					if pn.Active > 0 {
+						state = fmt.Sprintf("active (%d conns)", pn.Active)
+					}
+					fmt.Printf("  %s: %s [%s]\n", pn.PaneID, pn.Label, state)
+				}
+			}
+			return 0
+		}
+		pol, _ := config.ParseFile(cfgFile, cfg.home)
+		ps, err := netproxy.ResolveProxies(pol.Proxies, pol.ProxyLists)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ndi proxy: %v\n", err)
+			return 1
+		}
+		fmt.Printf("project: %s (netproxy not running)\n", project)
+		if len(ps) == 0 {
+			fmt.Println("proxies: (none configured)")
+		} else {
+			fmt.Printf("configured proxies (%d — restart project tmux to activate netns):\n", len(ps))
+			for i, p := range ps {
+				fmt.Printf("  %d. %s://%s (%s)\n", i+1, p.Scheme, p.Addr, p.Label)
+			}
+		}
+		return 0
+
+	case "set", "add":
+		tempOnly := false
+		var files []string
+		var specs []string
+		for i := 0; i < len(rest); i++ {
+			switch rest[i] {
+			case "--temp":
+				tempOnly = true
+			case "--file", "-f":
+				if i+1 < len(rest) {
+					i++
+					files = append(files, config.ExpandHome(rest[i], cfg.home))
+				}
+			default:
+				specs = append(specs, rest[i])
+			}
+		}
+		resolved, err := netproxy.ResolveProxies(specs, files)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ndi proxy %s: %v\n", sub, err)
+			return 1
+		}
+		if len(resolved) == 0 {
+			fmt.Fprintf(os.Stderr, "ndi proxy %s: provide at least one proxy or --file <path>\n", sub)
+			return 2
+		}
+		raws := make([]string, 0, len(resolved))
+		for _, p := range resolved {
+			raws = append(raws, p.Raw)
+		}
+
+		if running {
+			if sub == "set" {
+				err = netproxy.CtlSet(projTmp, raws)
+			} else {
+				err = netproxy.CtlAdd(projTmp, raws)
+			}
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "ndi proxy %s: %v\n", sub, err)
+				return 1
+			}
+		}
+
+		if !tempOnly {
+			pol, _ := config.ParseFile(cfgFile, cfg.home)
+			var newProxies, newLists []string
+			if sub == "add" {
+				newProxies = append(newProxies, pol.Proxies...)
+				newLists = append(newLists, pol.ProxyLists...)
+			}
+			for _, s := range specs {
+				for _, part := range strings.Split(s, ",") {
+					part = strings.TrimSpace(part)
+					if part != "" {
+						newProxies = append(newProxies, part)
+					}
+				}
+			}
+			newLists = append(newLists, files...)
+			if err := config.ReplaceProxyDirectives(cfgFile, cfg.home, newProxies, newLists); err != nil {
+				fmt.Fprintf(os.Stderr, "ndi proxy %s: save %s: %v\n", sub, cfgFile, err)
+				return 1
+			}
+		}
+
+		if running {
+			fmt.Printf("updated %d proxy(ies) live for project %s\n", len(resolved), project)
+		} else {
+			fmt.Printf("saved %d proxy(ies) to %s (restart project tmux session to activate proxy netns)\n", len(resolved), cfgFile)
+		}
+		return 0
+
+	case "clear":
+		tempOnly := len(rest) > 0 && rest[0] == "--temp"
+		if running {
+			if err := netproxy.CtlClear(projTmp); err != nil {
+				fmt.Fprintf(os.Stderr, "ndi proxy clear: %v\n", err)
+				return 1
+			}
+		}
+		if !tempOnly {
+			if err := config.ReplaceProxyDirectives(cfgFile, cfg.home, nil, nil); err != nil {
+				fmt.Fprintf(os.Stderr, "ndi proxy clear: %v\n", err)
+				return 1
+			}
+		}
+		fmt.Printf("cleared proxies for project %s\n", project)
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "ndi proxy: unknown subcommand %q\n", sub)
+		proxyUsage()
+		return 2
+	}
+}

@@ -1,0 +1,220 @@
+package netproxy
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func TestParseProxy(t *testing.T) {
+	cases := []struct {
+		raw        string
+		wantScheme string
+		wantAddr   string
+		wantUser   string
+		wantPass   string
+		wantLabel  string
+		wantErr    bool
+	}{
+		{"socks5://1.2.3.4:1080", "socks5", "1.2.3.4:1080", "", "", "1.2.3.4:1080", false},
+		{"socks5h://u:p@1.2.3.4:1080#nl1", "socks5", "1.2.3.4:1080", "u", "p", "nl1", false},
+		{"http://user:pass@proxy.local:8080", "http", "proxy.local:8080", "user", "pass", "proxy.local:8080", false},
+		{"https://proxy.local", "https", "proxy.local:443", "", "", "proxy.local:443", false},
+		{"10.0.0.1:3128", "http", "10.0.0.1:3128", "", "", "10.0.0.1:3128", false},
+		{"10.0.0.1:3128:alice:secret", "http", "10.0.0.1:3128", "alice", "secret", "10.0.0.1:3128", false},
+		{"", "", "", "", "", "", true},
+		{"ftp://1.2.3.4:21", "", "", "", "", "", true},
+		{"badspec", "", "", "", "", "", true},
+	}
+	for _, tc := range cases {
+		p, err := ParseProxy(tc.raw)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("ParseProxy(%q): expected error, got %+v", tc.raw, p)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("ParseProxy(%q): unexpected error: %v", tc.raw, err)
+			continue
+		}
+		if p.Scheme != tc.wantScheme || p.Addr != tc.wantAddr || p.User != tc.wantUser || p.Pass != tc.wantPass || p.Label != tc.wantLabel {
+			t.Errorf("ParseProxy(%q) = %+v, want scheme=%s addr=%s user=%s pass=%s label=%s",
+				tc.raw, p, tc.wantScheme, tc.wantAddr, tc.wantUser, tc.wantPass, tc.wantLabel)
+		}
+	}
+}
+
+func TestResolveProxies(t *testing.T) {
+	dir := t.TempDir()
+	listFile := filepath.Join(dir, "proxies.txt")
+	content := "# comment\n\nsocks5://1.1.1.1:1080#one\n2.2.2.2:8080:u:p\nsocks5://1.1.1.1:1080#one\n"
+	if err := os.WriteFile(listFile, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+	ps, err := ResolveProxies([]string{"http://3.3.3.3:8080,socks5://1.1.1.1:1080#one"}, []string{listFile})
+	if err != nil {
+		t.Fatalf("ResolveProxies: %v", err)
+	}
+	if len(ps) != 3 {
+		t.Fatalf("expected 3 unique proxies, got %d: %+v", len(ps), ps)
+	}
+	if ps[0].Label != "3.3.3.3:8080" || ps[1].Label != "one" || ps[2].Label != "2.2.2.2:8080" {
+		t.Fatalf("unexpected order/labels: %+v", ps)
+	}
+}
+
+func buildDNSQuery(id uint16, domain string, qtype uint16) []byte {
+	var b []byte
+	b = binary.BigEndian.AppendUint16(b, id)
+	b = binary.BigEndian.AppendUint16(b, 0x0100) // RD=1
+	b = binary.BigEndian.AppendUint16(b, 1)      // QDCOUNT=1
+	b = binary.BigEndian.AppendUint16(b, 0)
+	b = binary.BigEndian.AppendUint16(b, 0)
+	b = binary.BigEndian.AppendUint16(b, 0)
+	for _, lbl := range strings.Split(domain, ".") {
+		b = append(b, byte(len(lbl)))
+		b = append(b, lbl...)
+	}
+	b = append(b, 0)
+	b = binary.BigEndian.AppendUint16(b, qtype)
+	b = binary.BigEndian.AppendUint16(b, 1) // IN
+	return b
+}
+
+func TestFakeDNS(t *testing.T) {
+	dns := NewFakeDNS()
+	q := buildDNSQuery(0x1234, "example.com", 1) // A
+	resp, err := dns.HandleQuery(q)
+	if err != nil {
+		t.Fatalf("HandleQuery A: %v", err)
+	}
+	if len(resp) < 16 {
+		t.Fatalf("short response: %d", len(resp))
+	}
+	if binary.BigEndian.Uint16(resp[6:8]) != 1 {
+		t.Fatalf("expected ANCOUNT=1, got %d", binary.BigEndian.Uint16(resp[6:8]))
+	}
+	ip4 := netip.AddrFrom4([4]byte{resp[len(resp)-4], resp[len(resp)-3], resp[len(resp)-2], resp[len(resp)-1]})
+	dom, ok := dns.LookupDomain(ip4)
+	if !ok || dom != "example.com" {
+		t.Fatalf("LookupDomain(%s) = (%q, %v), want (example.com, true)", ip4, dom, ok)
+	}
+
+	// AAAA returns NODATA (ANCOUNT=0)
+	q6 := buildDNSQuery(0x5678, "example.com", 28)
+	resp6, err := dns.HandleQuery(q6)
+	if err != nil {
+		t.Fatalf("HandleQuery AAAA: %v", err)
+	}
+	if binary.BigEndian.Uint16(resp6[6:8]) != 0 {
+		t.Fatalf("expected ANCOUNT=0 for AAAA, got %d", binary.BigEndian.Uint16(resp6[6:8]))
+	}
+
+	// Unix socket round-trip
+	sock := filepath.Join(t.TempDir(), "dns.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go dns.ServeUnixDNS(ln)
+
+	got, err := QueryUnixDNS(sock, q)
+	if err != nil {
+		t.Fatalf("QueryUnixDNS: %v", err)
+	}
+	if !bytes.Equal(got, resp) {
+		t.Fatalf("Unix DNS response mismatch")
+	}
+}
+
+// startMockHTTPConnectProxy starts a mock HTTP CONNECT proxy that records the
+// requested target host:port and replies with its own tag.
+func startMockHTTPConnectProxy(t *testing.T, tag string, hits *atomic.Int32) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				br := bufio.NewReader(conn)
+				req, err := http.ReadRequest(br)
+				if err != nil || req.Method != http.MethodConnect {
+					return
+				}
+				hits.Add(1)
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				_, _ = fmt.Fprintf(conn, "%s->%s", tag, req.Host)
+			}(c)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func TestSOCKS5ServerRotationAndFakeIP(t *testing.T) {
+	var hits1, hits2 atomic.Int32
+	addr1 := startMockHTTPConnectProxy(t, "P1", &hits1)
+	addr2 := startMockHTTPConnectProxy(t, "P2", &hits2)
+
+	p1, err := ParseProxy("http://" + addr1 + "#proxy1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := ParseProxy("http://" + addr2 + "#proxy2")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pool := NewPool([]Proxy{p1, p2})
+	dns := NewFakeDNS()
+	fakeIP := dns.Allocate("ifconfig.me")
+
+	srv, err := StartSOCKS5Server(pool, dns, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// Connect twice via SOCKS5 using the Fake-IP; verify it rotates P1 -> P2
+	// and sends "ifconfig.me:443" (not the Fake-IP) to each upstream proxy!
+	localProxy, err := ParseProxy("socks5://" + srv.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var results []string
+	for i := 0; i < 2; i++ {
+		c, err := dialViaProxy(context.Background(), localProxy, net.JoinHostPort(fakeIP.String(), "443"))
+		if err != nil {
+			t.Fatalf("conn %d: %v", i, err)
+		}
+		data, _ := io.ReadAll(c)
+		_ = c.Close()
+		results = append(results, string(data))
+	}
+	if results[0] != "P1->ifconfig.me:443" || results[1] != "P2->ifconfig.me:443" {
+		t.Fatalf("unexpected rotation/FakeIP results: %v", results)
+	}
+	if hits1.Load() != 1 || hits2.Load() != 1 {
+		t.Fatalf("expected 1 hit each, got P1=%d P2=%d", hits1.Load(), hits2.Load())
+	}
+}
