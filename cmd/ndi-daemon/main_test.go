@@ -747,3 +747,42 @@ func TestAllowDoesNotWidenSensitiveExactPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestProxyDomainAllowsInetWithoutPrompt(t *testing.T) {
+	d := &daemon{
+		uid: 1000,
+		store: config.Store{
+			Projects: map[string]config.ProjectSpec{
+				"demo": {
+					Name: "demo",
+					Base: config.Policy{Root: "/home/u/projects/demo"},
+					Programs: map[string]config.Policy{
+						"offline": {DenyInternet: true},
+					},
+				},
+			},
+		},
+	}
+
+	inetReq := func(dom string) tomoyo.Request {
+		return tomoyo.Request{
+			Domain:    dom,
+			Type:      "network",
+			Operation: "connect",
+			Args:      []string{"inet", "stream", "198.18.0.1", "443"},
+		}
+	}
+
+	if !d.storeAllows("project", "demo", "", inetReq(tomoyo.ProjectProxyDomain("demo"))) {
+		t.Fatalf("proxied project domain must allow inet without prompting")
+	}
+	if !d.storeAllows("project", "demo", "curl", inetReq(tomoyo.ProjectProxyProgDomain("demo", "curl"))) {
+		t.Fatalf("proxied project program domain must allow inet without prompting")
+	}
+	if d.storeAllows("project", "demo", "", inetReq(tomoyo.ProjectDomain("demo"))) {
+		t.Fatalf("non-proxy project domain must NOT allow inet without explicit internet rule")
+	}
+	if d.storeAllows("project", "demo", "offline", inetReq(tomoyo.ProjectProxyProgDomain("demo", "offline"))) {
+		t.Fatalf("deny internet must still block inet even in proxy domain")
+	}
+}

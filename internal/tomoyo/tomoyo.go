@@ -118,6 +118,26 @@ func ProjectProgDomain(project, prog string) string {
 	return "<kernel> /iso/project/" + project + " /prog/" + prog
 }
 
+// ProjectProxyDomain returns the TOMOYO domain for a project running inside its
+// isolated proxy network namespace. Only ndi after entering the project's proxy
+// netns transitions into this domain, so inet access can be granted in-kernel
+// without risking direct host network leaks.
+func ProjectProxyDomain(name string) string {
+	return "<kernel> /iso/project-proxy/" + name
+}
+
+// ProjectProxyProgDomain returns the TOMOYO domain for program prog inside a
+// proxied project.
+func ProjectProxyProgDomain(project, prog string) string {
+	return "<kernel> /iso/project-proxy/" + project + " /prog/" + prog
+}
+
+// IsProjectProxyDomain reports whether domain is a proxied project domain (or
+// one of its /prog/<prog> subdomains).
+func IsProjectProxyDomain(domain string) bool {
+	return strings.HasPrefix(domain, "<kernel> /iso/project-proxy/")
+}
+
 // IsSessionShell reports whether prog is a project session container or shell
 // that spawns arbitrary user programs. Giving such binaries a keep_domain
 // /prog/<prog> subdomain traps every child process inside /prog/<prog> and
@@ -146,22 +166,27 @@ func ParseDomain(domain string) (kind, name, prog string, ok bool) {
 		name, _, _ = strings.Cut(rest, " ")
 		return "app", name, "", config.ValidName(name)
 	}
-	if strings.HasPrefix(domain, "<kernel> /iso/project/") {
-		rest := strings.TrimPrefix(domain, "<kernel> /iso/project/")
-		parts := strings.Split(rest, " ")
-		name = parts[0]
-		if !config.ValidName(name) {
-			return "", "", "", false
-		}
-		if len(parts) >= 2 && strings.HasPrefix(parts[1], "/prog/") {
-			p := strings.TrimPrefix(parts[1], "/prog/")
-			if config.ValidName(p) {
-				prog = p
-			}
-		}
-		return "project", name, prog, true
+	var rest string
+	switch {
+	case strings.HasPrefix(domain, "<kernel> /iso/project/"):
+		rest = strings.TrimPrefix(domain, "<kernel> /iso/project/")
+	case strings.HasPrefix(domain, "<kernel> /iso/project-proxy/"):
+		rest = strings.TrimPrefix(domain, "<kernel> /iso/project-proxy/")
+	default:
+		return "", "", "", false
 	}
-	return "", "", "", false
+	parts := strings.Split(rest, " ")
+	name = parts[0]
+	if !config.ValidName(name) {
+		return "", "", "", false
+	}
+	if len(parts) >= 2 && strings.HasPrefix(parts[1], "/prog/") {
+		p := strings.TrimPrefix(parts[1], "/prog/")
+		if config.ValidName(p) {
+			prog = p
+		}
+	}
+	return "project", name, prog, true
 }
 
 // ProcessDomain queries TOMOYO's .process_status pseudofile for pid's current domain.
@@ -546,7 +571,7 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 	}
 
 	// Helper to emit file/network rules for a single domain.
-	emitDomain := func(dom, tag string, p config.Policy, extraRO, extraRW, extraUnix []string, isApp bool) {
+	emitDomain := func(dom, tag string, p config.Policy, extraRO, extraRW, extraUnix []string, isApp, proxyNetns bool) {
 		addDom(dom, "use_profile 1")
 		addDom(dom, "file read/execute @NDI_BASE_RO")
 		addDom(dom, progKeepFallback)
@@ -659,7 +684,7 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 				addDom(dom, "network unix seqpacket bind/listen/connect "+pat)
 			}
 		}
-		if p.Internet {
+		if p.Internet || (proxyNetns && !p.DenyInternet) {
 			addDom(dom, "network inet stream bind/listen/connect 0.0.0.0-255.255.255.255 0-65535")
 			addDom(dom, "network inet dgram bind/send 0.0.0.0-255.255.255.255 0-65535")
 			addDom(dom, "network inet stream bind/listen/connect ::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff 0-65535")
@@ -669,10 +694,6 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 			addDom(dom, "network inet dgram bind/send 127.0.0.1 0-65535")
 			addDom(dom, "network inet stream bind/listen/connect ::1 0-65535")
 			addDom(dom, "network inet dgram bind/send ::1 0-65535")
-		}
-		if len(p.Proxies) > 0 || len(p.ProxyLists) > 0 {
-			addDom(dom, "network inet stream connect 127.0.0.53 53")
-			addDom(dom, "network inet dgram send 127.0.0.53 53")
 		}
 	}
 
@@ -687,16 +708,19 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 		appDocDir := filepath.Join(fmt.Sprintf("/run/user/%d/doc/by-app", s.uid), config.DocAppID(app))
 		// Inside bwrap, appHome and appDocDir are mounted at their canonical paths,
 		// so TOMOYO sees identical paths for both bwrap and usesOwnBwrap apps.
-		emitDomain(dom, "app/"+app, p, nil, []string{appHome, appDocDir}, nil, true)
+		emitDomain(dom, "app/"+app, p, nil, []string{appHome, appDocDir}, nil, true, false)
 	}
 
-	// 3. CLI Projects + per-project-program subdomains
+	// 3. CLI Projects + per-project-program subdomains (both direct and proxy-netns domains)
 	for _, name := range config.SortedKeys(st.Projects) {
 		proj := st.Projects[name]
 		base := config.Merge(defs.Project, proj.Base)
 		dom := ProjectDomain(name)
+		proxyDom := ProjectProxyDomain(name)
 		addDom("<kernel>", "task manual_domain_transition "+dom)
 		addExcept("keep_domain any from " + dom)
+		addDom("<kernel>", "task manual_domain_transition "+proxyDom)
+		addExcept("keep_domain any from " + proxyDom)
 
 		projTmp := filepath.Join("/tmp/ndi", "project-"+name)
 		projState := filepath.Join(s.home, ".local/state/ndi/projects", name)
@@ -726,7 +750,8 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 			}
 		}
 
-		emitDomain(dom, "proj/"+name, base, nil, extraRW, extraUnix, false)
+		emitDomain(dom, "proj/"+name, base, nil, extraRW, extraUnix, false, false)
+		emitDomain(proxyDom, "proj/"+name, base, nil, extraRW, extraUnix, false, true)
 
 		envCond := formatExecEnvCondition(defs.Base.BlockExecEnv)
 		for _, prog := range config.SortedKeys(progSet) {
@@ -737,6 +762,7 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 			merged = config.Merge(merged, st.Programs[prog])
 			merged = config.Merge(merged, proj.Programs[prog])
 			progDom := ProjectProgDomain(name, prog)
+			proxyProgDom := ProjectProxyProgDomain(name, prog)
 			escProg := Escape(prog)
 			// Map any Nix store version of <prog> (bin/, libexec/, or .<prog>-wrapped) to /prog/<prog>.
 			addExcept(fmt.Sprintf(`aggregator /nix/store/\{\*\}/%s /prog/%s`, escProg, escProg))
@@ -751,7 +777,11 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 			}
 			addDom(dom, transRule)
 			addExcept("keep_domain any from " + progDom)
-			emitDomain(progDom, "proj/"+name+"/"+prog, merged, nil, extraRW, extraUnix, false)
+			emitDomain(progDom, "proj/"+name+"/"+prog, merged, nil, extraRW, extraUnix, false, false)
+
+			addDom(proxyDom, transRule)
+			addExcept("keep_domain any from " + proxyProgDom)
+			emitDomain(proxyProgDom, "proj/"+name+"/"+prog, merged, nil, extraRW, extraUnix, false, true)
 		}
 	}
 

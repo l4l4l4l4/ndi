@@ -543,3 +543,87 @@ func TestAppDomainAllowsPerAppDocumentPortalDir(t *testing.T) {
 		t.Fatalf("missing gimp doc portal RW rule %q", wantGimp)
 	}
 }
+
+func TestProjectProxyDomainAllowsInetWithoutLeakingToDirectDomain(t *testing.T) {
+	k, n, p, ok := ParseDomain("<kernel> /iso/project-proxy/demo")
+	if !ok || k != "project" || n != "demo" || p != "" || !IsProjectProxyDomain("<kernel> /iso/project-proxy/demo") {
+		t.Fatalf("bad proxy project parse: %q %q %q %v", k, n, p, ok)
+	}
+	k, n, p, ok = ParseDomain("<kernel> /iso/project-proxy/demo /prog/curl")
+	if !ok || k != "project" || n != "demo" || p != "curl" || !IsProjectProxyDomain("<kernel> /iso/project-proxy/demo /prog/curl") {
+		t.Fatalf("bad proxy prog parse: %q %q %q %v", k, n, p, ok)
+	}
+	if IsProjectProxyDomain("<kernel> /iso/project/demo") {
+		t.Fatalf("direct project domain must not report IsProjectProxyDomain")
+	}
+
+	s := NewSyncer(1000, "/home/u")
+	st := config.Store{
+		Projects: map[string]config.ProjectSpec{
+			"demo": {
+				Name: "demo",
+				Base: config.Policy{
+					Root:    "/home/u/projects/demo",
+					Proxies: []string{"socks5h://1.2.3.4:1080"},
+				},
+				Programs: map[string]config.Policy{
+					"curl":    {},
+					"offline": {DenyInternet: true},
+				},
+			},
+			"blocked": {
+				Name: "blocked",
+				Base: config.Policy{
+					Root:         "/home/u/projects/blocked",
+					DenyInternet: true,
+				},
+			},
+		},
+	}
+	ex, doms := s.Compile(st, Defaults{})
+
+	// Direct project domain must NOT receive any inet rules just because `proxy` is configured
+	// (prevents an already-running unproxied tmux server from getting direct host internet).
+	for line := range doms[ProjectDomain("demo")] {
+		if strings.HasPrefix(line, "network inet ") {
+			t.Fatalf("direct project domain must not have inet rules without explicit internet: %q", line)
+		}
+	}
+
+	// Proxy project domain & its /prog/curl subdomain MUST get full inet rules in-kernel.
+	wantInet := []string{
+		"network inet stream bind/listen/connect 0.0.0.0-255.255.255.255 0-65535",
+		"network inet dgram bind/send 0.0.0.0-255.255.255.255 0-65535",
+		"network inet stream bind/listen/connect ::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff 0-65535",
+		"network inet dgram bind/send ::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff 0-65535",
+	}
+	for _, dom := range []string{ProjectProxyDomain("demo"), ProjectProxyProgDomain("demo", "curl")} {
+		rules := doms[dom]
+		if rules == nil {
+			t.Fatalf("missing proxy domain %s", dom)
+		}
+		for _, want := range wantInet {
+			if !rules[want] {
+				t.Fatalf("domain %s missing %q", dom, want)
+			}
+		}
+	}
+	if !doms["<kernel>"]["task manual_domain_transition "+ProjectProxyDomain("demo")] {
+		t.Fatalf("missing manual_domain_transition for proxy project domain")
+	}
+	if !ex["keep_domain any from "+ProjectProxyDomain("demo")] {
+		t.Fatalf("missing keep_domain for proxy project domain")
+	}
+	if !ex["keep_domain any from "+ProjectProxyProgDomain("demo", "curl")] {
+		t.Fatalf("missing keep_domain for proxy project prog domain")
+	}
+
+	// Explicit `deny internet` must still suppress inet rules even in the proxy domain.
+	for _, dom := range []string{ProjectProxyDomain("blocked"), ProjectProxyProgDomain("demo", "offline")} {
+		for line := range doms[dom] {
+			if strings.HasPrefix(line, "network inet ") {
+				t.Fatalf("deny internet domain %s must not have inet rule %q", dom, line)
+			}
+		}
+	}
+}

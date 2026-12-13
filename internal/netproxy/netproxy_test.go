@@ -218,3 +218,109 @@ func TestSOCKS5ServerRotationAndFakeIP(t *testing.T) {
 		t.Fatalf("expected 1 hit each, got P1=%d P2=%d", hits1.Load(), hits2.Load())
 	}
 }
+
+// startMockSOCKS5Proxy starts a mock upstream SOCKS5 server requiring
+// username/password auth and verifying ATYP=0x03 (remote DNS, socks5h).
+func startMockSOCKS5Proxy(t *testing.T, wantUser, wantPass string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var greet [2]byte
+				if _, err := io.ReadFull(conn, greet[:]); err != nil || greet[0] != 0x05 {
+					return
+				}
+				methods := make([]byte, int(greet[1]))
+				if _, err := io.ReadFull(conn, methods); err != nil {
+					return
+				}
+				// Require username/password auth (0x02)
+				_, _ = conn.Write([]byte{0x05, 0x02})
+				var ah [2]byte
+				if _, err := io.ReadFull(conn, ah[:]); err != nil || ah[0] != 0x01 {
+					return
+				}
+				ub := make([]byte, int(ah[1]))
+				if _, err := io.ReadFull(conn, ub); err != nil {
+					return
+				}
+				var pl [1]byte
+				if _, err := io.ReadFull(conn, pl[:]); err != nil {
+					return
+				}
+				pb := make([]byte, int(pl[0]))
+				if _, err := io.ReadFull(conn, pb); err != nil {
+					return
+				}
+				if string(ub) != wantUser || string(pb) != wantPass {
+					_, _ = conn.Write([]byte{0x01, 0x01})
+					return
+				}
+				_, _ = conn.Write([]byte{0x01, 0x00})
+
+				var req [4]byte
+				if _, err := io.ReadFull(conn, req[:]); err != nil || req[0] != 0x05 || req[1] != 0x01 {
+					return
+				}
+				atyp := req[3]
+				host, _, port, err := readSOCKS5Addr(conn, atyp)
+				if err != nil {
+					return
+				}
+				_ = writeSOCKS5Reply(conn, 0x00, net.IPv4(127, 0, 0, 1), 0)
+				_, _ = fmt.Fprintf(conn, "ATYP=%02x HOST=%s PORT=%d", atyp, host, port)
+			}(c)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+func TestSOCKS5HUpstreamReceivesDomainAndFailClosed(t *testing.T) {
+	upstreamAddr := startMockSOCKS5Proxy(t, "alice", "s3cr3t")
+	p, err := ParseProxy("socks5h://alice:s3cr3t@" + upstreamAddr + "#nl1")
+	if err != nil {
+		t.Fatalf("ParseProxy socks5h: %v", err)
+	}
+	pool := NewPool([]Proxy{p})
+	dns := NewFakeDNS()
+	fakeIP := dns.Allocate("check.example.org")
+
+	srv, err := StartSOCKS5Server(pool, dns, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	localProxy, err := ParseProxy("socks5://" + srv.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := dialViaProxy(context.Background(), localProxy, net.JoinHostPort(fakeIP.String(), "443"))
+	if err != nil {
+		t.Fatalf("dial via local socks5 -> upstream socks5h: %v", err)
+	}
+	got, _ := io.ReadAll(c)
+	_ = c.Close()
+
+	want := "ATYP=03 HOST=check.example.org PORT=443"
+	if string(got) != want {
+		t.Fatalf("upstream received %q, want %q (domain must resolve on upstream proxy)", string(got), want)
+	}
+
+	// Clearing pool MUST fail closed (never fall back to direct dial).
+	pool.Set(nil)
+	if c2, err := dialViaProxy(context.Background(), localProxy, net.JoinHostPort(fakeIP.String(), "443")); err == nil {
+		_ = c2.Close()
+		t.Fatalf("expected fail-closed error when proxy pool is empty")
+	}
+}

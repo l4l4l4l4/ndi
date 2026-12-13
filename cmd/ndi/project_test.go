@@ -2,9 +2,11 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"ndi/internal/gpgproxy"
 )
@@ -301,6 +303,49 @@ func TestSetupPublicGnupgHomeExcludesPrivateKeys(t *testing.T) {
 	target, err := os.Readlink(wantLink)
 	if err != nil || target != proxySock {
 		t.Fatalf("S.gpg-agent symlink = %q (err=%v), want %q", target, err, proxySock)
+	}
+}
+
+func TestNetproxyStateDirOutsideProjTmp(t *testing.T) {
+	cfg := envCfg{uid: os.Getuid()}
+	got := netproxyStateDir(cfg, "demo")
+	projTmp := filepath.Join("/tmp/ndi", "project-demo")
+	if got == projTmp || strings.HasPrefix(got, projTmp+"/") {
+		t.Fatalf("netproxyStateDir(%q) must not live inside confined projTmp %q", got, projTmp)
+	}
+}
+
+func TestCompareProcessNetnsRejectsMismatchedNamespace(t *testing.T) {
+	self := os.Getpid()
+	if err := compareProcessNetns(self, self, "/tmp/fake.sock"); err != nil {
+		t.Fatalf("same netns should pass: %v", err)
+	}
+	unshareBin, err := exec.LookPath("unshare")
+	if err != nil {
+		t.Skip("unshare not in PATH")
+	}
+	cmd := exec.Command(unshareBin, "--user", "--net", "--", "sleep", "5")
+	if err := cmd.Start(); err != nil {
+		t.Skipf("unshare --user --net unavailable: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+	// Wait briefly for child to finish unshare(CLONE_NEWNET).
+	var mismatched bool
+	for i := 0; i < 20; i++ {
+		if err := compareProcessNetns(self, cmd.Process.Pid, "/tmp/fake.sock"); err != nil {
+			if !strings.Contains(err.Error(), "outside the proxy netns") {
+				t.Fatalf("unexpected error message: %v", err)
+			}
+			mismatched = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !mismatched {
+		t.Fatalf("expected compareProcessNetns to fail closed when PIDs are in different network namespaces")
 	}
 }
 

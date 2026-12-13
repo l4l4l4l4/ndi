@@ -1305,18 +1305,19 @@ doneFlags:
 	touchMRU(cfg, name)
 
 	hostLocalhost := pol.HostLocalhost || cliHostLocalhost
+	npDir := netproxyStateDir(cfg, name)
 	nsPID := 0
 	if len(proxies) > 0 {
 		pushLive := len(cliProxies) > 0 || len(cliProxyLists) > 0
-		nsPID, err = ensureProjectNetproxy(cfg, name, projTmp, proxies, hostLocalhost, pushLive)
+		nsPID, err = ensureProjectNetproxy(cfg, name, projTmp, npDir, proxies, hostLocalhost, pushLive)
 		if err != nil {
 			notifyError(fmt.Sprintf("ndi: project %s proxy setup failed: %v", name, err))
 			return 1
 		}
-	} else if existingNS := netproxy.ReadNetnsPID(projTmp); existingNS > 0 && unixSocketAlive(netproxy.SocketPath(projTmp)) {
+	} else if existingNS := netproxy.ReadNetnsPID(npDir); existingNS > 0 && unixSocketAlive(netproxy.SocketPath(npDir)) {
 		nsPID = existingNS
 		if hostLocalhost {
-			_ = netproxy.CtlSetHostLocalhost(projTmp, true)
+			_ = netproxy.CtlSetHostLocalhost(npDir, true)
 		}
 	}
 
@@ -1383,6 +1384,9 @@ doneFlags:
 		return 1
 	}
 	dom := tomoyo.ProjectDomain(name)
+	if nsPID > 0 {
+		dom = tomoyo.ProjectProxyDomain(name)
+	}
 
 	// Explicit command: exec directly in TOMOYO domain (and proxy netns if enabled).
 	if len(cmdArgs) > 0 {
@@ -1390,7 +1394,7 @@ doneFlags:
 		argv := append([]string{texecBin, tomoyo.SelfDomainPath, dom, "--"}, cmdArgs...)
 		if nsPID > 0 {
 			var werr error
-			argv, werr = wrapWithNetns(projTmp, nsPID, argv)
+			argv, werr = wrapWithNetns(npDir, nsPID, argv)
 			if werr != nil {
 				notifyError(fmt.Sprintf("ndi: project %s: %v", name, werr))
 				return 1
@@ -1414,14 +1418,26 @@ doneFlags:
 		notifyError("ndi: tmux not found in PATH")
 		return 1
 	}
+	tmuxSock := filepath.Join(projTmp, fmt.Sprintf("tmux-%d", cfg.uid), "default")
 	if cfg.suspendTimeout > 0 {
 		thawProjectScope(name, projTmp)
-		ensureProjectScope(cfg, name, root, dom, projTmp, env, texecBin, tmuxBin, nsPID)
+	}
+	if nsPID > 0 {
+		if err := verifyTmuxServerNetns(tmuxBin, tmuxSock, nsPID); err != nil {
+			notifyError(fmt.Sprintf("ndi: project %s: %v", name, err))
+			return 1
+		}
+	}
+	if cfg.suspendTimeout > 0 {
+		if err := ensureProjectScope(cfg, name, root, dom, projTmp, npDir, env, texecBin, tmuxBin, nsPID); err != nil {
+			notifyError(fmt.Sprintf("ndi: project %s: %v", name, err))
+			return 1
+		}
 	}
 	tmuxArgs := []string{texecBin, tomoyo.SelfDomainPath, dom, "--", tmuxBin, "new-session", "-A", "-s", name, "-c", root}
 	if nsPID > 0 {
 		var werr error
-		tmuxArgs, werr = wrapWithNetns(projTmp, nsPID, tmuxArgs)
+		tmuxArgs, werr = wrapWithNetns(npDir, nsPID, tmuxArgs)
 		if werr != nil {
 			notifyError(fmt.Sprintf("ndi: project %s: %v", name, werr))
 			return 1
@@ -1497,9 +1513,9 @@ func thawProjectScope(name, projTmp string) {
 	_ = exec.Command(sc, "--user", "thaw", scope).Run()
 }
 
-func ensureProjectScope(cfg envCfg, name, root, dom, projTmp string, projEnv []string, texecBin, tmuxBin string, nsPID int) {
+func ensureProjectScope(cfg envCfg, name, root, dom, projTmp, npDir string, projEnv []string, texecBin, tmuxBin string, nsPID int) error {
 	if os.Getenv("NDI_SCOPE") != "" {
-		return
+		return nil
 	}
 	sock := filepath.Join(projTmp, fmt.Sprintf("tmux-%d", cfg.uid), "default")
 	if _, err := os.Stat(sock); err == nil {
@@ -1507,25 +1523,27 @@ func ensureProjectScope(cfg envCfg, name, root, dom, projTmp string, projEnv []s
 		alive := exec.CommandContext(ctx, tmuxBin, "-S", sock, "list-sessions").Run() == nil
 		cancel()
 		if alive {
-			return
+			return nil
 		}
 	}
 	srun, err := exec.LookPath("systemd-run")
 	if err != nil {
-		return
+		return nil
 	}
 	envBin, err := exec.LookPath("env")
 	if err != nil {
-		return
+		return nil
 	}
 	innerCmd := []string{
 		texecBin, tomoyo.SelfDomainPath, dom, "--",
 		tmuxBin, "new-session", "-d", "-s", name, "-c", root,
 	}
 	if nsPID > 0 {
-		if wrapped, werr := wrapWithNetns(projTmp, nsPID, innerCmd); werr == nil {
-			innerCmd = wrapped
+		wrapped, werr := wrapWithNetns(npDir, nsPID, innerCmd)
+		if werr != nil {
+			return werr
 		}
+		innerCmd = wrapped
 	}
 	args := []string{
 		"--user", "--scope", "--collect", "--quiet",
@@ -1541,6 +1559,7 @@ func ensureProjectScope(cfg envCfg, name, root, dom, projTmp string, projEnv []s
 	cmd.Dir = root
 	cmd.Env = os.Environ()
 	_ = cmd.Run()
+	return nil
 }
 
 func scheduleProjectFreeze(cfg envCfg, name, projTmp, tmuxBin string) {

@@ -61,7 +61,7 @@ root ~/projects/my-app
 ro ~/notes
 rw ~/Downloads
 internet
-proxy socks5://user:pass@1.2.3.4:1080#nl1
+proxy socks5h://user:pass@1.2.3.4:1080#nl1
 proxy-list ~/proxies.txt
 host-localhost
 unix /run/user/1000/gnupg/S.gpg-agent.ssh

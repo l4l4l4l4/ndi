@@ -107,11 +107,12 @@ func NSEnterSocketPath(projTmp string) string {
 }
 
 // RunNetnsInit runs inside the rootless userns+netns+mntns (launched via unshare).
-// It creates tun0, brings up lo & tun0 + default route, masks systemd-resolved's
-// varlink socket, binds local stub DNS (127.0.0.53:53) relaying over dnsSockPath,
-// optionally mirrors host loopback TCP ports over hostFwdSockPath, sends
-// (tun0, userns, netns, mntns) FDs over tunSockPath, and blocks until terminated.
-func RunNetnsInit(projTmp, tunSockPath, dnsSockPath, hostFwdSockPath string) error {
+// It creates tun0, brings up lo & tun0 + default route, masks host resolver Unix
+// sockets and bind-mounts a clean FakeDNS-only /etc/resolv.conf, binds local stub
+// DNS (127.0.0.53:53) relaying over dnsSockPath, optionally mirrors host loopback
+// TCP ports over hostFwdSockPath, sends (tun0, userns, netns, mntns) FDs over
+// tunSockPath, and blocks until terminated.
+func RunNetnsInit(stateDir, tunSockPath, dnsSockPath, hostFwdSockPath string) error {
 	tunFD, err := createTunDevice("tun0")
 	if err != nil {
 		return fmt.Errorf("create tun0: %w", err)
@@ -137,28 +138,52 @@ func RunNetnsInit(projTmp, tunSockPath, dnsSockPath, hostFwdSockPath string) err
 		}
 	}
 
-	// Mask host resolver Unix sockets (nscd and systemd-resolved varlink) inside
-	// the project's mount namespace so glibc falls back to 127.0.0.53:53 (our
-	// FakeDNS) instead of leaking DNS queries to the host resolver.
+	// Collect any loopback nameservers from host /etc/resolv.conf before
+	// replacing it with a clean FakeDNS-only resolv.conf.
+	dnsAddrs := collectLoopbackDNSAddrs()
+
+	// Mask host resolver Unix sockets (nscd, systemd-resolved varlink, avahi)
+	// inside the project's mount namespace so glibc and NSS modules never leak
+	// DNS queries to the host. Fail closed if any present socket cannot be masked.
 	for _, resolveSock := range []string{
 		"/run/nscd/socket",
 		"/run/systemd/resolve/io.systemd.Resolve",
+		"/run/systemd/resolve/io.systemd.Resolve.Monitor",
+		"/run/avahi-daemon/socket",
 	} {
 		if _, err := os.Stat(resolveSock); err == nil {
-			_ = syscall.Mount("/dev/null", resolveSock, "", syscall.MS_BIND, "")
+			if err := syscall.Mount("/dev/null", resolveSock, "", syscall.MS_BIND, ""); err != nil {
+				return fmt.Errorf("mask host resolver socket %s: %w", resolveSock, err)
+			}
 		}
 	}
 
-	// Start local DNS stub listeners inside the netns (127.0.0.53:53 + any other
-	// loopback nameservers from /etc/resolv.conf).
-	dnsAddrs := collectLoopbackDNSAddrs()
+	// Replace /etc/resolv.conf (and systemd-resolved's upstream resolv.conf if
+	// present) with a clean read-only file pointing exclusively at our local
+	// FakeDNS stub (127.0.0.53), stripping host upstream DNS IPs and search domains.
+	if err := mountFakeResolvConf(stateDir); err != nil {
+		return fmt.Errorf("mount netns resolv.conf: %w", err)
+	}
+
+	// Start local DNS stub listeners inside the netns (127.0.0.53:53 is mandatory;
+	// fail closed if it cannot bind).
 	var dnsClosers []io.Closer
 	for _, ip := range dnsAddrs {
 		addr := net.JoinHostPort(ip, "53")
-		if udp, err := startNetnsUDPDNS(addr, dnsSockPath); err == nil {
+		udp, uerr := startNetnsUDPDNS(addr, dnsSockPath)
+		if uerr != nil {
+			if ip == "127.0.0.53" {
+				return fmt.Errorf("bind netns UDP DNS %s: %w", addr, uerr)
+			}
+		} else {
 			dnsClosers = append(dnsClosers, udp)
 		}
-		if tcp, err := startNetnsTCPDNS(addr, dnsSockPath); err == nil {
+		tcp, terr := startNetnsTCPDNS(addr, dnsSockPath)
+		if terr != nil {
+			if ip == "127.0.0.53" {
+				return fmt.Errorf("bind netns TCP DNS %s: %w", addr, terr)
+			}
+		} else {
 			dnsClosers = append(dnsClosers, tcp)
 		}
 	}
@@ -197,7 +222,7 @@ func RunNetnsInit(projTmp, tunSockPath, dnsSockPath, hostFwdSockPath string) err
 	defer syscall.Close(mntFD)
 
 	// Write netns PID before handing off FDs so the host daemon can read it immediately.
-	pidPath := NetnsPIDPath(projTmp)
+	pidPath := NetnsPIDPath(stateDir)
 	_ = os.WriteFile(pidPath, []byte(strconv.Itoa(os.Getpid())+"\n"), 0600)
 	defer os.Remove(pidPath)
 
@@ -208,6 +233,45 @@ func RunNetnsInit(projTmp, tunSockPath, dnsSockPath, hostFwdSockPath string) err
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
 	<-sigCh
+	return nil
+}
+
+func mountFakeResolvConf(stateDir string) error {
+	f, err := os.CreateTemp(stateDir, "resolv-*.conf")
+	if err != nil {
+		return err
+	}
+	tmpPath := f.Name()
+	defer os.Remove(tmpPath)
+
+	if _, err := f.WriteString("nameserver 127.0.0.53\n"); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(0444); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+
+	targets := []string{"/etc/resolv.conf"}
+	if st, err := os.Stat("/run/systemd/resolve/resolv.conf"); err == nil && !st.IsDir() {
+		targets = append(targets, "/run/systemd/resolve/resolv.conf")
+	}
+	for _, target := range targets {
+		if _, err := os.Stat(target); err != nil {
+			if target == "/etc/resolv.conf" {
+				return err
+			}
+			continue
+		}
+		if err := syscall.Mount(tmpPath, target, "", syscall.MS_BIND, ""); err != nil {
+			return fmt.Errorf("bind %s: %w", target, err)
+		}
+		_ = syscall.Mount("", target, "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY|syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC, "")
+	}
 	return nil
 }
 
@@ -447,6 +511,7 @@ func RunDaemon(cfg DaemonConfig) error {
 	if err != nil {
 		return fmt.Errorf("listen dns.sock: %w", err)
 	}
+	_ = os.Chmod(dnsSock, 0600)
 	defer func() {
 		_ = dnsLn.Close()
 		_ = os.Remove(dnsSock)
@@ -493,6 +558,7 @@ func RunDaemon(cfg DaemonConfig) error {
 	if err != nil {
 		return fmt.Errorf("listen tun-handoff.sock: %w", err)
 	}
+	_ = os.Chmod(tunSock, 0600)
 
 	netnsCmd := exec.Command(cfg.UnshareBin,
 		"--user", "--net", "--mount",
