@@ -90,25 +90,56 @@ func ensureProjectNetproxy(cfg envCfg, name, projTmp string, proxies []netproxy.
 	return 0, fmt.Errorf("timed out waiting for project netproxy (see %s)", logPath)
 }
 
-func wrapWithNetns(nsPID int, argv []string) ([]string, error) {
+func wrapWithNetns(projTmp string, nsPID int, argv []string) ([]string, error) {
 	if nsPID <= 0 {
 		return argv, nil
 	}
-	nsenterBin, err := exec.LookPath("nsenter")
+	selfBin, err := os.Executable()
 	if err != nil {
-		return nil, fmt.Errorf("nsenter not found in PATH")
+		return nil, fmt.Errorf("resolve ndi executable: %w", err)
 	}
-	prefix := []string{
-		nsenterBin,
-		fmt.Sprintf("--user=/proc/%d/ns/user", nsPID),
-		fmt.Sprintf("--net=/proc/%d/ns/net", nsPID),
-		"--preserve-credentials",
-		"--",
-	}
+	prefix := []string{selfBin, "netns-enter", projTmp, "--"}
 	out := make([]string, 0, len(prefix)+len(argv))
 	out = append(out, prefix...)
 	out = append(out, argv...)
 	return out, nil
+}
+
+func cmdNetnsEnter(args []string) int {
+	if len(args) < 3 || args[1] != "--" {
+		fmt.Fprintln(os.Stderr, "usage: ndi netns-enter <proj-tmp> -- <cmd> [args...]")
+		return 2
+	}
+	projTmp := args[0]
+	cmdArgs := args[2:]
+	nsenterBin, err := exec.LookPath("nsenter")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "ndi netns-enter: nsenter not found in PATH")
+		return 1
+	}
+	userFD, netFD, mntFD, err := netproxy.FetchNamespaceFDs(projTmp)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ndi netns-enter: fetch namespace fds: %v\n", err)
+		return 1
+	}
+	// Clear FD_CLOEXEC so nsenter inherits the 3 namespace FDs across exec.
+	for _, fd := range []int{userFD, netFD, mntFD} {
+		_, _, _ = syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_SETFD, 0)
+	}
+	argv := []string{
+		nsenterBin,
+		fmt.Sprintf("--user=/proc/self/fd/%d", userFD),
+		fmt.Sprintf("--net=/proc/self/fd/%d", netFD),
+		fmt.Sprintf("--mount=/proc/self/fd/%d", mntFD),
+		"--preserve-credentials",
+		"--",
+	}
+	argv = append(argv, cmdArgs...)
+	if err := syscall.Exec(nsenterBin, argv, os.Environ()); err != nil {
+		fmt.Fprintf(os.Stderr, "ndi netns-enter: exec nsenter: %v\n", err)
+		return 127
+	}
+	return 127
 }
 
 func cmdNetproxyDaemon(cfg envCfg, args []string) int {

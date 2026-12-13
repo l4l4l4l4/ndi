@@ -95,10 +95,15 @@ func ReadNetnsPID(projTmp string) int {
 	return pid
 }
 
-// RunNetnsInit runs inside the rootless userns+netns (launched via unshare).
-// It creates tun0, brings up lo & tun0 + default route, binds local stub DNS
-// (127.0.0.53:53) relaying over dnsSockPath, sends tun0 FD over tunSockPath,
-// and blocks until terminated so the netns stays alive.
+// NSEnterSocketPath returns the Unix socket serving namespace FDs (user, net, mnt).
+func NSEnterSocketPath(projTmp string) string {
+	return filepath.Join(projTmp, "ns-enter.sock")
+}
+
+// RunNetnsInit runs inside the rootless userns+netns+mntns (launched via unshare).
+// It creates tun0, brings up lo & tun0 + default route, masks systemd-resolved's
+// varlink socket, binds local stub DNS (127.0.0.53:53) relaying over dnsSockPath,
+// sends (tun0, userns, netns, mntns) FDs over tunSockPath, and blocks until terminated.
 func RunNetnsInit(projTmp, tunSockPath, dnsSockPath string) error {
 	tunFD, err := createTunDevice("tun0")
 	if err != nil {
@@ -125,6 +130,18 @@ func RunNetnsInit(projTmp, tunSockPath, dnsSockPath string) error {
 		}
 	}
 
+	// Mask host resolver Unix sockets (nscd and systemd-resolved varlink) inside
+	// the project's mount namespace so glibc falls back to 127.0.0.53:53 (our
+	// FakeDNS) instead of leaking DNS queries to the host resolver.
+	for _, resolveSock := range []string{
+		"/run/nscd/socket",
+		"/run/systemd/resolve/io.systemd.Resolve",
+	} {
+		if _, err := os.Stat(resolveSock); err == nil {
+			_ = syscall.Mount("/dev/null", resolveSock, "", syscall.MS_BIND, "")
+		}
+	}
+
 	// Start local DNS stub listeners inside the netns (127.0.0.53:53 + any other
 	// loopback nameservers from /etc/resolv.conf).
 	dnsAddrs := collectLoopbackDNSAddrs()
@@ -144,13 +161,31 @@ func RunNetnsInit(projTmp, tunSockPath, dnsSockPath string) error {
 		}
 	}()
 
-	// Write netns PID before handing off tun0 FD so the host daemon can read it immediately.
+	// Open our own namespace FDs so the host daemon can hand them to sibling
+	// processes (e.g. systemd-run scopes) via SCM_RIGHTS without hitting Yama ptrace_scope.
+	userFD, err := syscall.Open("/proc/self/ns/user", syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open userns: %w", err)
+	}
+	defer syscall.Close(userFD)
+	netFD, err := syscall.Open("/proc/self/ns/net", syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open netns: %w", err)
+	}
+	defer syscall.Close(netFD)
+	mntFD, err := syscall.Open("/proc/self/ns/mnt", syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open mntns: %w", err)
+	}
+	defer syscall.Close(mntFD)
+
+	// Write netns PID before handing off FDs so the host daemon can read it immediately.
 	pidPath := NetnsPIDPath(projTmp)
 	_ = os.WriteFile(pidPath, []byte(strconv.Itoa(os.Getpid())+"\n"), 0600)
 	defer os.Remove(pidPath)
 
-	if err := sendFD(tunSockPath, tunFD, os.Getpid()); err != nil {
-		return fmt.Errorf("send tun0 fd: %w", err)
+	if err := sendFDs(tunSockPath, []int{tunFD, userFD, netFD, mntFD}, os.Getpid()); err != nil {
+		return fmt.Errorf("send tun0+ns fds: %w", err)
 	}
 
 	sigCh := make(chan os.Signal, 2)
@@ -269,7 +304,7 @@ func startNetnsTCPDNS(listenAddr, dnsSockPath string) (io.Closer, error) {
 	return ln, nil
 }
 
-func sendFD(sockPath string, fd int, pid int) error {
+func sendFDs(sockPath string, fds []int, pid int) error {
 	addr, err := net.ResolveUnixAddr("unix", sockPath)
 	if err != nil {
 		return err
@@ -279,38 +314,85 @@ func sendFD(sockPath string, fd int, pid int) error {
 		return err
 	}
 	defer conn.Close()
-	rights := syscall.UnixRights(fd)
+	rights := syscall.UnixRights(fds...)
 	payload := []byte(strconv.Itoa(pid))
 	_, _, err = conn.WriteMsgUnix(payload, rights, nil)
 	return err
 }
 
-func recvFD(ln *net.UnixListener, timeout time.Duration) (int, int, error) {
+func recvFDs(ln *net.UnixListener, want int, timeout time.Duration) ([]int, int, error) {
 	_ = ln.SetDeadline(time.Now().Add(timeout))
 	conn, err := ln.AcceptUnix()
 	if err != nil {
-		return -1, 0, err
+		return nil, 0, err
 	}
 	defer conn.Close()
 
 	buf := make([]byte, 64)
-	oob := make([]byte, syscall.CmsgSpace(4))
+	oob := make([]byte, syscall.CmsgSpace(4*want))
 	n, oobn, _, _, err := conn.ReadMsgUnix(buf, oob)
 	if err != nil {
-		return -1, 0, err
+		return nil, 0, err
 	}
 	scms, err := syscall.ParseSocketControlMessage(oob[:oobn])
 	if err != nil {
-		return -1, 0, err
+		return nil, 0, err
 	}
+	var all []int
 	for _, scm := range scms {
 		fds, err := syscall.ParseUnixRights(&scm)
-		if err == nil && len(fds) > 0 {
-			pid, _ := strconv.Atoi(strings.TrimSpace(string(buf[:n])))
-			return fds[0], pid, nil
+		if err == nil {
+			all = append(all, fds...)
 		}
 	}
-	return -1, 0, errors.New("no file descriptor received")
+	if len(all) < want {
+		for _, fd := range all {
+			_ = syscall.Close(fd)
+		}
+		return nil, 0, fmt.Errorf("expected %d fds, received %d", want, len(all))
+	}
+	pid, _ := strconv.Atoi(strings.TrimSpace(string(buf[:n])))
+	return all, pid, nil
+}
+
+// FetchNamespaceFDs connects to a project's ns-enter.sock and returns open
+// (userNS, netNS, mntNS) file descriptors via SCM_RIGHTS.
+func FetchNamespaceFDs(projTmp string) (userFD, netFD, mntFD int, err error) {
+	addr, err := net.ResolveUnixAddr("unix", NSEnterSocketPath(projTmp))
+	if err != nil {
+		return -1, -1, -1, err
+	}
+	conn, err := net.DialUnix("unix", nil, addr)
+	if err != nil {
+		return -1, -1, -1, err
+	}
+	defer conn.Close()
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+
+	buf := make([]byte, 16)
+	oob := make([]byte, syscall.CmsgSpace(4*3))
+	_, oobn, _, _, err := conn.ReadMsgUnix(buf, oob)
+	if err != nil {
+		return -1, -1, -1, err
+	}
+	scms, err := syscall.ParseSocketControlMessage(oob[:oobn])
+	if err != nil {
+		return -1, -1, -1, err
+	}
+	var all []int
+	for _, scm := range scms {
+		fds, err := syscall.ParseUnixRights(&scm)
+		if err == nil {
+			all = append(all, fds...)
+		}
+	}
+	if len(all) < 3 {
+		for _, fd := range all {
+			_ = syscall.Close(fd)
+		}
+		return -1, -1, -1, fmt.Errorf("expected 3 namespace fds, got %d", len(all))
+	}
+	return all[0], all[1], all[2], nil
 }
 
 // RunDaemon starts the host-side netproxy supervisor for a project:
@@ -374,7 +456,7 @@ func RunDaemon(cfg DaemonConfig) error {
 	}
 
 	netnsCmd := exec.Command(cfg.UnshareBin,
-		"--user", "--net",
+		"--user", "--net", "--mount",
 		fmt.Sprintf("--map-user=%d", cfg.UID),
 		fmt.Sprintf("--map-group=%d", cfg.GID),
 		"--keep-caps",
@@ -398,12 +480,17 @@ func RunDaemon(cfg DaemonConfig) error {
 		_ = netnsCmd.Wait()
 	}()
 
-	tunFD, nsPID, err := recvFD(tunLn, 8*time.Second)
+	fds, nsPID, err := recvFDs(tunLn, 4, 8*time.Second)
 	_ = tunLn.Close()
 	_ = os.Remove(tunSock)
 	if err != nil {
-		return fmt.Errorf("receive tun0 fd: %w (stderr: %s)", err, strings.TrimSpace(netnsStderr.String()))
+		return fmt.Errorf("receive tun0+ns fds: %w (stderr: %s)", err, strings.TrimSpace(netnsStderr.String()))
 	}
+	tunFD, userNSFD, netNSFD, mntNSFD := fds[0], fds[1], fds[2], fds[3]
+	defer syscall.Close(userNSFD)
+	defer syscall.Close(netNSFD)
+	defer syscall.Close(mntNSFD)
+
 	if nsPID <= 0 {
 		nsPID = netnsCmd.Process.Pid
 	}
@@ -411,23 +498,68 @@ func RunDaemon(cfg DaemonConfig) error {
 	tunFile := os.NewFile(uintptr(tunFD), "tun0")
 	defer tunFile.Close()
 
+	// 3b. Serve (userNS, netNS, mntNS) FDs over ns-enter.sock so `ndi netns-enter`
+	// can join the project's namespaces from any same-UID process (including
+	// systemd-run scopes) without Yama ptrace_scope restrictions.
+	nsSockPath := NSEnterSocketPath(cfg.ProjTmp)
+	_ = os.Remove(nsSockPath)
+	nsAddr, err := net.ResolveUnixAddr("unix", nsSockPath)
+	if err != nil {
+		return err
+	}
+	nsLn, err := net.ListenUnix("unix", nsAddr)
+	if err != nil {
+		return fmt.Errorf("listen ns-enter.sock: %w", err)
+	}
+	_ = os.Chmod(nsSockPath, 0600)
+	defer func() {
+		_ = nsLn.Close()
+		_ = os.Remove(nsSockPath)
+	}()
+	go func() {
+		rights := syscall.UnixRights(userNSFD, netNSFD, mntNSFD)
+		for {
+			c, err := nsLn.AcceptUnix()
+			if err != nil {
+				return
+			}
+			_, _, _ = c.WriteMsgUnix([]byte("ok"), rights, nil)
+			_ = c.Close()
+		}
+	}()
+
 	// 4. Start tun2socks on host netns reading packets from tun0 FD -> local SOCKS5
 	t2sCmd := exec.Command(cfg.Tun2SocksBin,
-		"-device", "fd://3",
-		"-proxy", "socks5://"+socksSrv.Addr(),
-		"-loglevel", "error",
+		"--device", "fd://3",
+		"--proxy", "socks5://"+socksSrv.Addr(),
+		"--loglevel", "error",
 	)
 	t2sCmd.ExtraFiles = []*os.File{tunFile}
 	t2sCmd.Stderr = os.Stderr
 	if err := t2sCmd.Start(); err != nil {
 		return fmt.Errorf("start tun2socks: %w", err)
 	}
+	t2sDone := make(chan error, 1)
+	go func() { t2sDone <- t2sCmd.Wait() }()
 	defer func() {
 		if t2sCmd.Process != nil {
 			_ = t2sCmd.Process.Signal(syscall.SIGTERM)
 		}
-		_ = t2sCmd.Wait()
+		select {
+		case <-t2sDone:
+		case <-time.After(2 * time.Second):
+			if t2sCmd.Process != nil {
+				_ = t2sCmd.Process.Kill()
+			}
+			<-t2sDone
+		}
 	}()
+	// Fail fast if tun2socks exits immediately (e.g. bad flags or device error).
+	select {
+	case err := <-t2sDone:
+		return fmt.Errorf("tun2socks exited immediately: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
 
 	// 5. Start HTTP-over-Unix control server for live `ndi proxy` commands
 	ctlSock := SocketPath(cfg.ProjTmp)
@@ -513,7 +645,7 @@ func RunDaemon(cfg DaemonConfig) error {
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
 
 	go func() {
-		_ = t2sCmd.Wait()
+		<-t2sDone
 		select {
 		case <-stopCh:
 		default:

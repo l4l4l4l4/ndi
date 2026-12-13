@@ -1382,7 +1382,7 @@ doneFlags:
 		argv := append([]string{texecBin, tomoyo.SelfDomainPath, dom, "--"}, cmdArgs...)
 		if nsPID > 0 {
 			var werr error
-			argv, werr = wrapWithNetns(nsPID, argv)
+			argv, werr = wrapWithNetns(projTmp, nsPID, argv)
 			if werr != nil {
 				notifyError(fmt.Sprintf("ndi: project %s: %v", name, werr))
 				return 1
@@ -1413,7 +1413,7 @@ doneFlags:
 	tmuxArgs := []string{texecBin, tomoyo.SelfDomainPath, dom, "--", tmuxBin, "new-session", "-A", "-s", name, "-c", root}
 	if nsPID > 0 && cfg.suspendTimeout <= 0 {
 		var werr error
-		tmuxArgs, werr = wrapWithNetns(nsPID, tmuxArgs)
+		tmuxArgs, werr = wrapWithNetns(projTmp, nsPID, tmuxArgs)
 		if werr != nil {
 			notifyError(fmt.Sprintf("ndi: project %s: %v", name, werr))
 			return 1
@@ -1515,7 +1515,7 @@ func ensureProjectScope(cfg envCfg, name, root, dom, projTmp string, projEnv []s
 		tmuxBin, "new-session", "-d", "-s", name, "-c", root,
 	}
 	if nsPID > 0 {
-		if wrapped, werr := wrapWithNetns(nsPID, innerCmd); werr == nil {
+		if wrapped, werr := wrapWithNetns(projTmp, nsPID, innerCmd); werr == nil {
 			innerCmd = wrapped
 		}
 	}
@@ -2545,6 +2545,8 @@ func main() {
 		os.Exit(cmdNetproxyDaemon(cfg, os.Args[2:]))
 	case "netns-init":
 		os.Exit(cmdNetnsInit(os.Args[2:]))
+	case "netns-enter":
+		os.Exit(cmdNetnsEnter(os.Args[2:]))
 	case "open":
 		os.Exit(cmdOpen(os.Args[2:]))
 	case "pick":
