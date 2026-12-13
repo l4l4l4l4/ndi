@@ -1411,7 +1411,7 @@ doneFlags:
 		ensureProjectScope(cfg, name, root, dom, projTmp, env, texecBin, tmuxBin, nsPID)
 	}
 	tmuxArgs := []string{texecBin, tomoyo.SelfDomainPath, dom, "--", tmuxBin, "new-session", "-A", "-s", name, "-c", root}
-	if nsPID > 0 && cfg.suspendTimeout <= 0 {
+	if nsPID > 0 {
 		var werr error
 		tmuxArgs, werr = wrapWithNetns(projTmp, nsPID, tmuxArgs)
 		if werr != nil {

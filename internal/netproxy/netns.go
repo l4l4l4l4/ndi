@@ -466,6 +466,7 @@ func RunDaemon(cfg DaemonConfig) error {
 		"--tun-sock", tunSock,
 		"--dns-sock", dnsSock,
 	)
+	netnsCmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
 	var netnsStderr bytes.Buffer
 	netnsCmd.Stderr = &netnsStderr
 	if err := netnsCmd.Start(); err != nil {
@@ -535,6 +536,7 @@ func RunDaemon(cfg DaemonConfig) error {
 		"--loglevel", "error",
 	)
 	t2sCmd.ExtraFiles = []*os.File{tunFile}
+	t2sCmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
 	t2sCmd.Stderr = os.Stderr
 	if err := t2sCmd.Start(); err != nil {
 		return fmt.Errorf("start tun2socks: %w", err)
