@@ -43,6 +43,7 @@ type Policy struct {
 	HostLocalhost bool
 	Audio         bool
 	GPU           bool
+	DenyGPU       bool
 	Camera        bool
 }
 
@@ -174,6 +175,8 @@ func ParseFile(path, home string) (Policy, error) {
 			if len(fields) >= 2 {
 				if fields[1] == "internet" && len(fields) == 2 {
 					p.DenyInternet = true
+				} else if fields[1] == "gpu" && len(fields) == 2 {
+					p.DenyGPU = true
 				} else if fields[1] == "unix" && len(fields) >= 3 {
 					p.Deny = appendUnique(p.Deny, cleanPattern(ExpandHome(strings.Join(fields[2:], " "), home)))
 				} else if fields[1] == "dbus" && len(fields) == 4 && fields[2] == "talk" {
@@ -258,6 +261,7 @@ func Merge(base, extra Policy) Policy {
 		HostLocalhost: base.HostLocalhost || extra.HostLocalhost,
 		Audio:         base.Audio || extra.Audio,
 		GPU:          base.GPU || extra.GPU,
+		DenyGPU:      base.DenyGPU || extra.DenyGPU,
 		Camera:       base.Camera || extra.Camera,
 	}
 	if extra.Root != "" {

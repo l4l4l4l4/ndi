@@ -1100,7 +1100,7 @@ func cmdApp(cfg envCfg, args []string) int {
 			bargs = append(bargs, "--ro-bind", p, p)
 		}
 	}
-	if pol.GPU {
+	if pol.GPU && !pol.DenyGPU {
 		if _, err := os.Stat("/dev/dri"); err == nil {
 			bargs = append(bargs, "--dev-bind", "/dev/dri", "/dev/dri")
 		}
@@ -1444,6 +1444,7 @@ doneFlags:
 	env = setEnv(env, "XDG_CACHE_HOME", filepath.Join(projState, "cache"))
 	env = setEnv(env, "XDG_STATE_HOME", filepath.Join(projState, "state"))
 	env = setEnv(env, "ZSH_COMPDUMP", filepath.Join(projState, "cache/zcompdump"))
+	env = setEnv(env, "CUDA_CACHE_PATH", filepath.Join(projState, "cache/nv"))
 	env = unsetEnv(env, "TMUX")
 
 	var proxyClean func()
@@ -2141,10 +2142,10 @@ func cmdEdit(cfg envCfg, args []string) int {
 	}
 	target := filepath.Join(cfg.configDir, rel)
 
-	// Quick action menu: open in editor, add folder, or toggle internet/camera.
+	// Quick action menu: open in editor, add folder, or toggle internet/gpu/camera.
 	act, err := runFuzzel(context.Background(), "edit",
-		[]string{"--dmenu", "--lines=5", "--prompt", rel + "> "},
-		"Edit file\nAdd folder (ro)\nAdd folder (rw)\nAllow internet\nAllow camera\n")
+		[]string{"--dmenu", "--lines=6", "--prompt", rel + "> "},
+		"Edit file\nAdd folder (ro)\nAdd folder (rw)\nAllow internet\nAllow GPU\nAllow camera\n")
 	if err != nil || act == "" {
 		return 0
 	}
@@ -2177,6 +2178,8 @@ func cmdEdit(cfg envCfg, args []string) int {
 		}
 	case "Allow internet":
 		_ = config.AppendRule(target, "internet", -1, -1)
+	case "Allow GPU":
+		_ = config.AppendRule(target, "gpu", -1, -1)
 	case "Allow camera":
 		_ = config.AppendRule(target, "camera", -1, -1)
 	}
@@ -2323,7 +2326,16 @@ func formatPromptHeader(ev promptEvent, home string) string {
 		}
 	}
 	what := ev.Operation + ": " + strings.Join(ev.Args, " ")
-	if ev.Type == "network" && len(ev.Args) >= 4 && ev.Args[0] == "inet" {
+	if tomoyo.IsGPURequest(ev.Type, ev.Operation, ev.Args) {
+		if ev.Type == "network" && len(ev.Args) >= 3 {
+			what = fmt.Sprintf("gpu: unix %s", config.ContractHome(ev.Args[2], home))
+		} else if ev.Type == "file" {
+			paths := tomoyo.FilePathArgs(ev.Operation, ev.Args)
+			if len(paths) >= 1 {
+				what = fmt.Sprintf("gpu: %s %s", ev.Operation, paths[0])
+			}
+		}
+	} else if ev.Type == "network" && len(ev.Args) >= 4 && ev.Args[0] == "inet" {
 		what = fmt.Sprintf("internet: %s:%s (%s)", ev.Args[2], ev.Args[3], ev.Args[1])
 	} else if ev.Type == "network" && len(ev.Args) >= 3 && ev.Args[0] == "unix" {
 		what = fmt.Sprintf("unix socket: %s", config.ContractHome(ev.Args[2], home))
@@ -2446,7 +2458,7 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 	} else {
 		choices = append(choices, fmt.Sprintf("Allow (%s)", ev.Name))
 	}
-	if ev.Type == "file" {
+	if ev.Type == "file" && !tomoyo.IsGPURequest(ev.Type, ev.Operation, ev.Args) {
 		choices = append(choices, "Folder…")
 	}
 	choices = append(choices, "Pattern…")

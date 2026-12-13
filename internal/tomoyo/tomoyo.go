@@ -310,6 +310,98 @@ func FilePathArgs(op string, args []string) []string {
 	return args[:1]
 }
 
+func isDeviceRWOp(op string) bool {
+	switch op {
+	case "read", "write", "append", "truncate", "getattr", "ioctl":
+		return true
+	}
+	return false
+}
+
+// IsGPUFile reports whether path is a GPU / CUDA / DRI device node or directory
+// governed by the `gpu` policy directive.
+func IsGPUFile(path string) bool {
+	p := strings.TrimRight(path, "/")
+	switch {
+	case p == "/dev/dri" || strings.HasPrefix(p, "/dev/dri/"):
+		return true
+	case p == "/dev/nvidia-caps" || strings.HasPrefix(p, "/dev/nvidia-caps/"):
+		return true
+	case p == "/dev/nvidia-caps-imex-channels" || strings.HasPrefix(p, "/dev/nvidia-caps-imex-channels/"):
+		return true
+	case p == "/dev/kfd":
+		return true
+	case strings.HasPrefix(p, "/dev/nvidia") && !strings.Contains(p[len("/dev/"):], "/"):
+		return true
+	}
+	return false
+}
+
+// IsGPUUnixSocket reports whether a Unix socket address is a GPU / CUDA runtime
+// socket governed by the `gpu` policy directive.
+func IsGPUUnixSocket(addr string) bool {
+	if strings.HasPrefix(addr, "@cuda-uvmfd-") {
+		return true
+	}
+	return addr == "/run/nvidia-persistenced/socket" || addr == "/var/run/nvidia-persistenced/socket"
+}
+
+// IsGPURequest reports whether a TOMOYO query corresponds to GPU / CUDA device
+// or runtime socket access governed by the `gpu` directive.
+func IsGPURequest(qType, op string, args []string) bool {
+	if qType == "file" && isDeviceRWOp(op) && len(args) > 0 {
+		paths := FilePathArgs(op, args)
+		if len(paths) == 0 {
+			return false
+		}
+		for _, p := range paths {
+			if !IsGPUFile(p) {
+				return false
+			}
+		}
+		return true
+	}
+	if qType == "network" && len(args) >= 3 && args[0] == "unix" {
+		addr := args[2]
+		if strings.HasPrefix(addr, "@cuda-uvmfd-") {
+			return true
+		}
+		if (addr == "/run/nvidia-persistenced/socket" || addr == "/var/run/nvidia-persistenced/socket") &&
+			args[1] == "stream" && op == "connect" {
+			return true
+		}
+	}
+	return false
+}
+
+// IsCameraRequest reports whether a TOMOYO query corresponds to camera device
+// access governed by the `camera` directive.
+func IsCameraRequest(qType, op string, args []string) bool {
+	if qType != "file" || len(args) == 0 {
+		return false
+	}
+	paths := FilePathArgs(op, args)
+	if len(paths) == 0 {
+		return false
+	}
+	for _, raw := range paths {
+		p := strings.TrimRight(raw, "/")
+		switch {
+		case (strings.HasPrefix(p, "/dev/video") || strings.HasPrefix(p, "/dev/media")) && !strings.Contains(p[len("/dev/"):], "/"):
+			if !isDeviceRWOp(op) {
+				return false
+			}
+		case p == "/dev/v4l" || strings.HasPrefix(p, "/dev/v4l/") || p == "/dev/media" || strings.HasPrefix(p, "/dev/media/"):
+			if op != "read" && op != "getattr" {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // ExpandPathPatterns converts a plain path or glob pattern into TOMOYO pathname patterns.
 // Plain paths cover the path itself plus any directory subtree at arbitrary depth.
 // Globs support '*' (within or across segments via suffix), '**' (any depth), and '?'.
@@ -613,12 +705,6 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 			addDom(dom, fmt.Sprintf("network unix stream connect /run/user/%d/bus", s.uid))
 			addDom(dom, fmt.Sprintf(`network unix stream connect /run/user/%d/ndi-app-\*/\*`, s.uid))
 			addDom(dom, "network unix stream connect /run/udev/control")
-			if p.GPU {
-				addDom(dom, `file read/write/append/truncate /dev/dri/\*`)
-				addDom(dom, `file read/write/append/truncate /dev/dri/\{\*\}/\*`)
-				addDom(dom, `file read/write/append/truncate /dev/nvidia\*`)
-				addDom(dom, `file read/write/append/truncate /dev/nvidia-caps/\*`)
-			}
 			if p.Audio || p.Camera {
 				addDom(dom, fmt.Sprintf("network unix stream connect /run/user/%d/pipewire-0", s.uid))
 			}
@@ -626,6 +712,24 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 				addDom(dom, fmt.Sprintf("network unix stream connect /run/user/%d/pulse/native", s.uid))
 				addDom(dom, "network unix stream connect /var/run/pulse/native")
 			}
+		}
+		if p.GPU && !p.DenyGPU {
+			addDom(dom, `file read /dev/dri/`)
+			addDom(dom, `file read /dev/dri/\*/`)
+			addDom(dom, `file read /dev/dri/\{\*\}/\*/`)
+			addDom(dom, `file read/write/append/truncate /dev/dri/\*`)
+			addDom(dom, `file read/write/append/truncate /dev/dri/\{\*\}/\*`)
+			addDom(dom, `file read/write/append/truncate /dev/nvidia\*`)
+			addDom(dom, `file read /dev/nvidia-caps/`)
+			addDom(dom, `file read/write/append/truncate /dev/nvidia-caps/\*`)
+			addDom(dom, `file read /dev/nvidia-caps-imex-channels/`)
+			addDom(dom, `file read/write/append/truncate /dev/nvidia-caps-imex-channels/\*`)
+			addDom(dom, `file read/write/append/truncate /dev/kfd`)
+			addDom(dom, `network unix stream bind/listen/connect \000cuda-uvmfd-\*`)
+			addDom(dom, `network unix dgram bind/send \000cuda-uvmfd-\*`)
+			addDom(dom, `network unix seqpacket bind/listen/connect \000cuda-uvmfd-\*`)
+			addDom(dom, `network unix stream connect /run/nvidia-persistenced/socket`)
+			addDom(dom, `network unix stream connect /var/run/nvidia-persistenced/socket`)
 		}
 		if p.Camera {
 			addDom(dom, `file read/write/append/truncate /dev/video\*`)

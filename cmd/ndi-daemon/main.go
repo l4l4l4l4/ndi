@@ -104,6 +104,7 @@ type daemon struct {
 
 type liveRule struct {
 	internet bool
+	gpu      bool
 	unix     string
 	path     string
 	rw       bool
@@ -267,6 +268,13 @@ func (d *daemon) storeAllows(kind, name, prog string, q tomoyo.Request) bool {
 		return false
 	}
 
+	if pol.GPU && !pol.DenyGPU && tomoyo.IsGPURequest(q.Type, q.Operation, q.Args) {
+		return true
+	}
+	if pol.Camera && tomoyo.IsCameraRequest(q.Type, q.Operation, q.Args) {
+		return true
+	}
+
 	if q.Type == "network" && len(q.Args) > 0 {
 		if q.Args[0] == "inet" {
 			if pol.Internet {
@@ -313,6 +321,9 @@ func (d *daemon) storeDenies(kind, name, prog string, q tomoyo.Request) bool {
 	pol, ok := d.effectivePolicy(kind, name, prog)
 	if !ok {
 		return false
+	}
+	if pol.DenyGPU && tomoyo.IsGPURequest(q.Type, q.Operation, q.Args) {
+		return true
 	}
 	if q.Type == "dbus" && len(q.Args) > 0 {
 		return config.PolicyDeniesDBus(pol, q.Operation, q.Args[0])
@@ -734,6 +745,14 @@ func (d *daemon) decideInteractive(ctx context.Context, kind, name, prog, qType,
 	}
 }
 
+func isNoWidenDir(dir, home string) bool {
+	switch dir {
+	case "/", "/dev", "/etc", "/proc", "/sys", "/run", "/var/run", "/tmp", home:
+		return true
+	}
+	return false
+}
+
 func (d *daemon) isExactFilePath(path string) bool {
 	d.storeMu.RLock()
 	roots := d.defs.Base.ExactPaths
@@ -806,136 +825,145 @@ func (d *daemon) applyDecision(dec Decision) error {
 	var ruleLine string
 	var lr liveRule
 
-	switch ev.Type {
-	case "network":
-		if len(ev.Args) > 0 && ev.Args[0] == "inet" {
-			if denyAlways {
-				ruleLine = "deny internet"
-			} else {
-				ruleLine = "internet"
-			}
-			lr.internet = true
-		} else if len(ev.Args) >= 3 && ev.Args[0] == "unix" {
-			sock := ev.Args[2]
-			if dec.Action == "pattern" && dec.Value != "" {
-				sock = config.ExpandHome(dec.Value, d.home)
-			}
-			if denyAlways {
-				ruleLine = "deny unix " + config.ContractHome(sock, d.home)
-			} else {
-				ruleLine = "unix " + config.ContractHome(sock, d.home)
-			}
-			lr.unix = sock
+	if (dec.Action == "allow" || dec.Action == "deny-always") && tomoyo.IsGPURequest(ev.Type, ev.Operation, ev.Args) {
+		if denyAlways {
+			ruleLine = "deny gpu"
+		} else {
+			ruleLine = "gpu"
 		}
-	case "file":
-		paths := tomoyo.FilePathArgs(ev.Operation, ev.Args)
-		if len(paths) == 0 {
-			pq.finish(false)
-			return errors.New("missing file path")
-		}
-		rw := !isReadOnlyOp(ev.Operation)
-		if dec.Mode == "rw" {
-			rw = true
-		} else if dec.Mode == "ro" {
-			rw = false
-		}
-		path := paths[0]
-		if len(paths) >= 2 {
-			// For 2-path ops (link/rename/pivot_root), target whichever path isn't already allowed.
-			if pol, ok := d.effectivePolicy(ev.Kind, ev.Name, ev.Program); ok {
-				ro := isReadOnlyOp(ev.Operation)
-				if policyAllowsPath(pol, paths[0], ro) && !policyAllowsPath(pol, paths[1], ro) {
-					path = paths[1]
+		lr.gpu = true
+	} else {
+		switch ev.Type {
+		case "network":
+			if len(ev.Args) > 0 && ev.Args[0] == "inet" {
+				if denyAlways {
+					ruleLine = "deny internet"
+				} else {
+					ruleLine = "internet"
+				}
+				lr.internet = true
+			} else if len(ev.Args) >= 3 && ev.Args[0] == "unix" {
+				sock := ev.Args[2]
+				if dec.Action == "pattern" && dec.Value != "" {
+					sock = config.ExpandHome(dec.Value, d.home)
+				}
+				if denyAlways {
+					ruleLine = "deny unix " + config.ContractHome(sock, d.home)
+				} else {
+					ruleLine = "unix " + config.ContractHome(sock, d.home)
+				}
+				lr.unix = sock
+			}
+		case "file":
+			paths := tomoyo.FilePathArgs(ev.Operation, ev.Args)
+			if len(paths) == 0 {
+				pq.finish(false)
+				return errors.New("missing file path")
+			}
+			rw := !isReadOnlyOp(ev.Operation)
+			if dec.Mode == "rw" {
+				rw = true
+			} else if dec.Mode == "ro" {
+				rw = false
+			}
+			path := paths[0]
+			if len(paths) >= 2 {
+				// For 2-path ops (link/rename/pivot_root), target whichever path isn't already allowed.
+				if pol, ok := d.effectivePolicy(ev.Kind, ev.Name, ev.Program); ok {
+					ro := isReadOnlyOp(ev.Operation)
+					if policyAllowsPath(pol, paths[0], ro) && !policyAllowsPath(pol, paths[1], ro) {
+						path = paths[1]
+					}
 				}
 			}
-		}
-		switch dec.Action {
-		case "folder":
-			if dec.Value == "" {
-				pq.finish(false)
-				return errors.New("empty folder")
-			}
-			path = filepath.Clean(config.ExpandHome(dec.Value, d.home))
-		case "pattern":
-			if dec.Value == "" {
-				pq.finish(false)
-				return errors.New("empty pattern")
-			}
-			path = config.ExpandHome(dec.Value, d.home)
-		case "allow", "deny-always":
-			// Scope single file access (including not-yet-created files on create/mksock)
-			// to its parent directory so sibling/temp files don't immediately re-prompt.
-			// Never call os.Lstat(path) during directory-mutating ops (create/unlink/rename/...)
-			// because the sleeping task holds inode_lock(parent_dir) in the kernel, which
-			// would deadlock ndi-daemon until /decide times out.
-			isNonDir := false
-			if isDirMutatingOp(ev.Operation) {
-				isNonDir = !strings.HasSuffix(path, "/") && ev.Operation != "mkdir" && ev.Operation != "rmdir"
-			} else {
-				st, err := os.Lstat(path)
-				isNonDir = (err == nil && !st.IsDir()) ||
-					(errors.Is(err, os.ErrNotExist) && !strings.HasSuffix(path, "/"))
-			}
-			if isNonDir && !d.isExactFilePath(path) {
-				dir := filepath.Dir(path)
-				if dir != "/" && dir != d.home {
-					path = dir
+			switch dec.Action {
+			case "folder":
+				if dec.Value == "" {
+					pq.finish(false)
+					return errors.New("empty folder")
+				}
+				path = filepath.Clean(config.ExpandHome(dec.Value, d.home))
+			case "pattern":
+				if dec.Value == "" {
+					pq.finish(false)
+					return errors.New("empty pattern")
+				}
+				path = config.ExpandHome(dec.Value, d.home)
+			case "allow", "deny-always":
+				// Scope single file access (including not-yet-created files on create/mksock)
+				// to its parent directory so sibling/temp files don't immediately re-prompt.
+				// Never call os.Lstat(path) during directory-mutating ops (create/unlink/rename/...)
+				// because the sleeping task holds inode_lock(parent_dir) in the kernel, which
+				// would deadlock ndi-daemon until /decide times out.
+				isNonDir := false
+				if isDirMutatingOp(ev.Operation) {
+					isNonDir = !strings.HasSuffix(path, "/") && ev.Operation != "mkdir" && ev.Operation != "rmdir"
+				} else {
+					st, err := os.Lstat(path)
+					isNonDir = (err == nil && !st.IsDir()) ||
+						(errors.Is(err, os.ErrNotExist) && !strings.HasSuffix(path, "/"))
+				}
+				if isNonDir && !d.isExactFilePath(path) {
+					dir := filepath.Dir(path)
+					if !isNoWidenDir(dir, d.home) {
+						path = dir
+					}
 				}
 			}
-		}
-		if denyAlways {
-			ruleLine = "deny " + config.ContractHome(path, d.home)
-			lr.path = path
-			lr.rw = true
-		} else {
-			verb := "ro"
-			if rw {
-				verb = "rw"
+			if denyAlways {
+				ruleLine = "deny " + config.ContractHome(path, d.home)
+				lr.path = path
+				lr.rw = true
+			} else {
+				verb := "ro"
+				if rw {
+					verb = "rw"
+				}
+				ruleLine = verb + " " + config.ContractHome(path, d.home)
+				lr.path = path
+				lr.rw = rw
 			}
-			ruleLine = verb + " " + config.ContractHome(path, d.home)
-			lr.path = path
-			lr.rw = rw
+		case "dbus":
+			if len(ev.Args) == 0 || (ev.Operation != "talk" && ev.Operation != "own") {
+				pq.finish(false)
+				return errors.New("invalid dbus query")
+			}
+			target := strings.TrimSpace(ev.Args[0])
+			if dec.Action == "pattern" && strings.TrimSpace(dec.Value) != "" {
+				target = strings.TrimSpace(dec.Value)
+			}
+			if target == "" || strings.ContainsAny(target, " \t\r\n") {
+				pq.finish(false)
+				return errors.New("invalid dbus name")
+			}
+			if denyAlways {
+				ruleLine = "deny dbus " + ev.Operation + " " + target
+			} else {
+				ruleLine = "dbus " + ev.Operation + " " + target
+			}
+			lr.dbusOp = ev.Operation
+			lr.dbusName = target
+		case "gpg":
+			if len(ev.Args) == 0 || (ev.Operation != "decrypt" && ev.Operation != "sign" && ev.Operation != "auth") {
+				pq.finish(false)
+				return errors.New("invalid gpg query")
+			}
+			target := strings.ToUpper(strings.TrimSpace(ev.Args[0]))
+			if dec.Action == "pattern" && strings.TrimSpace(dec.Value) != "" {
+				target = strings.ToUpper(strings.TrimSpace(dec.Value))
+			}
+			if target == "" || strings.ContainsAny(target, " \t\r\n") {
+				pq.finish(false)
+				return errors.New("invalid gpg key pattern")
+			}
+			if denyAlways {
+				ruleLine = "deny gpg " + ev.Operation + " " + target
+			} else {
+				ruleLine = "gpg " + ev.Operation + " " + target
+			}
+			lr.gpgOp = ev.Operation
+			lr.gpgKey = target
 		}
-	case "dbus":
-		if len(ev.Args) == 0 || (ev.Operation != "talk" && ev.Operation != "own") {
-			pq.finish(false)
-			return errors.New("invalid dbus query")
-		}
-		target := strings.TrimSpace(ev.Args[0])
-		if dec.Action == "pattern" && strings.TrimSpace(dec.Value) != "" {
-			target = strings.TrimSpace(dec.Value)
-		}
-		if target == "" || strings.ContainsAny(target, " \t\r\n") {
-			pq.finish(false)
-			return errors.New("invalid dbus name")
-		}
-		if denyAlways {
-			ruleLine = "deny dbus " + ev.Operation + " " + target
-		} else {
-			ruleLine = "dbus " + ev.Operation + " " + target
-		}
-		lr.dbusOp = ev.Operation
-		lr.dbusName = target
-	case "gpg":
-		if len(ev.Args) == 0 || (ev.Operation != "decrypt" && ev.Operation != "sign" && ev.Operation != "auth") {
-			pq.finish(false)
-			return errors.New("invalid gpg query")
-		}
-		target := strings.ToUpper(strings.TrimSpace(ev.Args[0]))
-		if dec.Action == "pattern" && strings.TrimSpace(dec.Value) != "" {
-			target = strings.ToUpper(strings.TrimSpace(dec.Value))
-		}
-		if target == "" || strings.ContainsAny(target, " \t\r\n") {
-			pq.finish(false)
-			return errors.New("invalid gpg key pattern")
-		}
-		if denyAlways {
-			ruleLine = "deny gpg " + ev.Operation + " " + target
-		} else {
-			ruleLine = "gpg " + ev.Operation + " " + target
-		}
-		lr.gpgOp = ev.Operation
-		lr.gpgKey = target
 	}
 
 	var persistErr error
@@ -995,6 +1023,9 @@ func (d *daemon) applyDecision(dec Decision) error {
 }
 
 func matchLive(r liveRule, q tomoyo.Request) bool {
+	if r.gpu && tomoyo.IsGPURequest(q.Type, q.Operation, q.Args) {
+		return true
+	}
 	if q.Type == "network" && len(q.Args) > 0 {
 		if r.internet && q.Args[0] == "inet" {
 			return true

@@ -129,6 +129,8 @@ let
       gpgDecrypt = mkOption { type = types.listOf types.str; default = [ ]; };
       gpgSign = mkOption { type = types.listOf types.str; default = [ ]; };
       gpgAuth = mkOption { type = types.listOf types.str; default = [ ]; };
+      gpu = mkOption { type = types.bool; default = false; };
+      camera = mkOption { type = types.bool; default = false; };
       internet = mkOption { type = types.bool; default = false; };
       localhost = mkOption { type = types.bool; default = false; };
       extraConfig = mkOption { type = types.lines; default = ""; };
@@ -525,6 +527,8 @@ in
         gpgDecrypt = mkOption { type = types.listOf types.str; default = [ ]; };
         gpgSign = mkOption { type = types.listOf types.str; default = [ ]; };
         gpgAuth = mkOption { type = types.listOf types.str; default = [ ]; };
+        gpu = mkOption { type = types.bool; default = false; };
+        camera = mkOption { type = types.bool; default = false; };
         internet = mkOption { type = types.bool; default = false; };
         localhost = mkOption { type = types.bool; default = false; };
         hostLocalhost = mkOption { type = types.bool; default = false; };

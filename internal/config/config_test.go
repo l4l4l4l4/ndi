@@ -188,3 +188,22 @@ func TestProxyDirectives(t *testing.T) {
 		t.Fatalf("unexpected replaced directives: %+v", pol2)
 	}
 }
+
+func TestDenyGPUDirective(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "apps", "nogpu")
+	if err := AppendRule(path, "deny gpu", -1, -1); err != nil {
+		t.Fatalf("AppendRule: %v", err)
+	}
+	pol, err := ParseFile(path, "/home/alice")
+	if err != nil {
+		t.Fatalf("ParseFile: %v", err)
+	}
+	if !pol.DenyGPU {
+		t.Fatalf("expected DenyGPU=true, got %+v", pol)
+	}
+	merged := Merge(Policy{GPU: true}, pol)
+	if !merged.GPU || !merged.DenyGPU {
+		t.Fatalf("expected merged GPU=true DenyGPU=true, got %+v", merged)
+	}
+}

@@ -627,3 +627,141 @@ func TestProjectProxyDomainAllowsInetWithoutLeakingToDirectDomain(t *testing.T) 
 		}
 	}
 }
+
+func TestCompileGPUForProjectsAndApps(t *testing.T) {
+	s := NewSyncer(1000, "/home/u")
+	st := config.Store{
+		Apps: map[string]config.Policy{
+			"blender": {},
+			"nogpu":   {DenyGPU: true},
+		},
+		Projects: map[string]config.ProjectSpec{
+			"aitorch": {
+				Name: "aitorch",
+				Base: config.Policy{
+					Root: "/home/u/projects/aitorch",
+					GPU:  true,
+				},
+				Programs: map[string]config.Policy{
+					"python":   {},
+					"cpu-only": {DenyGPU: true},
+				},
+			},
+			"plain": {
+				Name: "plain",
+				Base: config.Policy{
+					Root: "/home/u/projects/plain",
+				},
+				Programs: map[string]config.Policy{
+					"nvtool": {GPU: true},
+				},
+			},
+		},
+	}
+	defs := Defaults{
+		App: config.Policy{GPU: true},
+	}
+	_, doms := s.Compile(st, defs)
+
+	wantGPU := []string{
+		`file read /dev/dri/`,
+		`file read /dev/dri/\*/`,
+		`file read/write/append/truncate /dev/dri/\*`,
+		`file read/write/append/truncate /dev/dri/\{\*\}/\*`,
+		`file read/write/append/truncate /dev/nvidia\*`,
+		`file read /dev/nvidia-caps/`,
+		`file read/write/append/truncate /dev/nvidia-caps/\*`,
+		`file read /dev/nvidia-caps-imex-channels/`,
+		`file read/write/append/truncate /dev/nvidia-caps-imex-channels/\*`,
+		`file read/write/append/truncate /dev/kfd`,
+		`network unix stream bind/listen/connect \000cuda-uvmfd-\*`,
+		`network unix dgram bind/send \000cuda-uvmfd-\*`,
+		`network unix seqpacket bind/listen/connect \000cuda-uvmfd-\*`,
+		`network unix stream connect /run/nvidia-persistenced/socket`,
+		`network unix stream connect /var/run/nvidia-persistenced/socket`,
+	}
+
+	// Project with `gpu`, its proxy domain, its inherited prog subdomain,
+	// per-program `gpu` in plain project, and default-gpu app must all get full GPU/CUDA rules.
+	for _, dom := range []string{
+		AppDomain("blender"),
+		ProjectDomain("aitorch"),
+		ProjectProxyDomain("aitorch"),
+		ProjectProgDomain("aitorch", "python"),
+		ProjectProxyProgDomain("aitorch", "python"),
+		ProjectProgDomain("plain", "nvtool"),
+		ProjectProxyProgDomain("plain", "nvtool"),
+	} {
+		rules := doms[dom]
+		if rules == nil {
+			t.Fatalf("missing domain %s", dom)
+		}
+		for _, want := range wantGPU {
+			if !rules[want] {
+				t.Fatalf("domain %s missing GPU rule %q", dom, want)
+			}
+		}
+	}
+
+	// Plain project base, `deny gpu` app, and `deny gpu` program subdomain must NOT have GPU rules.
+	for _, dom := range []string{
+		AppDomain("nogpu"),
+		ProjectDomain("plain"),
+		ProjectProxyDomain("plain"),
+		ProjectProgDomain("aitorch", "cpu-only"),
+		ProjectProxyProgDomain("aitorch", "cpu-only"),
+	} {
+		rules := doms[dom]
+		for _, bad := range wantGPU {
+			if rules[bad] {
+				t.Fatalf("domain %s must not have GPU rule %q", dom, bad)
+			}
+		}
+	}
+}
+
+func TestIsGPURequest(t *testing.T) {
+	allowCases := []struct {
+		qType, op string
+		args      []string
+	}{
+		{"file", "read", []string{"/dev/nvidiactl"}},
+		{"file", "write", []string{"/dev/nvidia0"}},
+		{"file", "read", []string{"/dev/nvidia-uvm"}},
+		{"file", "write", []string{"/dev/nvidia-uvm-tools"}},
+		{"file", "read", []string{"/dev/nvidia-modeset"}},
+		{"file", "read", []string{"/dev/nvidia-caps/"}},
+		{"file", "read", []string{"/dev/nvidia-caps/nvidia-cap1"}},
+		{"file", "write", []string{"/dev/nvidia-caps-imex-channels/channel0"}},
+		{"file", "read", []string{"/dev/dri/"}},
+		{"file", "write", []string{"/dev/dri/renderD128"}},
+		{"file", "read", []string{"/dev/dri/by-path/pci-0000:01:00.0-render"}},
+		{"file", "write", []string{"/dev/kfd"}},
+		{"network", "bind", []string{"unix", "stream", "@cuda-uvmfd-4026531836-1498812"}},
+		{"network", "connect", []string{"unix", "stream", "/run/nvidia-persistenced/socket"}},
+		{"network", "connect", []string{"unix", "stream", "/var/run/nvidia-persistenced/socket"}},
+	}
+	for _, tc := range allowCases {
+		if !IsGPURequest(tc.qType, tc.op, tc.args) {
+			t.Errorf("IsGPURequest(%q, %q, %v) = false, want true", tc.qType, tc.op, tc.args)
+		}
+	}
+
+	denyCases := []struct {
+		qType, op string
+		args      []string
+	}{
+		{"file", "read", []string{"/dev/nvme0n1"}},
+		{"file", "read", []string{"/dev/video0"}},
+		{"file", "read", []string{"/dev/"}},
+		{"file", "unlink", []string{"/dev/nvidia0"}},
+		{"file", "execute", []string{"/dev/nvidia0"}},
+		{"network", "connect", []string{"unix", "stream", "@/tmp/.X11-unix/X0"}},
+		{"network", "bind", []string{"unix", "stream", "/run/nvidia-persistenced/socket"}},
+	}
+	for _, tc := range denyCases {
+		if IsGPURequest(tc.qType, tc.op, tc.args) {
+			t.Errorf("IsGPURequest(%q, %q, %v) = true, want false", tc.qType, tc.op, tc.args)
+		}
+	}
+}

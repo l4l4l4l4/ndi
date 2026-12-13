@@ -388,4 +388,30 @@ func TestFindExistingProjectConID(t *testing.T) {
 	}
 }
 
+func TestFormatPromptHeaderGPU(t *testing.T) {
+	evFile := promptEvent{
+		Kind:      "project",
+		Name:      "autocad",
+		Program:   "python3",
+		Type:      "file",
+		Operation: "read",
+		Args:      []string{"/dev/nvidiactl"},
+	}
+	if got, want := formatPromptHeader(evFile, "/home/u"), "project: autocad · python3\ngpu: read /dev/nvidiactl"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+
+	evUnix := promptEvent{
+		Kind:      "project",
+		Name:      "autocad",
+		Program:   "python3",
+		Type:      "network",
+		Operation: "bind",
+		Args:      []string{"unix", "stream", "@cuda-uvmfd-4026531836-1498812"},
+	}
+	if got, want := formatPromptHeader(evUnix, "/home/u"), "project: autocad · python3\ngpu: unix @cuda-uvmfd-4026531836-1498812"; got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
 

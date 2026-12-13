@@ -786,3 +786,152 @@ func TestProxyDomainAllowsInetWithoutPrompt(t *testing.T) {
 		t.Fatalf("deny internet must still block inet even in proxy domain")
 	}
 }
+
+func TestGPUInteractivePromptGrantsGPUAndDrainsCUDAQueries(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	cfgDir := filepath.Join(home, ".config/ndi")
+	d := &daemon{
+		uid:         uint32(os.Getuid()),
+		gid:         uint32(os.Getgid()),
+		home:        home,
+		configDir:   cfgDir,
+		projectsDir: filepath.Join(home, "projects"),
+		syncCh:      make(chan struct{}, 1),
+		pending:     make(map[string]*pendingQuery),
+		notify:      make(chan struct{}),
+		store: config.Store{
+			Projects: map[string]config.ProjectSpec{
+				"autocad": {Name: "autocad", Base: config.Policy{Root: filepath.Join(home, "projects/autocad")}},
+			},
+		},
+	}
+
+	reqs := []struct {
+		tok string
+		req tomoyo.Request
+	}{
+		{"g1", tomoyo.Request{Type: "file", Operation: "read", Args: []string{"/dev/nvidiactl"}}},
+		{"g2", tomoyo.Request{Type: "file", Operation: "write", Args: []string{"/dev/nvidiactl"}}},
+		{"g3", tomoyo.Request{Type: "file", Operation: "write", Args: []string{"/dev/nvidia-uvm"}}},
+		{"g4", tomoyo.Request{Type: "network", Operation: "bind", Args: []string{"unix", "stream", "@cuda-uvmfd-4026531836-1498812"}}},
+		{"g5", tomoyo.Request{Type: "file", Operation: "read", Args: []string{"/dev/dri/renderD128"}}},
+	}
+	pqs := make(map[string]*pendingQuery, len(reqs))
+	for _, r := range reqs {
+		pq := &pendingQuery{
+			event: PromptEvent{
+				Token: r.tok, Kind: "project", Name: "autocad", Program: "python3",
+				Type: r.req.Type, Operation: r.req.Operation, Args: r.req.Args,
+			},
+			req:    r.req,
+			ctx:    context.Background(),
+			result: make(chan bool, 1),
+		}
+		d.pending[r.tok] = pq
+		pqs[r.tok] = pq
+	}
+
+	if err := d.applyDecision(Decision{Token: "g1", Action: "allow", Scope: "project"}); err != nil {
+		t.Fatalf("applyDecision allow gpu: %v", err)
+	}
+	for _, r := range reqs {
+		if got := <-pqs[r.tok].result; !got {
+			t.Fatalf("expected pending GPU/CUDA query %s (%+v) to be allowed", r.tok, r.req)
+		}
+	}
+
+	raw, err := os.ReadFile(filepath.Join(cfgDir, "projects/autocad/_project"))
+	if err != nil {
+		t.Fatalf("read persisted policy: %v", err)
+	}
+	got := string(raw)
+	if !strings.Contains(got, "gpu\n") {
+		t.Fatalf("expected 'gpu' directive persisted, got:\n%s", got)
+	}
+	if strings.Contains(got, "/dev") {
+		t.Fatalf("must NEVER widen GPU prompt to /dev, got:\n%s", got)
+	}
+
+	// Follow-up CUDA queries must be allowed immediately via storeAllows.
+	for _, q := range []tomoyo.Request{
+		{Type: "file", Operation: "write", Args: []string{"/dev/nvidia0"}},
+		{Type: "file", Operation: "read", Args: []string{"/dev/nvidia-caps/nvidia-cap1"}},
+		{Type: "network", Operation: "bind", Args: []string{"unix", "stream", "@cuda-uvmfd-4026531836-999999"}},
+	} {
+		if !d.storeAllows("project", "autocad", "python3", q) {
+			t.Fatalf("expected storeAllows to allow follow-up GPU query %+v", q)
+		}
+	}
+}
+
+func TestGPUInteractiveDenyAlwaysAndNoDevWidening(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	cfgDir := filepath.Join(home, ".config/ndi")
+	d := &daemon{
+		uid:         uint32(os.Getuid()),
+		gid:         uint32(os.Getgid()),
+		home:        home,
+		configDir:   cfgDir,
+		projectsDir: filepath.Join(home, "projects"),
+		syncCh:      make(chan struct{}, 1),
+		pending:     make(map[string]*pendingQuery),
+		notify:      make(chan struct{}),
+		defs: tomoyo.Defaults{
+			App: config.Policy{GPU: true},
+		},
+	}
+
+	// 1. Deny always on a GPU prompt writes `deny gpu`, overrides default GPU, and silently denies follow-ups.
+	gpuReq := tomoyo.Request{Type: "file", Operation: "read", Args: []string{"/dev/nvidia0"}}
+	pqGPU := &pendingQuery{
+		event:  PromptEvent{Token: "dg1", Kind: "app", Name: "nogpu", Type: "file", Operation: "read", Args: gpuReq.Args},
+		req:    gpuReq,
+		ctx:    context.Background(),
+		result: make(chan bool, 1),
+	}
+	d.pending["dg1"] = pqGPU
+	if err := d.applyDecision(Decision{Token: "dg1", Action: "deny-always"}); err != nil {
+		t.Fatalf("applyDecision deny-always gpu: %v", err)
+	}
+	if <-pqGPU.result {
+		t.Fatalf("expected deny-always gpu to return false")
+	}
+	raw, err := os.ReadFile(filepath.Join(cfgDir, "apps/nogpu"))
+	if err != nil {
+		t.Fatalf("read apps/nogpu: %v", err)
+	}
+	if !strings.Contains(string(raw), "deny gpu\n") {
+		t.Fatalf("expected 'deny gpu' in policy, got:\n%s", raw)
+	}
+	if d.storeAllows("app", "nogpu", "", gpuReq) {
+		t.Fatalf("deny gpu must override default app GPU")
+	}
+	if !d.storeDenies("app", "nogpu", "", tomoyo.Request{Type: "network", Operation: "bind", Args: []string{"unix", "stream", "@cuda-uvmfd-1-2"}}) {
+		t.Fatalf("deny gpu must silently deny follow-up CUDA unix socket queries")
+	}
+
+	// 2. Non-GPU device under /dev (e.g. /dev/ttyUSB0) must keep exact device path and NEVER widen to /dev.
+	devReq := tomoyo.Request{Type: "file", Operation: "write", Args: []string{"/dev/ttyUSB0"}}
+	pqDev := &pendingQuery{
+		event:  PromptEvent{Token: "d1", Kind: "project", Name: "serial", Program: "minicom", Type: "file", Operation: "write", Args: devReq.Args},
+		req:    devReq,
+		ctx:    context.Background(),
+		result: make(chan bool, 1),
+	}
+	d.pending["d1"] = pqDev
+	if err := d.applyDecision(Decision{Token: "d1", Action: "allow", Scope: "program"}); err != nil {
+		t.Fatalf("applyDecision allow /dev/ttyUSB0: %v", err)
+	}
+	if !<-pqDev.result {
+		t.Fatalf("expected allow /dev/ttyUSB0")
+	}
+	rawDev, err := os.ReadFile(filepath.Join(cfgDir, "projects/serial/minicom"))
+	if err != nil {
+		t.Fatalf("read projects/serial/minicom: %v", err)
+	}
+	if !strings.Contains(string(rawDev), "rw /dev/ttyUSB0\n") || strings.Contains(string(rawDev), "rw /dev\n") {
+		t.Fatalf("expected exact 'rw /dev/ttyUSB0' without widening to /dev, got:\n%s", rawDev)
+	}
+}
