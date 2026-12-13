@@ -349,4 +349,43 @@ func TestCompareProcessNetnsRejectsMismatchedNamespace(t *testing.T) {
 	}
 }
 
+func TestFindExistingProjectConID(t *testing.T) {
+	tree := []byte(`{
+		"id": 1,
+		"nodes": [
+			{
+				"id": 10,
+				"nodes": [
+					{"id": 200, "pid": 1001, "app_id": "chromium-browser"},
+					{"id": 201, "pid": 1002, "app_id": "foot"},
+					{"id": 202, "pid": 1003, "app_id": "foot"}
+				],
+				"floating_nodes": [
+					{"id": 301, "pid": 1004, "app_id": "foot"}
+				]
+			}
+		]
+	}`)
+	match := func(pid int, name string) bool {
+		return (pid == 1003 && name == "lutracad") || (pid == 1004 && name == "floatingproj")
+	}
+	if id, ok := findExistingProjectConID(tree, "lutracad", match); !ok || id != 202 {
+		t.Fatalf("lutracad: got (%d, %v), want (202, true)", id, ok)
+	}
+	if id, ok := findExistingProjectConID(tree, "floatingproj", match); !ok || id != 301 {
+		t.Fatalf("floatingproj: got (%d, %v), want (301, true)", id, ok)
+	}
+	if id, ok := findExistingProjectConID(tree, "missing", match); ok {
+		t.Fatalf("missing: expected false, got %d", id)
+	}
+	// Exact token matching must not confuse "lutracad" with "lutracad2".
+	raw := []byte("/bin/foot\x00--title=ndi: lutracad2\x00-e\x00tmux\x00")
+	if containsNullToken(raw, "--title=ndi: lutracad") {
+		t.Fatalf("containsNullToken matched prefix instead of exact token")
+	}
+	if !containsNullToken(raw, "--title=ndi: lutracad2") {
+		t.Fatalf("containsNullToken failed to match exact token")
+	}
+}
+
 

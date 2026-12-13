@@ -161,9 +161,14 @@ func RunNetnsInit(stateDir, tunSockPath, dnsSockPath, hostFwdSockPath string) er
 	// Replace /etc/resolv.conf (and systemd-resolved's upstream resolv.conf if
 	// present) with a clean read-only file pointing exclusively at our local
 	// FakeDNS stub (127.0.0.53), stripping host upstream DNS IPs and search domains.
-	if err := mountFakeResolvConf(stateDir); err != nil {
+	// Keep the backing file linked until netns-init exits: unlinking a bind-mounted
+	// tmpfs file causes Linux d_absolute_path() to return -EINVAL (d_unlinked),
+	// making TOMOYO fall back to "tmpfs:/ndi-netproxy/..." which is outside NDI_BASE_RO.
+	resolvPath, err := mountFakeResolvConf(stateDir)
+	if err != nil {
 		return fmt.Errorf("mount netns resolv.conf: %w", err)
 	}
+	defer os.Remove(resolvPath)
 
 	// Start local DNS stub listeners inside the netns (127.0.0.53:53 is mandatory;
 	// fail closed if it cannot bind).
@@ -236,25 +241,13 @@ func RunNetnsInit(stateDir, tunSockPath, dnsSockPath, hostFwdSockPath string) er
 	return nil
 }
 
-func mountFakeResolvConf(stateDir string) error {
-	f, err := os.CreateTemp(stateDir, "resolv-*.conf")
-	if err != nil {
-		return err
+func mountFakeResolvConf(stateDir string) (string, error) {
+	resolvPath := filepath.Join(stateDir, "resolv.conf")
+	_ = os.Remove(resolvPath)
+	if err := os.WriteFile(resolvPath, []byte("nameserver 127.0.0.53\n"), 0444); err != nil {
+		return "", err
 	}
-	tmpPath := f.Name()
-	defer os.Remove(tmpPath)
-
-	if _, err := f.WriteString("nameserver 127.0.0.53\n"); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Chmod(0444); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
+	_ = os.Chmod(resolvPath, 0444)
 
 	targets := []string{"/etc/resolv.conf"}
 	if st, err := os.Stat("/run/systemd/resolve/resolv.conf"); err == nil && !st.IsDir() {
@@ -263,16 +256,18 @@ func mountFakeResolvConf(stateDir string) error {
 	for _, target := range targets {
 		if _, err := os.Stat(target); err != nil {
 			if target == "/etc/resolv.conf" {
-				return err
+				_ = os.Remove(resolvPath)
+				return "", err
 			}
 			continue
 		}
-		if err := syscall.Mount(tmpPath, target, "", syscall.MS_BIND, ""); err != nil {
-			return fmt.Errorf("bind %s: %w", target, err)
+		if err := syscall.Mount(resolvPath, target, "", syscall.MS_BIND, ""); err != nil {
+			_ = os.Remove(resolvPath)
+			return "", fmt.Errorf("bind %s: %w", target, err)
 		}
 		_ = syscall.Mount("", target, "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY|syscall.MS_NOSUID|syscall.MS_NODEV|syscall.MS_NOEXEC, "")
 	}
-	return nil
+	return resolvPath, nil
 }
 
 func createTunDevice(name string) (int, error) {
@@ -292,8 +287,8 @@ func createTunDevice(name string) (int, error) {
 }
 
 func collectLoopbackDNSAddrs() []string {
-	seen := map[string]struct{}{"127.0.0.53": {}}
-	out := []string{"127.0.0.53"}
+	seen := map[string]struct{}{"127.0.0.53": {}, "127.0.0.1": {}}
+	out := []string{"127.0.0.53", "127.0.0.1"}
 	f, err := os.Open("/etc/resolv.conf")
 	if err != nil {
 		return out

@@ -1445,8 +1445,12 @@ doneFlags:
 	}
 
 	// Open host foot (fast, themed) running the TOMOYO-confined tmux session inside it.
+	// If a Sway foot window for this project is already open, focus it instead of spawning a duplicate.
 	isTTY := isTerminal(os.Stdin.Fd()) && isTerminal(os.Stdout.Fd())
 	if (gui || !isTTY) && os.Getenv("WAYLAND_DISPLAY") != "" {
+		if focusExistingProjectWindow(name) {
+			return 0
+		}
 		footBin, err := exec.LookPath("foot")
 		if err != nil {
 			notifyError("ndi: foot not found in PATH")
@@ -1594,6 +1598,89 @@ func isTerminal(fd uintptr) bool {
 	_, _, errno := syscall.Syscall6(syscall.SYS_IOCTL, fd, syscall.TCGETS, uintptr(0), 0, 0, 0)
 	_ = termios
 	return errno != syscall.ENOTTY
+}
+
+type swayNode struct {
+	ID            int64      `json:"id"`
+	PID           int        `json:"pid"`
+	AppID         string     `json:"app_id"`
+	Nodes         []swayNode `json:"nodes"`
+	FloatingNodes []swayNode `json:"floating_nodes"`
+}
+
+func containsNullToken(raw []byte, want string) bool {
+	for _, tok := range bytes.Split(raw, []byte{0}) {
+		if string(tok) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func footMatchesProject(pid int, name string) bool {
+	if pid <= 0 || name == "" {
+		return false
+	}
+	if cmdline, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid)); err == nil {
+		if containsNullToken(cmdline, "--title=ndi: "+name) {
+			return true
+		}
+	}
+	if env, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid)); err == nil {
+		if containsNullToken(env, "NDI_PROJECT="+name) {
+			return true
+		}
+	}
+	return false
+}
+
+func findExistingProjectConID(treeJSON []byte, name string, matchPID func(int, string) bool) (int64, bool) {
+	var root swayNode
+	if err := json.Unmarshal(treeJSON, &root); err != nil {
+		return 0, false
+	}
+	var walk func(n *swayNode) (int64, bool)
+	walk = func(n *swayNode) (int64, bool) {
+		if n.ID > 0 && n.PID > 0 && n.AppID == "foot" && matchPID(n.PID, name) {
+			return n.ID, true
+		}
+		for i := range n.Nodes {
+			if id, ok := walk(&n.Nodes[i]); ok {
+				return id, true
+			}
+		}
+		for i := range n.FloatingNodes {
+			if id, ok := walk(&n.FloatingNodes[i]); ok {
+				return id, true
+			}
+		}
+		return 0, false
+	}
+	return walk(&root)
+}
+
+func focusExistingProjectWindow(name string) bool {
+	if os.Getenv("SWAYSOCK") == "" {
+		return false
+	}
+	swaymsgBin, err := exec.LookPath("swaymsg")
+	if err != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	out, err := exec.CommandContext(ctx, swaymsgBin, "-t", "get_tree").Output()
+	cancel()
+	if err != nil {
+		return false
+	}
+	conID, ok := findExistingProjectConID(out, name, footMatchesProject)
+	if !ok {
+		return false
+	}
+	fctx, fcancel := context.WithTimeout(context.Background(), 2*time.Second)
+	err = exec.CommandContext(fctx, swaymsgBin, fmt.Sprintf("[con_id=%d] focus", conID)).Run()
+	fcancel()
+	return err == nil
 }
 
 // -----------------------------------------------------------------------------
