@@ -186,6 +186,16 @@ func setEnv(env []string, key, val string) []string {
 	return append(env, prefix+val)
 }
 
+func setEnvIfUnset(env []string, key, val string) []string {
+	prefix := key + "="
+	for _, e := range env {
+		if strings.HasPrefix(e, prefix) {
+			return env
+		}
+	}
+	return append(env, prefix+val)
+}
+
 func unsetEnv(env []string, key string) []string {
 	prefix := key + "="
 	out := env[:0]
@@ -974,6 +984,8 @@ func cmdApp(cfg envCfg, args []string) int {
 			env = setEnv(env, "DBUS_SESSION_BUS_ADDRESS", "unix:path="+dbusSock)
 			if hasPortalTalk(pol.DBusTalk) {
 				env = setEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL", "1")
+				env = setEnvIfUnset(env, "GTK_USE_PORTAL", "1")
+				env = setEnvIfUnset(env, "GDK_DEBUG", "portals")
 			}
 		} else {
 			env = unsetEnv(env, "DBUS_SESSION_BUS_ADDRESS")
@@ -1209,6 +1221,8 @@ func cmdApp(cfg envCfg, args []string) int {
 		env = setEnv(env, "DBUS_SESSION_BUS_ADDRESS", "unix:path="+runUser+"/bus")
 		if hasPortalTalk(pol.DBusTalk) {
 			env = setEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL", "1")
+			env = setEnvIfUnset(env, "GTK_USE_PORTAL", "1")
+			env = setEnvIfUnset(env, "GDK_DEBUG", "portals")
 		}
 	} else {
 		env = unsetEnv(env, "DBUS_SESSION_BUS_ADDRESS")

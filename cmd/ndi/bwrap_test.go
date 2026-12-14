@@ -124,6 +124,11 @@ func TestAppHelpers(t *testing.T) {
 	if got := extractPortalTarget([]string{"pcbnew"}); got != "" {
 		t.Fatalf("extractPortalTarget(no args) = %q, want empty", got)
 	}
+	env := setEnvIfUnset([]string{"FOO=1"}, "GTK_USE_PORTAL", "1")
+	env = setEnvIfUnset(env, "GTK_USE_PORTAL", "0")
+	if !reflect.DeepEqual(env, []string{"FOO=1", "GTK_USE_PORTAL=1"}) {
+		t.Fatalf("setEnvIfUnset unexpectedly overwrote existing var: %v", env)
+	}
 }
 
 func TestAppendHomeMirrorBinds(t *testing.T) {
