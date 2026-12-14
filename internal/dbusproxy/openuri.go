@@ -227,12 +227,49 @@ func openFlagsForClientFD(clientFD int, isDir bool) int {
 	return openFlags
 }
 
+// canonicalDocPortalPath maps an app-scoped document portal path
+// ("<docBase>/by-app/<appID>/<docID>/<rel>") to the canonical host document
+// portal path ("<docBase>/<docID>/<rel>"). Host xdg-desktop-portal's
+// xdp_resolve_document_portal_path only parses "/doc/<docID>/..." and treats
+// "by-app" as the doc ID if given a by-app path directly.
+func canonicalDocPortalPath(path, docMountRoot string) (string, bool) {
+	if docMountRoot == "" {
+		return "", false
+	}
+	cleanRoot := filepath.Clean(docMountRoot)
+	parent := filepath.Dir(cleanRoot)
+	if filepath.Base(parent) != "by-app" {
+		return "", false
+	}
+	docBase := filepath.Dir(parent)
+	if docBase == "" || docBase == "." || docBase == "/" || !filepath.IsAbs(docBase) {
+		return "", false
+	}
+	cleanPath := filepath.Clean(path)
+	prefix := cleanRoot + "/"
+	if !strings.HasPrefix(cleanPath, prefix) {
+		return "", false
+	}
+	rel := strings.TrimPrefix(cleanPath, prefix)
+	if rel == "" {
+		return "", false
+	}
+	canon := filepath.Join(docBase, rel)
+	if !pathWithin(canon, docBase) || canon == docBase {
+		return "", false
+	}
+	return canon, true
+}
+
 // remapOpenURIFD re-opens a file descriptor received from a bubblewrap mount
 // namespace in the host mount namespace so host xdg-desktop-portal resolves
 // /proc/self/fd/<fd> to its real host path instead of a bind-mount-relative
 // path (such as "/file.kicad_pcb" or "/"). The remapped FD is verified via
 // fstat(Dev, Ino) to refer to the exact same kernel inode as clientFD.
-func remapOpenURIFD(clientFD int, roots []string, liveMountRoot string) (int, bool) {
+// When the verified file lives under docMountRoot (".../doc/by-app/<appID>"),
+// it is opened via the canonical ".../doc/<docID>/..." path so host
+// xdg-desktop-portal resolves it to the underlying host file.
+func remapOpenURIFD(clientFD int, roots []string, docMountRoot, liveMountRoot string) (int, bool) {
 	var clientSt syscall.Stat_t
 	if err := syscall.Fstat(clientFD, &clientSt); err != nil {
 		return -1, false
@@ -247,12 +284,31 @@ func remapOpenURIFD(clientFD int, roots []string, liveMountRoot string) (int, bo
 	if err != nil || rawPath == "" || !strings.HasPrefix(rawPath, "/") || strings.HasSuffix(rawPath, " (deleted)") {
 		return -1, false
 	}
-	// Already resolved in the host mount namespace (e.g. non-bwrap project caller).
-	if sameInodePath(rawPath, clientSt) {
-		return -1, false
-	}
 
 	openFlags := openFlagsForClientFD(clientFD, isDir)
+	openCanonicalDoc := func(verifiedPath string) (int, bool) {
+		canon, ok := canonicalDocPortalPath(verifiedPath, docMountRoot)
+		if !ok {
+			return -1, false
+		}
+		hostFD, err := syscall.Open(canon, openFlags, 0)
+		if err != nil {
+			return -1, false
+		}
+		var hostSt syscall.Stat_t
+		if err := syscall.Fstat(hostFD, &hostSt); err != nil || hostSt.Dev != clientSt.Dev || (hostSt.Mode&syscall.S_IFMT) != ft {
+			_ = syscall.Close(hostFD)
+			return -1, false
+		}
+		return hostFD, true
+	}
+
+	// Already resolved in the host mount namespace (e.g. non-bwrap project or
+	// ownBwrap caller). Still canonicalize doc/by-app/<appID>/ paths.
+	if sameInodePath(rawPath, clientSt) {
+		return openCanonicalDoc(rawPath)
+	}
+
 	seen := make(map[string]struct{}, len(roots)+8)
 	tryRoot := func(root string) (int, bool) {
 		root = filepath.Clean(root)
@@ -267,6 +323,9 @@ func remapOpenURIFD(clientFD int, roots []string, liveMountRoot string) (int, bo
 		candidate := filepath.Join(root, rawPath)
 		if !pathWithin(candidate, root) || !sameInodePath(candidate, clientSt) {
 			return -1, false
+		}
+		if hostFD, ok := openCanonicalDoc(candidate); ok {
+			return hostFD, true
 		}
 		hostFD, err := syscall.Open(candidate, openFlags, 0)
 		if err != nil {

@@ -242,7 +242,7 @@ func TestRemapOpenURIFDBwrap(t *testing.T) {
 		if raw == pcbHostPath {
 			t.Skip("kernel exposed full host path across bwrap bind mount")
 		}
-		hostFD, ok := remapOpenURIFD(clientFD, []string{appHome, downloads}, "")
+		hostFD, ok := remapOpenURIFD(clientFD, []string{appHome, downloads}, "", "")
 		if !ok {
 			t.Fatalf("remapOpenURIFD failed for raw=%q", raw)
 		}
@@ -260,7 +260,7 @@ func TestRemapOpenURIFDBwrap(t *testing.T) {
 		clientFD := openFDInBwrap(t, []string{"--ro-bind", singleHostPath, singleMountDst}, singleMountDst)
 		defer syscall.Close(clientFD)
 
-		hostFD, ok := remapOpenURIFD(clientFD, []string{appHome, singleHostPath}, "")
+		hostFD, ok := remapOpenURIFD(clientFD, []string{appHome, singleHostPath}, "", "")
 		if !ok {
 			t.Fatalf("remapOpenURIFD failed for single-file bind mount")
 		}
@@ -271,6 +271,63 @@ func TestRemapOpenURIFDBwrap(t *testing.T) {
 		}
 		if gotPath != singleHostPath {
 			t.Fatalf("remapped /proc/self/fd path = %q, want %q", gotPath, singleHostPath)
+		}
+	})
+
+	t.Run("DocPortalByAppCanonicalization", func(t *testing.T) {
+		docBase := filepath.Join(base, "doc")
+		docMountRoot := filepath.Join(docBase, "by-app", "org.ndi.app_ayugram")
+		byAppFile := filepath.Join(docMountRoot, "a1b2c3d4", "board.kicad_pcb")
+		canonFile := filepath.Join(docBase, "a1b2c3d4", "board.kicad_pcb")
+		if err := os.MkdirAll(filepath.Dir(byAppFile), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(canonFile), 0700); err != nil {
+			t.Fatal(err)
+		}
+		// Distinct files on the same filesystem mirror xdg-document-portal FUSE,
+		// where by-app/<appID>/<docID>/<name> and <docID>/<name> share st.Dev
+		// but have distinct virtual FUSE inode numbers.
+		if err := os.WriteFile(byAppFile, []byte("(kicad_pcb)\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(canonFile, []byte("(kicad_pcb)\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Inside bwrap bind-mount of docMountRoot.
+		bwrapFD := openFDInBwrap(t, []string{"--bind", docMountRoot, docMountRoot}, byAppFile)
+		defer syscall.Close(bwrapFD)
+		hostFD, ok := remapOpenURIFD(bwrapFD, []string{appHome, docMountRoot}, docMountRoot, "")
+		if !ok {
+			t.Fatalf("remapOpenURIFD failed for bwrap doc/by-app file")
+		}
+		defer syscall.Close(hostFD)
+		gotPath, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", hostFD))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotPath != canonFile {
+			t.Fatalf("bwrap doc/by-app remapped path = %q, want %q", gotPath, canonFile)
+		}
+
+		// 2. Host/ownBwrap FD already pointing at doc/by-app/<appID>/...
+		ownFD, err := syscall.Open(byAppFile, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer syscall.Close(ownFD)
+		hostFD2, ok := remapOpenURIFD(ownFD, []string{appHome, docMountRoot}, docMountRoot, "")
+		if !ok {
+			t.Fatalf("remapOpenURIFD failed for host doc/by-app file")
+		}
+		defer syscall.Close(hostFD2)
+		gotPath2, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", hostFD2))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotPath2 != canonFile {
+			t.Fatalf("host doc/by-app remapped path = %q, want %q", gotPath2, canonFile)
 		}
 	})
 

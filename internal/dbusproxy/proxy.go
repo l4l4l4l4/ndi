@@ -538,8 +538,14 @@ func (sess *session) remapOpenURIFD(msg *Message) {
 	roots = append(roots, sess.srv.cfg.OpenURIRoots...)
 	roots = append(roots, "/nix/store", "/etc")
 
-	hostFD, ok := remapOpenURIFD(msg.FDs[0], roots, sess.srv.cfg.LiveMountRoot)
+	hostFD, ok := remapOpenURIFD(msg.FDs[0], roots, fc.DocMountRoot, sess.srv.cfg.LiveMountRoot)
 	if !ok {
+		if rawPath, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", msg.FDs[0])); err == nil && rawPath != "" {
+			var st syscall.Stat_t
+			if syscall.Fstat(msg.FDs[0], &st) == nil && !sameInodePath(rawPath, st) {
+				fmt.Fprintf(os.Stderr, "ndi: dbusproxy: OpenURI fd not remapped (raw=%q)\n", rawPath)
+			}
+		}
 		return
 	}
 	_ = syscall.Close(msg.FDs[0])
