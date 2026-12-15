@@ -1,18 +1,21 @@
-# ndi — Nix Desktop Isolation
+# ndi
 
-Simple, auditable, snappy desktop sandboxing for NixOS:
-- **GUI apps**: automatically wrapped in `bubblewrap` + built-in interactive D-Bus filtering proxy + `way-secure` + a dedicated kernel TOMOYO domain (`<kernel> /iso/app/<app>`).
-- **CLI projects**: `Win+Enter` (`ndi pick`) opens a fast host terminal (`foot` + isolated `tmux`) running directly under a per-project / per-project-program TOMOYO domain (`<kernel> /iso/project/<name>` and `<kernel> /iso/project/<name> /prog/<prog>`).
-- **Single source of truth**: plain-text files in `~/.config/ndi/` (zero JSON). Every approved interactive TOMOYO prompt appends directly to `~/.config/ndi/` and pushes live into kernel memory.
-- **Native speed**: all granted rules live in kernel TOMOYO `domain_policy` — zero userspace round-trips on normal operations.
+`ndi` (Nix Desktop Isolation) is a NixOS module and CLI for sandboxing desktop applications and per-project shell environments.
 
-## First-Time Install
+GUI applications are wrapped in `bubblewrap`, an interactive D-Bus filtering proxy, `way-secure`, and a dedicated kernel TOMOYO domain (`<kernel> /iso/app/<app>`).
+CLI project sessions run in an isolated `foot` + `tmux` environment under per-project and per-program TOMOYO domains (`<kernel> /iso/project/<name>` and `<kernel> /iso/project/<name> /prog/<prog>`).
 
-1. Add `ndi` to your NixOS `flake.nix`:
+Policy files under `~/.config/ndi/` are plain text and act as the single source of truth.
+Approving an interactive prompt appends the rule to `~/.config/ndi/` and loads it into kernel TOMOYO `domain_policy` directly, so permitted operations execute in kernel space with no userspace round-trips.
+Network isolation is fail-closed via dedicated network namespaces and a built-in proxy forwarder (`netproxy`).
+
+## Installation
+
+Add `ndi` to your NixOS flake:
 
 ```nix
 {
-  inputs.ndi.url = "path:/home/boobay/projects/ndi";
+  inputs.ndi.url = "github:l4l4l4l4/ndi";
 
   outputs = { nixpkgs, ndi, ... }: {
     nixosConfigurations.myhost = nixpkgs.lib.nixosSystem {
@@ -20,7 +23,7 @@ Simple, auditable, snappy desktop sandboxing for NixOS:
         ndi.nixosModules.default
         {
           services.ndi = {
-            enable = true; # flip to false to disable completely
+            enable = true;
             user = "youruser";
             # projectsDir = "/home/youruser/projects";
             # configDir = "/home/youruser/.config/ndi";
@@ -32,7 +35,7 @@ Simple, auditable, snappy desktop sandboxing for NixOS:
 }
 ```
 
-2. Bind `ndi` in your WM config (Sway example):
+Optional Sway keybindings:
 
 ```sway
 for_window [app_id="ndi-path-picker"] floating enable, move position center
@@ -40,9 +43,11 @@ bindsym $mod+Return exec ndi pick
 bindsym $mod+g      exec ndi edit
 ```
 
-3. Run `nixos-rebuild switch` and **reboot once** to boot the TOMOYO-enabled kernel with the instant-wakeup patch. (If you launch an app before rebooting, `ndi` fails closed with a clear message.) After that reboot, policy/config/daemon changes apply live without rebooting.
+Run `nixos-rebuild switch` and reboot once to boot the TOMOYO-enabled kernel with the instant-wakeup patch.
+If a sandboxed application is launched before that reboot, `ndi` fails closed rather than running unconfined.
+Subsequent policy and daemon updates apply live without rebooting.
 
-## Plain-Text Config Format (`~/.config/ndi/`)
+## Policy format
 
 ```text
 ~/.config/ndi/
@@ -50,11 +55,11 @@ bindsym $mod+g      exec ndi edit
 │   └── chromium
 └── projects/
     └── my-app/
-        ├── _project        # shared project rules + root dir
+        ├── _project        # shared project rules and root directory
         └── git             # per-program rules inside my-app
 ```
 
-One directive per line (`#` comments):
+Each policy file uses one directive per line (`#` starts a comment):
 
 ```text
 root ~/projects/my-app
@@ -77,11 +82,11 @@ audio
 
 ## CLI
 
-- `ndi pick` — pick an existing project or create a new one (`Win+Enter`)
-- `ndi app <name> [-- cmd]` — run a GUI app sandboxed
-- `ndi project <name> [-- cmd]` — open a project terminal or run a command inside it (supports `--proxy` / `--proxy-list`)
-- `ndi proxy [status|set|add|clear]` — manage rotating network proxies for a project live
-- `ndi edit` — edit a policy file or grant a folder/internet (`Win+G`)
-- `ndi status` — inspect TOMOYO status, loaded apps/projects, and audit systemd service hardening
-- `ndi reload` — sync `~/.config/ndi` into kernel TOMOYO immediately (also auto-synced every 2s)
-- `ndi raw <cmd>` — escape hatch to run an auto-wrapped command unsandboxed
+- `ndi pick` — select an existing project or create a new one.
+- `ndi app <name> [-- cmd]` — launch a sandboxed GUI application.
+- `ndi project <name> [-- cmd]` — open a project shell or run a command inside it (`--proxy`, `--proxy-list`).
+- `ndi proxy [status|set|add|clear]` — manage rotating network proxies for a project live.
+- `ndi edit` — edit a policy file or grant path/network access.
+- `ndi status` — inspect TOMOYO state, loaded domains, and systemd service hardening.
+- `ndi reload` — sync `~/.config/ndi/` into kernel TOMOYO immediately (also synced automatically every 2s).
+- `ndi raw <cmd>` — escape hatch to run an auto-wrapped binary unsandboxed.
