@@ -11,26 +11,23 @@ Network isolation is fail-closed via dedicated network namespaces and a built-in
 
 ## Installation
 
-Add `ndi` to your NixOS flake:
+Pin `ndi` with `npins`:
+
+```sh
+npins add github l4l4l4l4 ndi --branch main
+```
+
+Import `nixos-module.nix` in your NixOS configuration:
 
 ```nix
 {
-  inputs.ndi.url = "github:l4l4l4l4/ndi";
+  imports = [ "${sources.ndi}/nixos-module.nix" ];
 
-  outputs = { nixpkgs, ndi, ... }: {
-    nixosConfigurations.myhost = nixpkgs.lib.nixosSystem {
-      modules = [
-        ndi.nixosModules.default
-        {
-          services.ndi = {
-            enable = true;
-            user = "youruser";
-            # projectsDir = "/home/youruser/projects";
-            # configDir = "/home/youruser/.config/ndi";
-          };
-        }
-      ];
-    };
+  services.ndi = {
+    enable = true;
+    user = "youruser";
+    # projectsDir = "/home/youruser/projects";
+    # configDir = "/home/youruser/.config/ndi";
   };
 }
 ```
@@ -46,6 +43,12 @@ bindsym $mod+g      exec ndi edit
 Run `nixos-rebuild switch` and reboot once to boot the TOMOYO-enabled kernel with the instant-wakeup patch.
 If a sandboxed application is launched before that reboot, `ndi` fails closed rather than running unconfined.
 Subsequent policy and daemon updates apply live without rebooting.
+
+## Building standalone
+
+```sh
+nix-build
+```
 
 ## Policy format
 
