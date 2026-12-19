@@ -402,9 +402,113 @@ func IsCameraRequest(qType, op string, args []string) bool {
 	return true
 }
 
+// SplitVirtualFSPath splits a TOMOYO non-root filesystem path such as
+// "dev(254,0):/tmp/podman/..." or "proc:/sys/net/ipv4" into its "<fs>:"
+// prefix and leading-"/" inner path. Regular paths like "/a/b:c/d" return ok=false.
+func SplitVirtualFSPath(p string) (prefix, inner string, ok bool) {
+	idx := strings.Index(p, ":/")
+	if idx <= 0 {
+		return "", "", false
+	}
+	pref := p[:idx+1]
+	for i := 0; i < len(pref); i++ {
+		c := pref[i]
+		if c == '/' || c <= ' ' || c >= 127 {
+			return "", "", false
+		}
+	}
+	return pref, p[idx+1:], true
+}
+
+func globToTomoyo(raw string, escapeDollar bool) string {
+	var b strings.Builder
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case c == '$' && escapeDollar:
+			b.WriteString(`\$`)
+		case c == '*' && i+1 < len(raw) && raw[i+1] == '*':
+			// TOMOYO only accepts \{\*\} when immediately preceded and followed by '/'.
+			// Anywhere else (e.g. dev(**):/a or /tmp/foo**bar), emit \* so the kernel accepts it.
+			prevSlash := i > 0 && raw[i-1] == '/'
+			nextSlash := i+2 < len(raw) && raw[i+2] == '/'
+			if prevSlash && nextSlash {
+				b.WriteString(`\{\*\}`)
+			} else {
+				b.WriteString(`\*`)
+			}
+			i++
+		case c == '*':
+			b.WriteString(`\*`)
+		case c == '?':
+			b.WriteString(`\?`)
+		case c == '\\':
+			b.WriteString(`\\`)
+		case c <= ' ' || c >= 127:
+			fmt.Fprintf(&b, `\%03o`, c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func expandDirSubtree(base string) []string {
+	if base == "" {
+		return []string{"/", `/\*`, `/\*/`, `/\{\*\}/\*`, `/\{\*\}/\*/`}
+	}
+	return []string{
+		base,
+		base + "/",
+		base + `/\*`,
+		base + `/\*/`,
+		base + `/\{\*\}/\*`,
+		base + `/\{\*\}/\*/`,
+	}
+}
+
+func expandInteriorRecursive(pat string) []string {
+	const needle = `/\{\*\}/`
+	parts := strings.Split(pat, needle)
+	if len(parts) == 1 {
+		return []string{pat}
+	}
+	if len(parts)-1 > 4 {
+		return []string{strings.Join(parts, "/"), pat}
+	}
+	out := []string{parts[0]}
+	for _, part := range parts[1:] {
+		next := make([]string, 0, len(out)*2)
+		for _, prefix := range out {
+			next = append(next, prefix+"/"+part)
+		}
+		for _, prefix := range out {
+			next = append(next, prefix+needle+part)
+		}
+		out = next
+	}
+	return out
+}
+
+func expandBaseSubtrees(basePat string) []string {
+	bases := expandInteriorRecursive(basePat)
+	out := make([]string, 0, len(bases)*6)
+	seen := make(map[string]bool, len(bases)*6)
+	for _, b := range bases {
+		for _, p := range expandDirSubtree(b) {
+			if !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
 // ExpandPathPatterns converts a plain path or glob pattern into TOMOYO pathname patterns.
 // Plain paths cover the path itself plus any directory subtree at arbitrary depth.
-// Globs support '*' (within or across segments via suffix), '**' (any depth), and '?'.
+// Globs support '*' (within or across segments via suffix), '**' (any depth), '?',
+// and trailing '/' for recursive wildcard folders (e.g. dev(254,0):/tmp/podman/*/ or .../diff/).
 func ExpandPathPatterns(raw string) []string {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -443,27 +547,9 @@ func ExpandPathPatterns(raw string) []string {
 		}
 		return []string{pat}
 	}
-	// Pass through TOMOYO virtual-fs patterns (e.g. proc:/$/oom_score_adj -> proc:/\$/oom_score_adj).
-	if strings.HasPrefix(raw, "proc:/") || strings.HasPrefix(raw, "sys:/") {
-		var b strings.Builder
-		for i := 0; i < len(raw); i++ {
-			switch raw[i] {
-			case '$':
-				b.WriteString(`\$`)
-			case '*':
-				if i+1 < len(raw) && raw[i+1] == '*' {
-					b.WriteString(`\{\*\}`)
-					i++
-				} else {
-					b.WriteString(`\*`)
-				}
-			default:
-				b.WriteByte(raw[i])
-			}
-		}
-		return []string{b.String()}
-	}
-	if !strings.ContainsAny(raw, "*?") {
+	// TOMOYO proc:/ and sys:/ rules may use '$' for numeric wildcards (e.g. proc:/$/oom_score_adj).
+	escapeDollar := strings.HasPrefix(raw, "proc:/") || strings.HasPrefix(raw, "sys:/")
+	if !strings.ContainsAny(raw, "*?") && !(escapeDollar && strings.Contains(raw, "$")) {
 		clean := strings.TrimSuffix(filepath.Clean(raw), "/")
 		if clean == "" {
 			clean = "/"
@@ -474,63 +560,41 @@ func ExpandPathPatterns(raw string) []string {
 			return []string{esc}
 		}
 		if clean == "/" {
-			return []string{"/", `/\*`, `/\*/`, `/\{\*\}/\*`, `/\{\*\}/\*/`}
+			return expandDirSubtree("")
 		}
-		return []string{
-			esc,
-			esc + "/",
-			esc + `/\*`,
-			esc + `/\*/`,
-			esc + `/\{\*\}/\*`,
-			esc + `/\{\*\}/\*/`,
-		}
+		return expandDirSubtree(esc)
 	}
-	// Convert glob syntax to TOMOYO wildcards.
-	var b strings.Builder
-	for i := 0; i < len(raw); i++ {
-		c := raw[i]
-		switch {
-		case c == '*' && i+1 < len(raw) && raw[i+1] == '*':
-			b.WriteString(`\{\*\}`)
-			i++
-		case c == '*':
-			b.WriteString(`\*`)
-		case c == '?':
-			b.WriteString(`\?`)
-		case c == '\\':
-			b.WriteString(`\\`)
-		case c <= ' ' || c >= 127:
-			fmt.Fprintf(&b, `\%03o`, c)
-		default:
-			b.WriteByte(c)
-		}
+	// Collapse repeated recursive segments so trailing-glob stripping never leaves dangling /**.
+	for strings.Contains(raw, "/**/**") {
+		raw = strings.ReplaceAll(raw, "/**/**", "/**")
 	}
-	pat := b.String()
 	// Recursive trailing globs (/**, /**/, /**/*, /*) expand to cover the directory
 	// itself plus direct children and arbitrarily nested files/dirs in TOMOYO syntax.
-	for _, suf := range []string{`/\{\*\}/\*`, `/\{\*\}/`, `/\{\*\}`, `/\*`} {
-		if strings.HasSuffix(pat, suf) {
-			base := strings.TrimSuffix(pat, suf)
-			if base == "" {
-				return []string{"/", `/\*`, `/\*/`, `/\{\*\}/\*`, `/\{\*\}/\*/`}
+	for _, suf := range []string{"/**/*", "/**/", "/**", "/*"} {
+		if strings.HasSuffix(raw, suf) {
+			baseRaw := strings.TrimRight(strings.TrimSuffix(raw, suf), "/")
+			if baseRaw == "" {
+				return expandDirSubtree("")
 			}
-			return []string{
-				base,
-				base + "/",
-				base + `/\*`,
-				base + `/\*/`,
-				base + `/\{\*\}/\*`,
-				base + `/\{\*\}/\*/`,
-			}
+			return expandBaseSubtrees(globToTomoyo(baseRaw, escapeDollar))
 		}
 	}
-	if strings.Contains(pat, `/\{\*\}/`) {
-		return []string{
-			strings.ReplaceAll(pat, `/\{\*\}/`, "/"),
-			pat,
+	// A wildcard path ending with "/" explicitly denotes a folder subtree, e.g.
+	// dev(254,0):/tmp/podman/storage/graph/overlay/*/ or .../overlay/*/diff/ or dev(*,*):/tmp/podman/.
+	if strings.HasSuffix(raw, "/") {
+		baseRaw := strings.TrimRight(raw, "/")
+		if baseRaw == "" {
+			return expandDirSubtree("")
 		}
+		return expandBaseSubtrees(globToTomoyo(baseRaw, escapeDollar))
 	}
-	return []string{pat}
+	// Trailing "**" not preceded by "/" (e.g. dev(254,0):/tmp/podman**) cannot use bare \{\*\}
+	// in TOMOYO; expand as prefix* plus its directory subtree.
+	if strings.HasSuffix(raw, "**") {
+		baseRaw := strings.TrimSuffix(raw, "**") + "*"
+		return expandBaseSubtrees(globToTomoyo(baseRaw, escapeDollar))
+	}
+	return expandInteriorRecursive(globToTomoyo(raw, escapeDollar))
 }
 
 func groupTag(kind, key string) string {
@@ -603,6 +667,37 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 		newDomains[dom][line] = true
 	}
 
+	// Memoize ExpandPathPatterns per Compile so repeated paths across projects/programs
+	// only trigger one os.Lstat instead of tens of thousands.
+	patCache := make(map[string][]string)
+	expandCached := func(raw string) []string {
+		if pats, ok := patCache[raw]; ok {
+			return pats
+		}
+		pats := ExpandPathPatterns(raw)
+		patCache[raw] = pats
+		return pats
+	}
+
+	addPathGroup := func(grp string, paths ...[]string) bool {
+		has := false
+		for _, list := range paths {
+			for _, r := range list {
+				if isVirtualProgPath(r) {
+					// /prog/* is TOMOYO's virtual aggregator namespace, handled explicitly
+					// by guarded `file execute /prog/<prog>` + `progKeepFallback`. Allowing
+					// legacy `ro /prog` into @NDI_RO_* would shadow incremental transitions.
+					continue
+				}
+				for _, pat := range expandCached(r) {
+					addExcept("path_group " + grp + " " + pat)
+					has = true
+				}
+			}
+		}
+		return has
+	}
+
 	// 1. Shared baseline path groups (read-only OS & virtual objects).
 	// NOTE: Never expand "/" recursively — only allow literal "/" so
 	// readdir("/") works without exposing /home or other user directories.
@@ -621,7 +716,7 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 		if p == "/" {
 			continue
 		}
-		for _, pat := range ExpandPathPatterns(p) {
+		for _, pat := range expandCached(p) {
 			addExcept("path_group NDI_BASE_RO " + pat)
 		}
 	}
@@ -653,7 +748,7 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 		}
 	}
 	for _, p := range baseRW {
-		for _, pat := range ExpandPathPatterns(p) {
+		for _, pat := range expandCached(p) {
 			addExcept("path_group NDI_BASE_RW " + pat)
 		}
 	}
@@ -662,8 +757,40 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 		baseUnix = []string{"/var/run/nscd/socket", "/run/nscd/socket"}
 	}
 
-	// Helper to emit file/network rules for a single domain.
-	emitDomain := func(dom, tag string, p config.Policy, extraRO, extraRW, extraUnix []string, isApp, proxyNetns bool) {
+	// Shared default path groups for apps and projects so shared defaults are
+	// emitted once rather than duplicated across every (project x program) pair.
+	hasAppDefRO := addPathGroup("NDI_APP_DEF_RO", defs.App.RO)
+	hasAppDefRW := addPathGroup("NDI_APP_DEF_RW", defs.App.RW)
+	hasProjDefRO := addPathGroup("NDI_PROJ_DEF_RO", defs.Project.RO)
+	hasProjDefRW := addPathGroup("NDI_PROJ_DEF_RW", defs.Project.RW)
+
+	// Shared per-program path groups (defs.Programs + st.Programs) emitted once
+	// globally instead of once per project.
+	globalProgs := make(map[string]bool, len(defs.Programs)+len(st.Programs))
+	for prog := range defs.Programs {
+		globalProgs[prog] = true
+	}
+	for prog := range st.Programs {
+		globalProgs[prog] = true
+	}
+	globalProgROGrp := make(map[string]string)
+	globalProgRWGrp := make(map[string]string)
+	for _, prog := range config.SortedKeys(globalProgs) {
+		if IsSessionShell(prog, defs.Base.SessionShells) {
+			continue
+		}
+		roGrp := groupTag("RO", "prog/"+prog)
+		if addPathGroup(roGrp, defs.Programs[prog].RO, st.Programs[prog].RO) {
+			globalProgROGrp[prog] = roGrp
+		}
+		rwGrp := groupTag("RW", "prog/"+prog)
+		if addPathGroup(rwGrp, defs.Programs[prog].RW, st.Programs[prog].RW) {
+			globalProgRWGrp[prog] = rwGrp
+		}
+	}
+
+	// Helper to emit file/network rules for a single domain referencing layered path groups.
+	emitDomain := func(dom string, p config.Policy, roGroups, rwGroups, extraUnix []string, isApp, proxyNetns bool) {
 		addDom(dom, "use_profile 1")
 		addDom(dom, "file read/execute @NDI_BASE_RO")
 		addDom(dom, progKeepFallback)
@@ -672,7 +799,7 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 		addDom(dom, "file chmod @NDI_BASE_RW 0-07777")
 		addDom(dom, "file link/rename @NDI_BASE_RW @NDI_BASE_RW")
 		for _, u := range baseUnix {
-			for _, pat := range ExpandPathPatterns(u) {
+			for _, pat := range expandCached(u) {
 				addDom(dom, "network unix stream connect "+pat)
 				addDom(dom, "network unix dgram send "+pat)
 			}
@@ -681,11 +808,13 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 
 		if isApp {
 			// GUI apps run inside bwrap with private /tmp, private /dev/shm,
-			// private /run/user/<uid> tmpfs, and private PID namespace (--unshare-pid).
+			// private /run/ndi-rt (XDG_RUNTIME_DIR) tmpfs, and private PID namespace.
 			// /newroot and /oldroot only exist inside nested bwrap (NixOS buildFHSEnv / AppImage).
+			// /run/ndi-rt does not exist on the host, so allowing RW inside it cannot
+			// touch host /run/user/<uid> even for usesOwnBwrap apps.
 			runUser := fmt.Sprintf("/run/user/%d", s.uid)
-			for _, base := range []string{"/tmp", "/newroot", "/oldroot", "/etc/ld.so.*", runUser + "/dconf", runUser + "/pulse"} {
-				for _, pat := range ExpandPathPatterns(base) {
+			for _, base := range []string{"/tmp", "/run/ndi-rt", "/newroot", "/oldroot", "/etc/ld.so.*", runUser + "/dconf", runUser + "/pulse"} {
+				for _, pat := range expandCached(base) {
 					addExcept("path_group NDI_APP_TMP " + pat)
 				}
 			}
@@ -697,6 +826,12 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 			addDom(dom, `network unix stream bind/listen/connect /tmp/\{\*\}/\*`)
 			addDom(dom, `network unix dgram bind/send /tmp/\*`)
 			addDom(dom, `network unix dgram bind/send /tmp/\{\*\}/\*`)
+			addDom(dom, `network unix stream bind/listen/connect /run/ndi-rt/\*`)
+			addDom(dom, `network unix stream bind/listen/connect /run/ndi-rt/\{\*\}/\*`)
+			addDom(dom, `network unix dgram bind/send /run/ndi-rt/\*`)
+			addDom(dom, `network unix dgram bind/send /run/ndi-rt/\{\*\}/\*`)
+			addDom(dom, `network unix seqpacket bind/listen/connect /run/ndi-rt/\*`)
+			addDom(dom, `network unix seqpacket bind/listen/connect /run/ndi-rt/\{\*\}/\*`)
 			addDom(dom, "network unix dgram send /dev/log")
 			addDom(dom, "network unix dgram send /var/run/log")
 			addDom(dom, "network unix dgram send /var/run/syslog")
@@ -740,49 +875,30 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 			addDom(dom, `file read /dev/media/\{\*\}/\*`)
 		}
 
-		roGrp := groupTag("RO", tag)
-		hasRO := false
-		for _, r := range append(append([]string(nil), extraRO...), p.RO...) {
-			if isVirtualProgPath(r) {
-				// /prog/* is TOMOYO's virtual aggregator namespace, handled explicitly
-				// by guarded `file execute /prog/<prog>` + `progKeepFallback`. Allowing
-				// legacy `ro /prog` into @NDI_RO_* would shadow incremental transitions.
-				continue
-			}
-			for _, pat := range ExpandPathPatterns(r) {
-				addExcept("path_group " + roGrp + " " + pat)
-				hasRO = true
-			}
-		}
-		if hasRO {
+		for _, roGrp := range roGroups {
 			addDom(dom, "file read/execute @"+roGrp)
 		}
 
-		rwGrp := groupTag("RW", tag)
-		hasRW := false
-		for _, r := range append(append([]string(nil), extraRW...), p.RW...) {
-			if isVirtualProgPath(r) {
-				continue
-			}
-			for _, pat := range ExpandPathPatterns(r) {
-				addExcept("path_group " + rwGrp + " " + pat)
-				hasRW = true
-			}
-		}
-		if hasRW {
+		for _, rwGrp := range rwGroups {
 			addDom(dom, "file read/write/append/unlink/rmdir/truncate/execute/symlink @"+rwGrp)
 			addDom(dom, "file create/mkdir/mkfifo/mksock @"+rwGrp+" 0-07777")
 			addDom(dom, "file chmod @"+rwGrp+" 0-07777")
 			addDom(dom, "file chown/chgrp @"+rwGrp+" 0-0xffffffff")
-			addDom(dom, "file link/rename @"+rwGrp+" @"+rwGrp)
+		}
+		// Allow cross-group link/rename across all RW groups of this domain
+		// (plus NDI_APP_TMP for GUI apps).
+		for _, g1 := range rwGroups {
+			for _, g2 := range rwGroups {
+				addDom(dom, "file link/rename @"+g1+" @"+g2)
+			}
 			if isApp {
-				addDom(dom, "file link/rename @NDI_APP_TMP @"+rwGrp)
-				addDom(dom, "file link/rename @"+rwGrp+" @NDI_APP_TMP")
+				addDom(dom, "file link/rename @NDI_APP_TMP @"+g1)
+				addDom(dom, "file link/rename @"+g1+" @NDI_APP_TMP")
 			}
 		}
 
 		for _, u := range append(append([]string(nil), extraUnix...), p.Unix...) {
-			for _, pat := range ExpandPathPatterns(u) {
+			for _, pat := range expandCached(u) {
 				addDom(dom, "network unix stream bind/listen/connect "+pat)
 				addDom(dom, "network unix dgram bind/send "+pat)
 				addDom(dom, "network unix seqpacket bind/listen/connect "+pat)
@@ -803,19 +919,35 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 
 	// 2. GUI Apps
 	for _, app := range config.SortedKeys(st.Apps) {
-		p := config.Merge(defs.App, st.Apps[app])
+		appPol := st.Apps[app]
+		p := config.Merge(defs.App, appPol)
 		dom := AppDomain(app)
 		addDom("<kernel>", "task manual_domain_transition "+dom)
 		addExcept("keep_domain any from " + dom)
 
 		appHome := filepath.Join(s.home, ".local/share/ndi/homes", app)
 		appDocDir := filepath.Join(fmt.Sprintf("/run/user/%d/doc/by-app", s.uid), config.DocAppID(app))
+
+		var roGroups, rwGroups []string
+		if hasAppDefRO {
+			roGroups = append(roGroups, "NDI_APP_DEF_RO")
+		}
+		if roGrp := groupTag("RO", "app/"+app); addPathGroup(roGrp, appPol.RO) {
+			roGroups = append(roGroups, roGrp)
+		}
+		if hasAppDefRW {
+			rwGroups = append(rwGroups, "NDI_APP_DEF_RW")
+		}
+		if rwGrp := groupTag("RW", "app/"+app); addPathGroup(rwGrp, []string{appHome, appDocDir}, appPol.RW) {
+			rwGroups = append(rwGroups, rwGrp)
+		}
 		// Inside bwrap, appHome and appDocDir are mounted at their canonical paths,
 		// so TOMOYO sees identical paths for both bwrap and usesOwnBwrap apps.
-		emitDomain(dom, "app/"+app, p, nil, []string{appHome, appDocDir}, nil, true, false)
+		emitDomain(dom, p, roGroups, rwGroups, nil, true, false)
 	}
 
 	// 3. CLI Projects + per-project-program subdomains (both direct and proxy-netns domains)
+	envCond := formatExecEnvCondition(defs.Base.BlockExecEnv)
 	for _, name := range config.SortedKeys(st.Projects) {
 		proj := st.Projects[name]
 		base := config.Merge(defs.Project, proj.Base)
@@ -846,18 +978,34 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 		}
 		// Fold any legacy tmux/shell program rules into the project base domain
 		// instead of creating a /prog/<shell> subdomain that would trap all children.
+		var shellRO, shellRW []string
 		for _, prog := range config.SortedKeys(progSet) {
 			if IsSessionShell(prog, defs.Base.SessionShells) {
-				base = config.Merge(base, defs.Programs[prog])
-				base = config.Merge(base, st.Programs[prog])
-				base = config.Merge(base, proj.Programs[prog])
+				for _, sp := range []config.Policy{defs.Programs[prog], st.Programs[prog], proj.Programs[prog]} {
+					base = config.Merge(base, sp)
+					shellRO = append(shellRO, sp.RO...)
+					shellRW = append(shellRW, sp.RW...)
+				}
 			}
 		}
 
-		emitDomain(dom, "proj/"+name, base, nil, extraRW, extraUnix, false, false)
-		emitDomain(proxyDom, "proj/"+name, base, nil, extraRW, extraUnix, false, true)
+		var projROGroups, projRWGroups []string
+		if hasProjDefRO {
+			projROGroups = append(projROGroups, "NDI_PROJ_DEF_RO")
+		}
+		if projROGrp := groupTag("RO", "proj/"+name); addPathGroup(projROGrp, proj.Base.RO, shellRO) {
+			projROGroups = append(projROGroups, projROGrp)
+		}
+		if hasProjDefRW {
+			projRWGroups = append(projRWGroups, "NDI_PROJ_DEF_RW")
+		}
+		if projRWGrp := groupTag("RW", "proj/"+name); addPathGroup(projRWGrp, extraRW, proj.Base.RW, shellRW) {
+			projRWGroups = append(projRWGroups, projRWGrp)
+		}
 
-		envCond := formatExecEnvCondition(defs.Base.BlockExecEnv)
+		emitDomain(dom, base, projROGroups, projRWGroups, extraUnix, false, false)
+		emitDomain(proxyDom, base, projROGroups, projRWGroups, extraUnix, false, true)
+
 		for _, prog := range config.SortedKeys(progSet) {
 			if IsSessionShell(prog, defs.Base.SessionShells) {
 				continue
@@ -879,13 +1027,34 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 			if envCond != "" {
 				transRule += " " + envCond
 			}
+
+			subROGroups := append([]string(nil), projROGroups...)
+			if g, ok := globalProgROGrp[prog]; ok {
+				subROGroups = append(subROGroups, g)
+			}
+			if pp, ok := proj.Programs[prog]; ok && len(pp.RO) > 0 {
+				if g := groupTag("RO", "proj/"+name+"/"+prog); addPathGroup(g, pp.RO) {
+					subROGroups = append(subROGroups, g)
+				}
+			}
+
+			subRWGroups := append([]string(nil), projRWGroups...)
+			if g, ok := globalProgRWGrp[prog]; ok {
+				subRWGroups = append(subRWGroups, g)
+			}
+			if pp, ok := proj.Programs[prog]; ok && len(pp.RW) > 0 {
+				if g := groupTag("RW", "proj/"+name+"/"+prog); addPathGroup(g, pp.RW) {
+					subRWGroups = append(subRWGroups, g)
+				}
+			}
+
 			addDom(dom, transRule)
 			addExcept("keep_domain any from " + progDom)
-			emitDomain(progDom, "proj/"+name+"/"+prog, merged, nil, extraRW, extraUnix, false, false)
+			emitDomain(progDom, merged, subROGroups, subRWGroups, extraUnix, false, false)
 
 			addDom(proxyDom, transRule)
 			addExcept("keep_domain any from " + proxyProgDom)
-			emitDomain(proxyProgDom, "proj/"+name+"/"+prog, merged, nil, extraRW, extraUnix, false, true)
+			emitDomain(proxyProgDom, merged, subROGroups, subRWGroups, extraUnix, false, true)
 		}
 	}
 

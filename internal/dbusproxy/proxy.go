@@ -49,6 +49,9 @@ type Config struct {
 	// DirectRO/DirectRW/DocMountRoot) used to remap detached-namespace FDs in
 	// org.freedesktop.portal.OpenURI.{OpenFile,OpenDirectory} back to host FDs.
 	OpenURIRoots []string
+	// OpenURIPrefixMaps maps sandbox bind-mount destinations (e.g. appHome/Downloads)
+	// to their backing host directories (e.g. ~/Downloads) when remapping OpenURI FDs.
+	OpenURIPrefixMaps []PathRewrite
 	// LiveMountRoot is the per-app livemount root (e.g. /run/ndi/mounts/<app>)
 	// whose active mounts in /proc/self/mountinfo are checked when remapping
 	// detached-namespace OpenURI FDs.
@@ -538,7 +541,7 @@ func (sess *session) remapOpenURIFD(msg *Message) {
 	roots = append(roots, sess.srv.cfg.OpenURIRoots...)
 	roots = append(roots, "/nix/store", "/etc")
 
-	hostFD, ok := remapOpenURIFD(msg.FDs[0], roots, fc.DocMountRoot, sess.srv.cfg.LiveMountRoot)
+	hostFD, ok := remapOpenURIFD(msg.FDs[0], roots, sess.srv.cfg.OpenURIPrefixMaps, fc.DocMountRoot, sess.srv.cfg.LiveMountRoot)
 	if !ok {
 		if rawPath, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", msg.FDs[0])); err == nil && rawPath != "" {
 			var st syscall.Stat_t

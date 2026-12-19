@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -575,11 +576,23 @@ func RunDaemon(cfg DaemonConfig) error {
 		_ = os.Remove(tunSock)
 		return fmt.Errorf("start netns-init: %w", err)
 	}
+	netnsDone := make(chan struct{})
+	go func() {
+		_ = netnsCmd.Wait()
+		close(netnsDone)
+	}()
 	defer func() {
 		if netnsCmd.Process != nil {
 			_ = netnsCmd.Process.Signal(syscall.SIGTERM)
 		}
-		_ = netnsCmd.Wait()
+		select {
+		case <-netnsDone:
+		case <-time.After(2 * time.Second):
+			if netnsCmd.Process != nil {
+				_ = netnsCmd.Process.Kill()
+			}
+			<-netnsDone
+		}
 	}()
 
 	fds, nsPID, err := recvFDs(tunLn, 4, 8*time.Second)
@@ -642,8 +655,15 @@ func RunDaemon(cfg DaemonConfig) error {
 	if err := t2sCmd.Start(); err != nil {
 		return fmt.Errorf("start tun2socks: %w", err)
 	}
-	t2sDone := make(chan error, 1)
-	go func() { t2sDone <- t2sCmd.Wait() }()
+	// Use a close-broadcast channel so both the exit watchdog goroutine and the
+	// shutdown defer observe tun2socks termination without stealing a single-send
+	// value and deadlocking RunDaemon's cleanup.
+	t2sDone := make(chan struct{})
+	var t2sErr error
+	go func() {
+		t2sErr = t2sCmd.Wait()
+		close(t2sDone)
+	}()
 	defer func() {
 		if t2sCmd.Process != nil {
 			_ = t2sCmd.Process.Signal(syscall.SIGTERM)
@@ -659,8 +679,8 @@ func RunDaemon(cfg DaemonConfig) error {
 	}()
 	// Fail fast if tun2socks exits immediately (e.g. bad flags or device error).
 	select {
-	case err := <-t2sDone:
-		return fmt.Errorf("tun2socks exited immediately: %v", err)
+	case <-t2sDone:
+		return fmt.Errorf("tun2socks exited immediately: %v", t2sErr)
 	case <-time.After(150 * time.Millisecond):
 	}
 
@@ -754,16 +774,14 @@ func RunDaemon(cfg DaemonConfig) error {
 	// 6. Watchdog: sync initial tmux session badge once tmux starts, and exit
 	// cleanly if tmux server terminates or child exits.
 	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+	triggerStop := func() { stopOnce.Do(func() { close(stopCh) }) }
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
 
 	go func() {
 		<-t2sDone
-		select {
-		case <-stopCh:
-		default:
-			close(stopCh)
-		}
+		triggerStop()
 	}()
 
 	go func() {
@@ -777,6 +795,13 @@ func RunDaemon(cfg DaemonConfig) error {
 			case <-stopCh:
 				return
 			case <-ticker.C:
+				// Frozen project cgroups cannot reply to tmux list-sessions; keep the
+				// netproxy alive while frozen so thawing resumes inside the same netns.
+				if isProjectFrozen(cfg.Project, cfg.UID, cfg.TmuxSock) {
+					sawTmux = true
+					deadSince = time.Time{}
+					continue
+				}
 				alive := tmuxAlive(cfg.TmuxBin, cfg.TmuxSock)
 				if alive {
 					if !sawTmux {
@@ -790,20 +815,12 @@ func RunDaemon(cfg DaemonConfig) error {
 					if deadSince.IsZero() {
 						deadSince = time.Now()
 					} else if time.Since(deadSince) > 10*time.Second {
-						select {
-						case <-stopCh:
-						default:
-							close(stopCh)
-						}
+						triggerStop()
 						return
 					}
 				} else if time.Since(start) > 60*time.Second {
 					// Tmux never started within 60s.
-					select {
-					case <-stopCh:
-					default:
-						close(stopCh)
-					}
+					triggerStop()
 					return
 				}
 			}
@@ -815,6 +832,55 @@ func RunDaemon(cfg DaemonConfig) error {
 	case <-stopCh:
 	}
 	return nil
+}
+
+func isCgroupFrozen(scopeDir string) bool {
+	events, err := os.ReadFile(filepath.Join(scopeDir, "cgroup.events"))
+	if err != nil {
+		return false
+	}
+	populated := false
+	frozen := false
+	for _, line := range strings.Split(string(events), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			continue
+		}
+		if fields[0] == "populated" && fields[1] == "1" {
+			populated = true
+		} else if fields[0] == "frozen" && fields[1] == "1" {
+			frozen = true
+		}
+	}
+	if !populated {
+		return false
+	}
+	if frozen {
+		return true
+	}
+	if raw, err := os.ReadFile(filepath.Join(scopeDir, "cgroup.freeze")); err == nil && strings.TrimSpace(string(raw)) == "1" {
+		return true
+	}
+	return false
+}
+
+func isProjectFrozen(project string, uid int, tmuxSock string) bool {
+	if tmuxSock != "" {
+		// tmuxSock is <projTmp>/tmux-<uid>/default; frozen marker sits at <projTmp>/frozen.
+		marker := filepath.Join(filepath.Dir(filepath.Dir(tmuxSock)), "frozen")
+		if _, err := os.Stat(marker); err == nil {
+			if _, serr := os.Stat(tmuxSock); serr == nil {
+				return true
+			}
+		}
+	}
+	if project != "" && uid > 0 {
+		scopeDir := fmt.Sprintf("/sys/fs/cgroup/user.slice/user-%d.slice/user@%d.service/app.slice/ndi-project-%s.scope", uid, uid, project)
+		if isCgroupFrozen(scopeDir) {
+			return true
+		}
+	}
+	return false
 }
 
 func tmuxAlive(tmuxBin, tmuxSock string) bool {
@@ -835,6 +901,7 @@ func ctlHTTPClient(sock string) *http.Client {
 	return &http.Client{
 		Timeout: 3 * time.Second,
 		Transport: &http.Transport{
+			DisableKeepAlives: true,
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return (&net.Dialer{}).DialContext(ctx, "unix", sock)
 			},

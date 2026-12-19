@@ -1,7 +1,11 @@
 package main
 
 import (
+	"net"
+	"net/http"
 	"os"
+	"sync/atomic"
+	"time"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -238,6 +242,18 @@ func TestCmdGrant(t *testing.T) {
 		t.Fatalf("expected project RO [%s], got %v", docs, ppol.RO)
 	}
 
+	vfsWild := "dev(254,0):/tmp/podman/storage/graph/overlay/*/"
+	if rc := cmdGrant(cfg, []string{"--project", "demo", "rw", vfsWild}); rc != 0 {
+		t.Fatalf("cmdGrant virtual FS wildcard failed with %d", rc)
+	}
+	ppol, err = config.ParseFile(filepath.Join(cfgDir, "projects", "demo", "_project"), home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(ppol.RW, []string{vfsWild}) {
+		t.Fatalf("expected project RW [%s], got %v", vfsWild, ppol.RW)
+	}
+
 	if rc := cmdGrant(cfg, []string{"--app", "bad/name", "ro", docs}); rc == 0 {
 		t.Fatalf("expected invalid app name to fail")
 	}
@@ -331,5 +347,106 @@ func TestAcquireAppTmpLifecycle(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("expected appTmp to be cleaned on last exit, found %d entries", len(entries))
+	}
+}
+
+func TestAppendPolicyBindsDeduplicatesPreExistingDevBind(t *testing.T) {
+	if _, err := os.Stat("/dev/dri"); err != nil {
+		t.Skip("/dev/dri not present in test environment")
+	}
+	existing := []string{"--dev-bind", "/dev/dri", "/dev/dri"}
+	pol := config.Policy{RO: []string{"/dev/dri/"}}
+	got := appendPolicyBindsFiltered(existing, pol, "/home/alice", "/home/alice/.local/share/ndi/homes/app", "/run/user/1000", true)
+	if !reflect.DeepEqual(got, existing) {
+		t.Fatalf("expected /dev/dri not to be duplicated:\ngot:  %v\nwant: %v", got, existing)
+	}
+}
+
+func TestCleanupStaleAppWorkDirs(t *testing.T) {
+	rt := t.TempDir()
+	stale := filepath.Join(rt, "ndi-app-mpv-111")
+	fresh := filepath.Join(rt, "ndi-app-mpv-222")
+	live := filepath.Join(rt, "ndi-app-mpv-333")
+	other := filepath.Join(rt, "ndi-app-chromium-444")
+	for _, d := range []string{stale, fresh, live, other} {
+		if err := os.MkdirAll(d, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ln, err := net.Listen("unix", filepath.Join(live, "bus"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	oldTime := time.Now().Add(-5 * time.Minute)
+	for _, d := range []string{stale, live, other} {
+		_ = os.Chtimes(d, oldTime, oldTime)
+	}
+	cleanupStaleAppWorkDirs(rt, "mpv")
+
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("expected stale mpv work dir to be removed")
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("expected fresh mpv work dir to remain: %v", err)
+	}
+	if _, err := os.Stat(live); err != nil {
+		t.Fatalf("expected live mpv work dir to remain: %v", err)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Fatalf("expected other app work dir to remain: %v", err)
+	}
+}
+
+func TestCtlRequestClosesConnectionsNoLeak(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "ctl.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var active int64
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("ok"))
+		}),
+		ConnState: func(_ net.Conn, st http.ConnState) {
+			switch st {
+			case http.StateNew:
+				atomic.AddInt64(&active, 1)
+			case http.StateClosed, http.StateHijacked:
+				atomic.AddInt64(&active, -1)
+			}
+		},
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	for i := 0; i < 15; i++ {
+		out, err := ctlRequest(sock, "GET", "/status", nil, 2*time.Second)
+		if err != nil || string(out) != "ok" {
+			t.Fatalf("ctlRequest #%d failed: out=%q err=%v", i, string(out), err)
+		}
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && atomic.LoadInt64(&active) > 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := atomic.LoadInt64(&active); got != 0 {
+		t.Fatalf("expected 0 leaked server connections after ctlRequest loop, got %d", got)
+	}
+}
+
+func TestIsWaylandUnavailableStderr(t *testing.T) {
+	if !isWaylandUnavailableStderr("err: wayland.c:3249: no monitors\nwayland: no monitors") {
+		t.Fatalf("expected no monitors to be detected")
+	}
+	if !isWaylandUnavailableStderr("wayland: failed to connect to wayland; no compositor running?") {
+		t.Fatalf("expected failed to connect to wayland to be detected")
+	}
+	if isWaylandUnavailableStderr("warn: wayland.c:1888: compositor does not implement the xdg-toplevel-icon protocol") {
+		t.Fatalf("benign warning must not be flagged as wayland unavailable")
 	}
 }

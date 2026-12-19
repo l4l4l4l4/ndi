@@ -32,21 +32,32 @@ func netproxyStateDir(cfg envCfg, name string) string {
 // proxied project, it lives inside the exact same network namespace as nsPID.
 // Otherwise fail closed so interactive sessions can never silently attach to a
 // stale host-netns tmux server and bypass the proxy.
-func verifyTmuxServerNetns(tmuxBin, tmuxSock string, nsPID int) error {
-	if nsPID <= 0 || tmuxBin == "" || tmuxSock == "" {
-		return nil
+func runningTmuxServerPID(tmuxBin, tmuxSock string) int {
+	if tmuxBin == "" || tmuxSock == "" {
+		return 0
 	}
 	if _, err := os.Stat(tmuxSock); err != nil {
-		return nil
+		return 0
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	out, err := exec.CommandContext(ctx, tmuxBin, "-S", tmuxSock, "display-message", "-p", "#{pid}").Output()
 	cancel()
 	if err != nil {
-		return nil
+		return 0
 	}
 	serverPID, err := strconv.Atoi(strings.TrimSpace(string(out)))
 	if err != nil || serverPID <= 0 {
+		return 0
+	}
+	return serverPID
+}
+
+func verifyTmuxServerNetns(tmuxBin, tmuxSock string, nsPID int) error {
+	if nsPID <= 0 {
+		return nil
+	}
+	serverPID := runningTmuxServerPID(tmuxBin, tmuxSock)
+	if serverPID <= 0 {
 		return nil
 	}
 	return compareProcessNetns(serverPID, nsPID, tmuxSock)

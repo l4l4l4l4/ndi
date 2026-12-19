@@ -76,6 +76,16 @@ func TestMatchSimple(t *testing.T) {
 		{"/a/**/b.txt", "/a/x/y/b.txt", true},
 		{"/run/user/*/gnupg/*", "/run/user/1000/gnupg/S.gpg-agent", true},
 		{"@*/bus/*/*", "@5e6e/bus/tmux: server/user", true},
+		{"dev(254,0):/tmp/podman/storage/graph/overlay/*/", "dev(254,0):/tmp/podman/storage/graph/overlay/abc123/diff/opt/esp/components/", true},
+		{"dev(254,0):/tmp/podman/storage/graph/overlay/*/", "dev(254,0):/tmp/podman/storage/graph/overlay/abc123/", true},
+		{"dev(254,0):/tmp/podman/storage/graph/overlay/*/", "dev(254,0):/tmp/podman/storage/graph/overlay/", false},
+		{"dev(254,0):/tmp/podman/storage/graph/overlay/*/diff/", "dev(254,0):/tmp/podman/storage/graph/overlay/abc123/diff/opt/esp/components/", true},
+		{"dev(254,0):/tmp/podman/storage/graph/overlay/*/diff/", "dev(254,0):/tmp/podman/storage/graph/overlay/abc123/work/work", false},
+		{"dev(*,*):/tmp/podman/", "dev(254,0):/tmp/podman/storage/graph/overlay/abc123/diff/file", true},
+		{"dev(*,*):/", "dev(254,0):/tmp/podman/storage", true},
+		{"dev(254,0):/tmp/podman**", "dev(254,0):/tmp/podman/storage/graph/overlay/abc123", true},
+		{"dev(254,0):/tmp/podman**", "dev(254,0):/tmp/podman2/foo", true},
+		{"dev(254,0):/", "dev(254,0):/tmp/podman/storage", true},
 	}
 	for _, tc := range cases {
 		if got := matchSimple(tc.rule, tc.target); got != tc.want {
@@ -933,5 +943,89 @@ func TestGPUInteractiveDenyAlwaysAndNoDevWidening(t *testing.T) {
 	}
 	if !strings.Contains(string(rawDev), "rw /dev/ttyUSB0\n") || strings.Contains(string(rawDev), "rw /dev\n") {
 		t.Fatalf("expected exact 'rw /dev/ttyUSB0' without widening to /dev, got:\n%s", rawDev)
+	}
+}
+
+func TestShouldLogFastDenyRateLimits(t *testing.T) {
+	d := &daemon{}
+	t0 := time.Now()
+	if ok, sup := d.shouldLogFastDeny("app/fluffychat/mkdir", t0); !ok || sup != 0 {
+		t.Fatalf("first event must log with sup=0, got ok=%v sup=%d", ok, sup)
+	}
+	for i := 0; i < 5; i++ {
+		if ok, _ := d.shouldLogFastDeny("app/fluffychat/mkdir", t0.Add(time.Duration(i+1)*time.Second)); ok {
+			t.Fatalf("repeat %d within 1m must be suppressed", i)
+		}
+	}
+	if ok, sup := d.shouldLogFastDeny("app/fluffychat/mkdir", t0.Add(61*time.Second)); !ok || sup != 5 {
+		t.Fatalf("post-window event must log with sup=5, got ok=%v sup=%d", ok, sup)
+	}
+}
+
+func TestFolderDecisionWildcardVirtualFS(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	cfgDir := filepath.Join(home, ".config/ndi")
+	d := &daemon{
+		uid:       uint32(os.Getuid()),
+		gid:       uint32(os.Getgid()),
+		home:      home,
+		configDir: cfgDir,
+		pending:   make(map[string]*pendingQuery),
+		notify:    make(chan struct{}, 1),
+	}
+
+	ev1 := PromptEvent{
+		Token:     "tok1",
+		Kind:      "project",
+		Name:      "zimatech",
+		Program:   "agy",
+		Type:      "file",
+		Operation: "read",
+		Args:      []string{"dev(254,0):/tmp/podman/storage/graph/overlay/aaa/diff/opt/esp/components/"},
+	}
+	ev2 := PromptEvent{
+		Token:     "tok2",
+		Kind:      "project",
+		Name:      "zimatech",
+		Program:   "agy",
+		Type:      "file",
+		Operation: "read",
+		Args:      []string{"dev(254,0):/tmp/podman/storage/graph/overlay/bbb/diff/opt/esp/tools/foo.py"},
+	}
+	pq1 := &pendingQuery{event: ev1, req: tomoyo.Request{Type: "file", Operation: "read", Args: ev1.Args}, done: make(chan struct{})}
+	pq2 := &pendingQuery{event: ev2, req: tomoyo.Request{Type: "file", Operation: "read", Args: ev2.Args}, done: make(chan struct{})}
+	d.pending["tok1"] = pq1
+	d.pending["tok2"] = pq2
+
+	// Folder action with wildcard virtual-FS path (even without trailing "/") must persist with trailing "/"
+	// and immediately drain other matching pending overlay queries.
+	if err := d.applyDecision(Decision{
+		Token:  "tok1",
+		Action: "folder",
+		Scope:  "program",
+		Mode:   "ro",
+		Value:  "dev(254,0):/tmp/podman/storage/graph/overlay/*/diff",
+	}); err != nil {
+		t.Fatalf("applyDecision: %v", err)
+	}
+	if !pq1.allow {
+		t.Fatalf("expected pq1 to be allowed")
+	}
+	select {
+	case <-pq2.done:
+		if !pq2.allow {
+			t.Fatalf("expected pq2 to be drained as allowed")
+		}
+	default:
+		t.Fatalf("expected pq2 to be drained immediately by wildcard folder decision")
+	}
+	data, err := os.ReadFile(filepath.Join(cfgDir, "projects/zimatech/agy"))
+	if err != nil {
+		t.Fatalf("read policy: %v", err)
+	}
+	wantRule := "ro dev(254,0):/tmp/podman/storage/graph/overlay/*/diff/"
+	if !strings.Contains(string(data), wantRule) {
+		t.Fatalf("policy file missing %q; got:\n%s", wantRule, string(data))
 	}
 }

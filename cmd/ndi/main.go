@@ -110,18 +110,29 @@ func notifyError(msg string) {
 	}
 }
 
+func ctlTransport(sock string, keepAlive bool) *http.Transport {
+	tr := &http.Transport{
+		DisableKeepAlives: !keepAlive,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+		},
+	}
+	if keepAlive {
+		tr.IdleConnTimeout = 30 * time.Second
+		tr.MaxIdleConns = 4
+		tr.MaxIdleConnsPerHost = 4
+	}
+	return tr
+}
+
 func ctlClient(sock string, timeout time.Duration) *http.Client {
 	return &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(ctx, "unix", sock)
-			},
-		},
+		Timeout:   timeout,
+		Transport: ctlTransport(sock, false),
 	}
 }
 
-func ctlRequest(sock, method, path string, body []byte, timeout time.Duration) ([]byte, error) {
+func ctlRequestWithClient(client *http.Client, method, path string, body []byte) ([]byte, error) {
 	req, err := http.NewRequest(method, "http://ndi"+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -129,7 +140,7 @@ func ctlRequest(sock, method, path string, body []byte, timeout time.Duration) (
 	if len(body) > 0 {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := ctlClient(sock, timeout).Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -141,6 +152,29 @@ func ctlRequest(sock, method, path string, body []byte, timeout time.Duration) (
 	return data, nil
 }
 
+func ctlRequest(sock, method, path string, body []byte, timeout time.Duration) ([]byte, error) {
+	client := ctlClient(sock, timeout)
+	if tr, ok := client.Transport.(*http.Transport); ok {
+		defer tr.CloseIdleConnections()
+	}
+	return ctlRequestWithClient(client, method, path, body)
+}
+
+// requireDaemonReady checks that TOMOYO and ndi-daemon are active without forcing a full policy sync.
+func requireDaemonReady(cfg envCfg) error {
+	if _, err := os.Stat(tomoyo.SelfDomainPath); err != nil {
+		msg := "ndi: TOMOYO kernel not active yet — reboot into the new NixOS generation."
+		notifyError(msg)
+		return errors.New(msg)
+	}
+	if _, err := ctlRequest(cfg.socket, "GET", "/status", nil, 5*time.Second); err != nil {
+		msg := fmt.Sprintf("ndi: ndi-daemon is not ready (%v). If you just enabled services.ndi, reboot into the new NixOS generation.", err)
+		notifyError(msg)
+		return errors.New(msg)
+	}
+	return nil
+}
+
 // requireActive fails closed with a clear message if TOMOYO or ndi-daemon isn't active yet.
 func requireActive(cfg envCfg) error {
 	if _, err := os.Stat(tomoyo.SelfDomainPath); err != nil {
@@ -148,7 +182,7 @@ func requireActive(cfg envCfg) error {
 		notifyError(msg)
 		return errors.New(msg)
 	}
-	if _, err := ctlRequest(cfg.socket, "POST", "/sync", nil, 5*time.Second); err != nil {
+	if _, err := ctlRequest(cfg.socket, "POST", "/sync", nil, 15*time.Second); err != nil {
 		msg := fmt.Sprintf("ndi: ndi-daemon is not ready (%v). If you just enabled services.ndi, reboot into the new NixOS generation.", err)
 		notifyError(msg)
 		return errors.New(msg)
@@ -210,6 +244,16 @@ func unsetEnv(env []string, key string) []string {
 // runFuzzel runs fuzzel with a private XDG_RUNTIME_DIR lock namespace so
 // ndi pick, ndi edit, and ndi prompt never block each other, while inheriting
 // the user's existing ~/.config/fuzzel/fuzzel.ini theme.
+var (
+	errWaylandUnavailable = errors.New("wayland display unavailable")
+	lastWaylandWarn       time.Time
+)
+
+func isWaylandUnavailableStderr(stderr string) bool {
+	return strings.Contains(stderr, "no monitors") ||
+		strings.Contains(stderr, "failed to connect to wayland")
+}
+
 func runFuzzel(ctx context.Context, lockName string, args []string, stdin string) (string, error) {
 	fuzzelBin, err := exec.LookPath("fuzzel")
 	if err != nil {
@@ -234,10 +278,22 @@ func runFuzzel(ctx context.Context, lockName string, args []string, stdin string
 	}
 	cmd := exec.CommandContext(ctx, fuzzelBin, cleanArgs...)
 	cmd.Stdin = strings.NewReader(stdin)
-	cmd.Stderr = os.Stderr
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
 	cmd.Env = setEnv(os.Environ(), "XDG_RUNTIME_DIR", privRT)
 	out, err := cmd.Output()
 	if err != nil {
+		errMsg := strings.TrimSpace(stderrBuf.String())
+		if isWaylandUnavailableStderr(errMsg) {
+			if time.Since(lastWaylandWarn) >= time.Minute {
+				lastWaylandWarn = time.Now()
+				fmt.Fprintf(os.Stderr, "ndi: fuzzel skipped (wayland display unavailable: %s)\n", errMsg)
+			}
+			return "", fmt.Errorf("%w: %v", errWaylandUnavailable, err)
+		}
+		if errMsg != "" {
+			fmt.Fprintln(os.Stderr, errMsg)
+		}
 		var exitErr *exec.ExitError
 		if !errors.As(err, &exitErr) && ctx.Err() == nil {
 			fmt.Fprintf(os.Stderr, "ndi: fuzzel exec error: %v\n", err)
@@ -291,16 +347,17 @@ func loadAutoDBusOwn(app string) []string {
 	return out
 }
 
-func startDBusProxy(hostBus, outSock string, cfg envCfg, kind, name string, autoOwn []string, fallback config.Policy, fc dbusproxy.FileChooserConfig, openURIRoots []string, liveMountRoot string) (*dbusproxy.Server, error) {
+func startDBusProxy(hostBus, outSock string, cfg envCfg, kind, name string, autoOwn []string, fallback config.Policy, fc dbusproxy.FileChooserConfig, openURIRoots []string, openURIPrefixMaps []dbusproxy.PathRewrite, liveMountRoot string) (*dbusproxy.Server, error) {
 	dec := dbusproxy.NewDaemonDecider(cfg.socket, kind, name, autoOwn, fallback)
 	return dbusproxy.Start(dbusproxy.Config{
-		HostBus:        hostBus,
-		ListenPath:     outSock,
-		Decider:        dec,
-		ResolveProgram: kind == "project",
-		FileChooser:    fc,
-		OpenURIRoots:   openURIRoots,
-		LiveMountRoot:  liveMountRoot,
+		HostBus:           hostBus,
+		ListenPath:        outSock,
+		Decider:           dec,
+		ResolveProgram:    kind == "project",
+		FileChooser:       fc,
+		OpenURIRoots:      openURIRoots,
+		OpenURIPrefixMaps: openURIPrefixMaps,
+		LiveMountRoot:     liveMountRoot,
 	})
 }
 
@@ -543,6 +600,13 @@ func appendPolicyBinds(bargs []string, pol config.Policy, home, appHome, runUser
 
 func appendPolicyBindsFiltered(bargs []string, pol config.Policy, home, appHome, runUser string, onlyBwrapManaged bool) []string {
 	bound := map[string]bool{}
+	for i := 0; i+2 < len(bargs); i++ {
+		switch bargs[i] {
+		case "--bind", "--ro-bind", "--dev-bind":
+			bound[bargs[i]+":"+filepath.Clean(bargs[i+2])] = true
+			i += 2
+		}
+	}
 	bindOne := func(p, flag string) {
 		p = filepath.Clean(p)
 		if !filepath.IsAbs(p) || isProtectedSandboxRoot(p, home, appHome, runUser) || isManagedDevPath(p) {
@@ -611,12 +675,12 @@ func appendPolicyBindsFiltered(bargs []string, pol config.Policy, home, appHome,
 	return bargs
 }
 
-// appendHomeMirrorBinds mirrors top-level non-hidden RW home directories (e.g.
-// ~/Downloads, ~/Pictures, ~/Documents) into appHome/<name> so apps that default
-// to $HOME/Downloads write directly to the host's ~/Downloads.
-func appendHomeMirrorBinds(bargs []string, pol config.Policy, home, appHome string) []string {
+// homeMirrorPairs computes top-level non-hidden RW home directories mirrored into
+// appHome/<name> (e.g. ~/Downloads -> appHome/Downloads) as PathRewrite mappings.
+func homeMirrorPairs(pol config.Policy, home, appHome string) []dbusproxy.PathRewrite {
 	prefix := filepath.Clean(home) + "/"
 	seen := map[string]bool{}
+	var out []dbusproxy.PathRewrite
 	for _, raw := range pol.RW {
 		if strings.ContainsAny(raw, "*?") {
 			continue
@@ -641,9 +705,49 @@ func appendHomeMirrorBinds(bargs []string, pol config.Policy, home, appHome stri
 			continue
 		}
 		seen[rel] = true
-		bargs = append(bargs, "--bind", src, dst)
+		out = append(out, dbusproxy.PathRewrite{From: dst, To: src})
+	}
+	return out
+}
+
+// appendHomeMirrorBinds mirrors top-level non-hidden RW home directories (e.g.
+// ~/Downloads, ~/Pictures, ~/Documents) into appHome/<name> so apps that default
+// to $HOME/Downloads write directly to the host's ~/Downloads.
+func appendHomeMirrorBinds(bargs []string, pol config.Policy, home, appHome string) []string {
+	for _, m := range homeMirrorPairs(pol, home, appHome) {
+		bargs = append(bargs, "--bind", m.To, m.From)
 	}
 	return bargs
+}
+
+// cleanupStaleAppWorkDirs removes orphaned /run/user/<uid>/ndi-app-<app>-*
+// directories left behind by SIGKILLed/crashed launcher processes.
+func cleanupStaleAppWorkDirs(rt, app string) {
+	entries, err := os.ReadDir(rt)
+	if err != nil {
+		return
+	}
+	prefix := "ndi-app-" + app + "-"
+	cutoff := time.Now().Add(-time.Minute)
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), prefix) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		dir := filepath.Join(rt, e.Name())
+		busSock := filepath.Join(dir, "bus")
+		if unixSocketAlive(busSock) {
+			continue
+		}
+		wlSock := filepath.Join(dir, "wayland-0")
+		if unixSocketAlive(wlSock) {
+			continue
+		}
+		_ = os.RemoveAll(dir)
+	}
 }
 
 func runAppHook(cfg envCfg, app, appHome, phase string) {
@@ -849,6 +953,7 @@ func cmdApp(cfg envCfg, args []string) int {
 	if rt == "" {
 		rt = fmt.Sprintf("/run/user/%d", cfg.uid)
 	}
+	cleanupStaleAppWorkDirs(rt, app)
 	tmpWork, err := os.MkdirTemp(rt, "ndi-app-"+app+"-")
 	if err != nil {
 		tmpWork, err = os.MkdirTemp("", "ndi-app-"+app+"-")
@@ -906,14 +1011,16 @@ func cmdApp(cfg envCfg, args []string) int {
 			fcCfg.DocMountRoot = docMountRoot
 		}
 		var openURIRoots []string
+		var openURIPrefixMaps []dbusproxy.PathRewrite
 		liveMountRoot := ""
 		if !ownBwrap {
 			liveMountRoot = livemount.AppRoot(cfg.liveMountsDir, app)
 			if !appSharesHostTmp(pol) {
 				openURIRoots = append(openURIRoots, filepath.Join("/tmp/ndi", "app-"+app))
 			}
+			openURIPrefixMaps = homeMirrorPairs(pol, cfg.home, appHome)
 		}
-		psrv, err := startDBusProxy(hostBus, outSock, cfg, "app", app, autoOwn, pol, fcCfg, openURIRoots, liveMountRoot)
+		psrv, err := startDBusProxy(hostBus, outSock, cfg, "app", app, autoOwn, pol, fcCfg, openURIRoots, openURIPrefixMaps, liveMountRoot)
 		if err == nil {
 			dbusSock = outSock
 			cleanups = append(cleanups, func() {
@@ -1006,7 +1113,7 @@ func cmdApp(cfg envCfg, args []string) int {
 			return 1
 		}
 		sigCh := make(chan os.Signal, 2)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 		go func() {
 			for s := range sigCh {
 				_ = cmd.Process.Signal(s)
@@ -1065,10 +1172,12 @@ func cmdApp(cfg envCfg, args []string) int {
 		// ro/rw grants and revocations propagate live into this sandbox.
 		bargs = append(bargs, "--bind", liveRoot, "/")
 	}
+	const bwrapRT = "/run/ndi-rt"
 	bargs = append(bargs,
 		"--ro-bind", "/nix/store", "/nix/store",
 		"--ro-bind", "/etc", "/etc",
 		"--tmpfs", "/run",
+		"--dir", bwrapRT, "--chmod", "0700", bwrapRT,
 		"--dir", "/run/user",
 		"--dir", runUser,
 		"--proc", "/proc",
@@ -1142,26 +1251,39 @@ func cmdApp(cfg envCfg, args []string) int {
 	if pol.Audio || pol.Camera {
 		pw := filepath.Join(rt, "pipewire-0")
 		if _, err := os.Stat(pw); err == nil {
-			bargs = append(bargs, "--ro-bind", pw, runUser+"/pipewire-0")
+			bargs = append(bargs,
+				"--ro-bind", pw, bwrapRT+"/pipewire-0",
+				"--symlink", bwrapRT+"/pipewire-0", runUser+"/pipewire-0",
+			)
 		}
 	}
 	if pol.Audio {
 		pulseDir := filepath.Join(rt, "pulse")
 		if _, err := os.Stat(filepath.Join(pulseDir, "native")); err == nil {
-			bargs = append(bargs, "--ro-bind", pulseDir, runUser+"/pulse")
+			bargs = append(bargs,
+				"--ro-bind", pulseDir, bwrapRT+"/pulse",
+				"--symlink", bwrapRT+"/pulse", runUser+"/pulse",
+			)
 		}
 	}
 	if waylandSock != "" {
-		bargs = append(bargs, "--ro-bind", waylandSock, runUser+"/wayland-0")
+		bargs = append(bargs,
+			"--ro-bind", waylandSock, bwrapRT+"/wayland-0",
+			"--symlink", bwrapRT+"/wayland-0", runUser+"/wayland-0",
+		)
 	}
 	if dbusSock != "" {
-		bargs = append(bargs, "--ro-bind", dbusSock, runUser+"/bus")
+		bargs = append(bargs,
+			"--ro-bind", dbusSock, bwrapRT+"/bus",
+			"--symlink", bwrapRT+"/bus", runUser+"/bus",
+		)
 	}
 	if docAvailable {
 		bargs = append(bargs,
 			"--dir", runUser+"/doc",
 			"--dir", runUser+"/doc/by-app",
 			"--bind", docHostDir, docMountRoot,
+			"--symlink", runUser+"/doc", bwrapRT+"/doc",
 		)
 	}
 	gpgProxySock := filepath.Join(rt, "ndi-gpg-agent.sock")
@@ -1170,9 +1292,9 @@ func cmdApp(cfg envCfg, args []string) int {
 		if _, err := os.Stat(gpgProxySock); err == nil {
 			setupPublicGnupgHome(cfg.home, appGnupg, rt, gpgProxySock, false)
 			bargs = append(bargs,
-				"--ro-bind", gpgProxySock, runUser+"/ndi-gpg-agent.sock",
-				"--dir", runUser+"/gnupg",
-				"--symlink", runUser+"/ndi-gpg-agent.sock", runUser+"/gnupg/S.gpg-agent",
+				"--ro-bind", gpgProxySock, bwrapRT+"/ndi-gpg-agent.sock",
+				"--dir", bwrapRT+"/gnupg",
+				"--symlink", bwrapRT+"/ndi-gpg-agent.sock", bwrapRT+"/gnupg/S.gpg-agent",
 			)
 		}
 	}
@@ -1207,7 +1329,7 @@ func cmdApp(cfg envCfg, args []string) int {
 
 	env := stripWrapperPath(os.Environ())
 	env = setEnv(env, "HOME", appHome)
-	env = setEnv(env, "XDG_RUNTIME_DIR", runUser)
+	env = setEnv(env, "XDG_RUNTIME_DIR", bwrapRT)
 	env = setEnv(env, "NDI_SCOPE", "app:"+app)
 	env = setEnv(env, "BROWSER", portalBrowser)
 	env = unsetEnv(env, "XDG_CONFIG_HOME")
@@ -1218,7 +1340,7 @@ func cmdApp(cfg envCfg, args []string) int {
 		env = setEnv(env, "WAYLAND_DISPLAY", "wayland-0")
 	}
 	if dbusSock != "" {
-		env = setEnv(env, "DBUS_SESSION_BUS_ADDRESS", "unix:path="+runUser+"/bus")
+		env = setEnv(env, "DBUS_SESSION_BUS_ADDRESS", "unix:path="+bwrapRT+"/bus")
 		if hasPortalTalk(pol.DBusTalk) {
 			env = setEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL", "1")
 			env = setEnvIfUnset(env, "GTK_USE_PORTAL", "1")
@@ -1244,7 +1366,7 @@ func cmdApp(cfg envCfg, args []string) int {
 		return 1
 	}
 	sigCh := make(chan os.Signal, 2)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	go func() {
 		for s := range sigCh {
 			_ = cmd.Process.Signal(s)
@@ -1415,10 +1537,26 @@ doneFlags:
 	_ = os.MkdirAll(filepath.Join(projState, "state"), 0700)
 	touchMRU(cfg, name)
 
+	tmuxSock := filepath.Join(projTmp, fmt.Sprintf("tmux-%d", cfg.uid), "default")
+	if len(cmdArgs) == 0 && cfg.suspendTimeout > 0 {
+		thawProjectScope(name, projTmp)
+	}
+
 	hostLocalhost := pol.HostLocalhost || cliHostLocalhost
 	npDir := netproxyStateDir(cfg, name)
 	nsPID := 0
 	if len(proxies) > 0 {
+		// If no netproxy daemon is running yet, check for a pre-existing tmux
+		// server BEFORE spawning a new netproxy-daemon so a fail-closed abort
+		// never leaks an orphaned netproxy-daemon/netns-init pair.
+		if len(cmdArgs) == 0 && !unixSocketAlive(netproxy.SocketPath(npDir)) {
+			if tmuxBin, lerr := exec.LookPath("tmux"); lerr == nil {
+				if srvPID := runningTmuxServerPID(tmuxBin, tmuxSock); srvPID > 0 {
+					notifyError(fmt.Sprintf("ndi: project %s: existing tmux server (pid %d) is running outside the proxy netns — stop it first (tmux -S %s kill-server) so traffic cannot bypass the proxy", name, srvPID, tmuxSock))
+					return 1
+				}
+			}
+		}
 		pushLive := len(cliProxies) > 0 || len(cliProxyLists) > 0
 		nsPID, err = ensureProjectNetproxy(cfg, name, projTmp, npDir, proxies, hostLocalhost, pushLive)
 		if err != nil {
@@ -1472,7 +1610,7 @@ doneFlags:
 			Kind:        "project",
 			Name:        name,
 			ContextFile: filepath.Join(hostRT, "ndi-picker-ctx"),
-		}, nil, ""); err == nil {
+		}, nil, nil, ""); err == nil {
 			env = setEnv(env, "DBUS_SESSION_BUS_ADDRESS", "unix:path="+outSock)
 			env = setEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL", "1")
 			proxyClean = func() {
@@ -1530,10 +1668,7 @@ doneFlags:
 		notifyError("ndi: tmux not found in PATH")
 		return 1
 	}
-	tmuxSock := filepath.Join(projTmp, fmt.Sprintf("tmux-%d", cfg.uid), "default")
-	if cfg.suspendTimeout > 0 {
-		thawProjectScope(name, projTmp)
-	}
+
 	if nsPID > 0 {
 		if err := verifyTmuxServerNetns(tmuxBin, tmuxSock, nsPID); err != nil {
 			notifyError(fmt.Sprintf("ndi: project %s: %v", name, err))
@@ -1669,12 +1804,19 @@ func ensureProjectScope(cfg envCfg, name, root, dom, projTmp, npDir string, proj
 		"--",
 		envBin, "-i",
 	}
+	if sc, serr := exec.LookPath("systemctl"); serr == nil {
+		_ = exec.Command(sc, "--user", "reset-failed", projectScopeUnit(name)).Run()
+	}
 	args = append(args, projEnv...)
 	args = append(args, innerCmd...)
 	cmd := exec.Command(srun, args...)
 	cmd.Dir = root
 	cmd.Env = os.Environ()
-	_ = cmd.Run()
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+	if err := cmd.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "ndi: warning: failed to start %s: %v (%s)\n", projectScopeUnit(name), err, strings.TrimSpace(stderrBuf.String()))
+	}
 	return nil
 }
 
@@ -1695,6 +1837,7 @@ func scheduleProjectFreeze(cfg envCfg, name, projTmp, tmuxBin string) {
 	marker := filepath.Join(projTmp, "frozen")
 	script := `"$1" -S "$2" list-sessions >/dev/null 2>&1 || exit 0
 [ -z "$("$1" -S "$2" list-clients 2>/dev/null)" ] || exit 0
+"$3" --user is-active --quiet "$4" || exit 0
 "$3" --user freeze "$4" && "$3" --user set-property "$4" MemoryHigh=1M && touch "$5"`
 	_ = exec.Command(
 		srun, "--user", "--collect", "--quiet",
@@ -1977,7 +2120,7 @@ func exists(p string) bool {
 }
 
 func cmdPick(cfg envCfg) int {
-	if err := requireActive(cfg); err != nil {
+	if err := requireDaemonReady(cfg); err != nil {
 		return 1
 	}
 	items := discoverProjects(cfg)
@@ -2254,12 +2397,26 @@ func cmdGrant(cfg envCfg, args []string) int {
 	}
 	mode := pos[0]
 	rawPath := config.ExpandHome(pos[1], cfg.home)
-	absPath, err := filepath.Abs(rawPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "ndi grant: resolve %s: %v\n", pos[1], err)
-		return 1
+	var absPath string
+	if _, _, isVFS := tomoyo.SplitVirtualFSPath(rawPath); isVFS {
+		if strings.ContainsAny(rawPath, "*?") {
+			absPath = rawPath
+		} else {
+			absPath = filepath.Clean(rawPath)
+		}
+	} else if strings.ContainsAny(rawPath, "*?") && filepath.IsAbs(rawPath) {
+		absPath = rawPath
+	} else {
+		var err error
+		absPath, err = filepath.Abs(rawPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ndi grant: resolve %s: %v\n", pos[1], err)
+			return 1
+		}
+		if !strings.ContainsAny(absPath, "*?") {
+			absPath = filepath.Clean(absPath)
+		}
 	}
-	absPath = filepath.Clean(absPath)
 
 	var target, scope string
 	if kind == "app" {
@@ -2371,7 +2528,7 @@ func formatPromptHeader(ev promptEvent, home string) string {
 	return who + "\n" + what
 }
 
-func handlePrompt(cfg envCfg, ev promptEvent) {
+func handlePrompt(cfg envCfg, client *http.Client, ev promptEvent) (waylandUnavailable bool) {
 	send := func(action, scope, mode, value string) {
 		body, _ := json.Marshal(map[string]string{
 			"token":  ev.Token,
@@ -2380,7 +2537,7 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 			"mode":   mode,
 			"value":  value,
 		})
-		if _, err := ctlRequest(cfg.socket, "POST", "/decide", body, 15*time.Second); err != nil && action != "deny" {
+		if _, err := ctlRequestWithClient(client, "POST", "/decide", body); err != nil && action != "deny" {
 			notifyError(fmt.Sprintf("ndi: failed to apply %s: %v", action, err))
 		}
 	}
@@ -2496,12 +2653,12 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 	cancel()
 	if err != nil {
 		send("deny", "", "", "")
-		return
+		return errors.Is(err, errWaylandUnavailable)
 	}
 	idx, err := strconv.Atoi(strings.TrimSpace(sel))
 	if err != nil || idx <= 0 || idx >= len(choices) {
 		send("deny", "", "", "")
-		return
+		return false
 	}
 
 	picked := choices[idx]
@@ -2514,20 +2671,25 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 		send("allow", "program", "", "")
 	case picked == "Folder…":
 		start := cfg.home
-		if len(ev.Args) > 0 && filepath.IsAbs(ev.Args[0]) {
-			start = filepath.Dir(ev.Args[0])
+		if len(ev.Args) > 0 {
+			arg := ev.Args[0]
+			if filepath.IsAbs(arg) {
+				start = filepath.Dir(arg)
+			} else if prefix, inner, ok := tomoyo.SplitVirtualFSPath(arg); ok {
+				start = prefix + filepath.Dir(inner)
+			}
 		}
 		pctx, pcancel := context.WithDeadline(context.Background(), ev.Expires)
 		folder, _ := runPicker(pctx, "path", start)
 		pcancel()
 		if folder == "" {
 			send("deny", "", "", "")
-			return
+			return false
 		}
 		scope, mode, ok := pickModeAndScope(true)
 		if !ok {
 			send("deny", "", "", "")
-			return
+			return false
 		}
 		send("folder", scope, mode, folder)
 	case picked == "Pattern…":
@@ -2546,24 +2708,25 @@ func handlePrompt(cfg envCfg, ev promptEvent) {
 		pcancel()
 		if pat == "" {
 			send("deny", "", "", "")
-			return
+			return false
 		}
 		scope, mode, ok := pickModeAndScope(ev.Type == "file")
 		if !ok {
 			send("deny", "", "", "")
-			return
+			return false
 		}
 		send("pattern", scope, mode, pat)
 	case picked == "Deny always…", picked == "Deny always":
 		scope, _, ok := pickModeAndScope(false)
 		if !ok {
 			send("deny", "", "", "")
-			return
+			return false
 		}
 		send("deny-always", scope, "", "")
 	default:
 		send("deny", "", "", "")
 	}
+	return false
 }
 
 // editPatternInEditor opens the initial pattern in nvim (inside foot) so the
@@ -2581,7 +2744,7 @@ func editPatternInEditor(ctx context.Context, header, initial string) (string, e
 	var buf strings.Builder
 	buf.WriteString(initial)
 	buf.WriteString("\n# Edit the pattern on line 1, then save & quit (:wq). Delete line or :cq to cancel.\n")
-	buf.WriteString("# Wildcards: * (single segment), ** (recursive).\n")
+	buf.WriteString("# Wildcards: * (single segment), ** (recursive), trailing / (folder subtree).\n")
 	for _, line := range strings.Split(header, "\n") {
 		if strings.TrimSpace(line) != "" {
 			buf.WriteString("# ")
@@ -2647,11 +2810,19 @@ func cmdPrompt(cfg envCfg) int {
 		}
 	}
 
+	pollClient := &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: ctlTransport(cfg.socket, true),
+	}
+	if tr, ok := pollClient.Transport.(*http.Transport); ok {
+		defer tr.CloseIdleConnections()
+	}
+
 	for {
 		if ctx.Err() != nil {
 			return 0
 		}
-		data, err := ctlRequest(cfg.socket, "GET", "/pending?wait=1", nil, 15*time.Second)
+		data, err := ctlRequestWithClient(pollClient, "GET", "/pending?wait=1", nil)
 		if err != nil {
 			select {
 			case <-ctx.Done():
@@ -2664,7 +2835,13 @@ func cmdPrompt(cfg envCfg) int {
 		if json.Unmarshal(data, &evs) != nil || len(evs) == 0 {
 			continue
 		}
-		handlePrompt(cfg, evs[0])
+		if handlePrompt(cfg, pollClient, evs[0]) {
+			select {
+			case <-ctx.Done():
+				return 0
+			case <-time.After(time.Second):
+			}
+		}
 	}
 }
 

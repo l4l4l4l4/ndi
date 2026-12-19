@@ -11,14 +11,16 @@ import (
 )
 
 type fakeMount struct {
-	src string
-	rw  bool
+	src    string
+	rw     bool
+	shared string
 }
 
 type fakeOps struct {
 	tmpfsRoots map[string]bool
 	binds      map[string]fakeMount // dst -> fakeMount
 	hostSubs   map[string]bool      // recursive submounts from host (dst -> rw)
+	hostMounts []mountEntry         // host mounts outside baseDir
 	log        []string
 }
 
@@ -32,16 +34,26 @@ func newFakeOps() *fakeOps {
 
 func (f *fakeOps) readMountInfo() ([]mountEntry, error) {
 	var out []mountEntry
+	out = append(out, f.hostMounts...)
 	for r := range f.tmpfsRoots {
 		out = append(out, mountEntry{MountPoint: r, FSType: "tmpfs", RW: true})
 	}
 	for dst, b := range f.binds {
-		out = append(out, mountEntry{MountPoint: dst, FSType: "ext4", RW: b.rw})
+		out = append(out, mountEntry{MountPoint: dst, FSType: "ext4", RW: b.rw, SharedGroup: b.shared})
 	}
 	for dst, rw := range f.hostSubs {
 		out = append(out, mountEntry{MountPoint: dst, FSType: "ext4", RW: rw})
 	}
 	return out, nil
+}
+
+func (f *fakeOps) isolatePropagation(target string) error {
+	if b, ok := f.binds[target]; ok {
+		b.shared = "isolated"
+		f.binds[target] = b
+	}
+	f.log = append(f.log, "isolate:"+target)
+	return nil
 }
 
 func (f *fakeOps) mountSharedTmpfs(target string) error {
@@ -115,9 +127,9 @@ func TestParseMountInfo(t *testing.T) {
 
 	got := parseMountInfo([]byte(raw))
 	want := []mountEntry{
-		{MountPoint: "/run/ndi/mounts/chromium", FSType: "tmpfs", RW: true},
-		{MountPoint: "/run/ndi/mounts/chromium/home/boobay/My Docs", FSType: "ext4", RW: false},
-		{MountPoint: "/run/ndi/mounts/chromium/home/boobay/Downloads", FSType: "ext4", RW: true},
+		{MountPoint: "/run/ndi/mounts/chromium", FSType: "tmpfs", RW: true, SharedGroup: "42"},
+		{MountPoint: "/run/ndi/mounts/chromium/home/boobay/My Docs", FSType: "ext4", RW: false, SharedGroup: "43"},
+		{MountPoint: "/run/ndi/mounts/chromium/home/boobay/Downloads", FSType: "ext4", RW: true, SharedGroup: "44"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("parseMountInfo mismatch:\ngot:  %#v\nwant: %#v", got, want)
@@ -338,5 +350,54 @@ func TestManagerLiveGrantUpgradeRevokeAndNesting(t *testing.T) {
 	}
 	if fops.tmpfsRoots[appRoot] || len(fops.binds) != 0 {
 		t.Fatalf("expected app fully unmounted, tmpfs=%v binds=%v", fops.tmpfsRoots, fops.binds)
+	}
+}
+
+func TestManagerIsolatesPreExistingHostSharedMounts(t *testing.T) {
+	tmp := t.TempDir()
+	baseDir := filepath.Join(tmp, "mounts")
+	home := filepath.Join(tmp, "home")
+	projects := filepath.Join(home, "projects")
+	if err := os.MkdirAll(projects, 0755); err != nil {
+		t.Fatal(err)
+	}
+	fops := newFakeOps()
+	fops.hostMounts = []mountEntry{{MountPoint: "/", FSType: "ext4", RW: true, SharedGroup: "1"}}
+	appRoot := AppRoot(baseDir, "freecad")
+	dst := filepath.Join(appRoot, projects)
+	fops.tmpfsRoots[appRoot] = true
+	fops.binds[dst] = fakeMount{src: projects, rw: true, shared: "1"}
+
+	mgr := &Manager{
+		baseDir: baseDir,
+		home:    home,
+		uid:     1000,
+		ops:     fops,
+		managed: make(map[string]map[string]bool),
+	}
+	st := config.Store{
+		Apps: map[string]config.Policy{
+			"freecad": {RW: []string{projects}},
+		},
+	}
+	if err := mgr.Sync(st, config.Policy{}); err != nil {
+		t.Fatalf("sync failed: %v", err)
+	}
+	found := false
+	for _, op := range fops.log {
+		if op == "isolate:"+dst {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected isolatePropagation on %s, log=%v", dst, fops.log)
+	}
+	// Second sync must not re-isolate once detached from host peer group.
+	fops.log = nil
+	if err := mgr.Sync(st, config.Policy{}); err != nil {
+		t.Fatalf("second sync failed: %v", err)
+	}
+	if len(fops.log) != 0 {
+		t.Fatalf("expected no ops on second sync, got %v", fops.log)
 	}
 }

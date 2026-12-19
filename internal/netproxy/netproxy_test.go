@@ -324,3 +324,47 @@ func TestSOCKS5HUpstreamReceivesDomainAndFailClosed(t *testing.T) {
 		t.Fatalf("expected fail-closed error when proxy pool is empty")
 	}
 }
+
+func TestIsProjectFrozenAndCgroup(t *testing.T) {
+	tmp := t.TempDir()
+	tmuxDir := filepath.Join(tmp, "tmux-1000")
+	if err := os.MkdirAll(tmuxDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	tmuxSock := filepath.Join(tmuxDir, "default")
+	marker := filepath.Join(tmp, "frozen")
+
+	if isProjectFrozen("", 0, tmuxSock) {
+		t.Fatalf("expected not frozen when neither marker nor socket exists")
+	}
+	if err := os.WriteFile(marker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if isProjectFrozen("", 0, tmuxSock) {
+		t.Fatalf("expected not frozen when tmux socket is missing (stale marker)")
+	}
+	if err := os.WriteFile(tmuxSock, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !isProjectFrozen("", 0, tmuxSock) {
+		t.Fatalf("expected frozen when marker and tmux socket both exist")
+	}
+
+	cgDir := filepath.Join(tmp, "cg")
+	if err := os.MkdirAll(cgDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(cgDir, "cgroup.events"), []byte("populated 0\nfrozen 1\n"), 0644)
+	if isCgroupFrozen(cgDir) {
+		t.Fatalf("empty cgroup must not report frozen")
+	}
+	_ = os.WriteFile(filepath.Join(cgDir, "cgroup.events"), []byte("populated 1\nfrozen 0\n"), 0644)
+	_ = os.WriteFile(filepath.Join(cgDir, "cgroup.freeze"), []byte("0\n"), 0644)
+	if isCgroupFrozen(cgDir) {
+		t.Fatalf("thawed populated cgroup must not report frozen")
+	}
+	_ = os.WriteFile(filepath.Join(cgDir, "cgroup.events"), []byte("populated 1\nfrozen 1\n"), 0644)
+	if !isCgroupFrozen(cgDir) {
+		t.Fatalf("populated frozen cgroup must report frozen")
+	}
+}

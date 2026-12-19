@@ -100,6 +100,38 @@ type daemon struct {
 	mu      sync.Mutex
 	pending map[string]*pendingQuery
 	notify  chan struct{}
+
+	fastDenyMu  sync.Mutex
+	fastDenyLog map[string]*fastDenyRate
+}
+
+type fastDenyRate struct {
+	last       time.Time
+	suppressed int
+}
+
+func (d *daemon) shouldLogFastDeny(key string, now time.Time) (bool, int) {
+	d.fastDenyMu.Lock()
+	defer d.fastDenyMu.Unlock()
+	if d.fastDenyLog == nil {
+		d.fastDenyLog = make(map[string]*fastDenyRate)
+	}
+	r, ok := d.fastDenyLog[key]
+	if !ok {
+		if len(d.fastDenyLog) >= 1024 {
+			d.fastDenyLog = make(map[string]*fastDenyRate)
+		}
+		d.fastDenyLog[key] = &fastDenyRate{last: now}
+		return true, 0
+	}
+	if now.Sub(r.last) < time.Minute {
+		r.suppressed++
+		return false, 0
+	}
+	sup := r.suppressed
+	r.last = now
+	r.suppressed = 0
+	return true, sup
 }
 
 type liveRule struct {
@@ -393,15 +425,31 @@ func matchGlob(pat, s string) bool {
 
 func matchSimple(rulePath, target string) bool {
 	if strings.ContainsAny(rulePath, "*?") {
+		for strings.Contains(rulePath, "/**/**") {
+			rulePath = strings.ReplaceAll(rulePath, "/**/**", "/**")
+		}
 		for _, suf := range []string{"/**/*", "/**/", "/**", "/*"} {
 			if strings.HasSuffix(rulePath, suf) {
-				base := strings.TrimSuffix(rulePath, suf)
+				base := strings.TrimRight(strings.TrimSuffix(rulePath, suf), "/")
+				if base == "" {
+					return strings.HasPrefix(target, "/")
+				}
 				if !strings.ContainsAny(base, "*?") {
-					c := strings.TrimSuffix(base, "/")
-					return target == c || strings.HasPrefix(target, c+"/")
+					return target == base || strings.HasPrefix(target, base+"/")
 				}
 				return matchGlob(base, strings.TrimSuffix(target, "/")) || matchGlob(base+"/**", target)
 			}
+		}
+		if strings.HasSuffix(rulePath, "/") {
+			base := strings.TrimRight(rulePath, "/")
+			if base == "" {
+				return strings.HasPrefix(target, "/")
+			}
+			return matchGlob(base, strings.TrimSuffix(target, "/")) || matchGlob(base+"/**", target)
+		}
+		if strings.HasSuffix(rulePath, "**") {
+			base := strings.TrimSuffix(rulePath, "**") + "*"
+			return matchGlob(base, strings.TrimSuffix(target, "/")) || matchGlob(base+"/**", target)
 		}
 		return matchGlob(rulePath, target) || (strings.HasSuffix(target, "/") && matchGlob(rulePath, strings.TrimSuffix(target, "/")))
 	}
@@ -465,7 +513,14 @@ func (d *daemon) decide(ctx context.Context, q tomoyo.Request) bool {
 		hostRT := fmt.Sprintf("/run/user/%d", d.uid)
 		for _, a := range tomoyo.FilePathArgs(q.Operation, q.Args) {
 			if filepath.Dir(filepath.Clean(a)) == hostRT {
-				log.Printf("ndi-daemon: fast-denied %s on %q from %s/%s (%s) to prevent /run/user VFS deadlock", q.Operation, a, kind, name, prog)
+				key := kind + "/" + name + "/" + prog + "/" + q.Operation
+				if ok, sup := d.shouldLogFastDeny(key, time.Now()); ok {
+					if sup > 0 {
+						log.Printf("ndi-daemon: fast-denied %s on %q from %s/%s (%s) to prevent /run/user VFS deadlock (+%d suppressed)", q.Operation, a, kind, name, prog, sup)
+					} else {
+						log.Printf("ndi-daemon: fast-denied %s on %q from %s/%s (%s) to prevent /run/user VFS deadlock", q.Operation, a, kind, name, prog)
+					}
+				}
 				return false
 			}
 		}
@@ -882,7 +937,15 @@ func (d *daemon) applyDecision(dec Decision) error {
 					pq.finish(false)
 					return errors.New("empty folder")
 				}
-				path = filepath.Clean(config.ExpandHome(dec.Value, d.home))
+				expanded := config.ExpandHome(dec.Value, d.home)
+				if strings.ContainsAny(expanded, "*?") {
+					path = expanded
+					if !strings.HasSuffix(path, "/") && !strings.HasSuffix(path, "/*") && !strings.HasSuffix(path, "/**") && !strings.HasSuffix(path, "/**/*") {
+						path += "/"
+					}
+				} else {
+					path = filepath.Clean(expanded)
+				}
 			case "pattern":
 				if dec.Value == "" {
 					pq.finish(false)
@@ -1387,7 +1450,9 @@ func main() {
 	defer stop()
 
 	srv := &http.Server{
-		Handler: d.handler(),
+		Handler:           d.handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       30 * time.Second,
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 			uc, ok := c.(*net.UnixConn)
 			if !ok {

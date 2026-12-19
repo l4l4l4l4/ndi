@@ -71,6 +71,116 @@ func TestExpandPathPatterns(t *testing.T) {
 	if !reflect.DeepEqual(mid, wantMid) {
 		t.Fatalf("ExpandPathPatterns(/a/**/b.txt) = %v, want %v", mid, wantMid)
 	}
+
+	// Wildcard folders (trailing "/") expand to the matched directory plus its recursive subtree.
+	overlayStarSlash := ExpandPathPatterns("dev(254,0):/tmp/podman/storage/graph/overlay/*/")
+	wantOverlayStarSlash := []string{
+		`dev(254,0):/tmp/podman/storage/graph/overlay/\*`,
+		`dev(254,0):/tmp/podman/storage/graph/overlay/\*/`,
+		`dev(254,0):/tmp/podman/storage/graph/overlay/\*/\*`,
+		`dev(254,0):/tmp/podman/storage/graph/overlay/\*/\*/`,
+		`dev(254,0):/tmp/podman/storage/graph/overlay/\*/\{\*\}/\*`,
+		`dev(254,0):/tmp/podman/storage/graph/overlay/\*/\{\*\}/\*/`,
+	}
+	if !reflect.DeepEqual(overlayStarSlash, wantOverlayStarSlash) {
+		t.Fatalf("ExpandPathPatterns(overlay/*/) = %v, want %v", overlayStarSlash, wantOverlayStarSlash)
+	}
+
+	overlayDiff := ExpandPathPatterns("dev(254,0):/tmp/podman/storage/graph/overlay/*/diff/")
+	wantOverlayDiff := []string{
+		`dev(254,0):/tmp/podman/storage/graph/overlay/\*/diff`,
+		`dev(254,0):/tmp/podman/storage/graph/overlay/\*/diff/`,
+		`dev(254,0):/tmp/podman/storage/graph/overlay/\*/diff/\*`,
+		`dev(254,0):/tmp/podman/storage/graph/overlay/\*/diff/\*/`,
+		`dev(254,0):/tmp/podman/storage/graph/overlay/\*/diff/\{\*\}/\*`,
+		`dev(254,0):/tmp/podman/storage/graph/overlay/\*/diff/\{\*\}/\*/`,
+	}
+	if !reflect.DeepEqual(overlayDiff, wantOverlayDiff) {
+		t.Fatalf("ExpandPathPatterns(overlay/*/diff/) = %v, want %v", overlayDiff, wantOverlayDiff)
+	}
+
+	devWildDir := ExpandPathPatterns("dev(*,*):/tmp/podman/")
+	wantDevWildDir := []string{
+		`dev(\*,\*):/tmp/podman`,
+		`dev(\*,\*):/tmp/podman/`,
+		`dev(\*,\*):/tmp/podman/\*`,
+		`dev(\*,\*):/tmp/podman/\*/`,
+		`dev(\*,\*):/tmp/podman/\{\*\}/\*`,
+		`dev(\*,\*):/tmp/podman/\{\*\}/\*/`,
+	}
+	if !reflect.DeepEqual(devWildDir, wantDevWildDir) {
+		t.Fatalf("ExpandPathPatterns(dev(*,*):/tmp/podman/) = %v, want %v", devWildDir, wantDevWildDir)
+	}
+
+	// Non-slash-bounded "**" must never emit bare \{\*\} (rejected by TOMOYO kernel).
+	devDoubleStar := ExpandPathPatterns("dev(**):/tmp/podman/**")
+	wantDevDoubleStar := []string{
+		`dev(\*):/tmp/podman`,
+		`dev(\*):/tmp/podman/`,
+		`dev(\*):/tmp/podman/\*`,
+		`dev(\*):/tmp/podman/\*/`,
+		`dev(\*):/tmp/podman/\{\*\}/\*`,
+		`dev(\*):/tmp/podman/\{\*\}/\*/`,
+	}
+	if !reflect.DeepEqual(devDoubleStar, wantDevDoubleStar) {
+		t.Fatalf("ExpandPathPatterns(dev(**):/tmp/podman/**) = %v, want %v", devDoubleStar, wantDevDoubleStar)
+	}
+
+	trailingBareDouble := ExpandPathPatterns("dev(254,0):/tmp/podman**")
+	wantTrailingBareDouble := []string{
+		`dev(254,0):/tmp/podman\*`,
+		`dev(254,0):/tmp/podman\*/`,
+		`dev(254,0):/tmp/podman\*/\*`,
+		`dev(254,0):/tmp/podman\*/\*/`,
+		`dev(254,0):/tmp/podman\*/\{\*\}/\*`,
+		`dev(254,0):/tmp/podman\*/\{\*\}/\*/`,
+	}
+	if !reflect.DeepEqual(trailingBareDouble, wantTrailingBareDouble) {
+		t.Fatalf("ExpandPathPatterns(dev(254,0):/tmp/podman**) = %v, want %v", trailingBareDouble, wantTrailingBareDouble)
+	}
+
+	// Interior /**/ combined with trailing folder "/" expands both 0-depth and 1+-depth subtrees.
+	interiorAndTrailing := ExpandPathPatterns("dev(254,0):/tmp/podman/**/diff/")
+	wantInterior := []string{
+		`dev(254,0):/tmp/podman/diff`,
+		`dev(254,0):/tmp/podman/diff/`,
+		`dev(254,0):/tmp/podman/diff/\*`,
+		`dev(254,0):/tmp/podman/diff/\*/`,
+		`dev(254,0):/tmp/podman/diff/\{\*\}/\*`,
+		`dev(254,0):/tmp/podman/diff/\{\*\}/\*/`,
+		`dev(254,0):/tmp/podman/\{\*\}/diff`,
+		`dev(254,0):/tmp/podman/\{\*\}/diff/`,
+		`dev(254,0):/tmp/podman/\{\*\}/diff/\*`,
+		`dev(254,0):/tmp/podman/\{\*\}/diff/\*/`,
+		`dev(254,0):/tmp/podman/\{\*\}/diff/\{\*\}/\*`,
+		`dev(254,0):/tmp/podman/\{\*\}/diff/\{\*\}/\*/`,
+	}
+	if !reflect.DeepEqual(interiorAndTrailing, wantInterior) {
+		t.Fatalf("ExpandPathPatterns(interior /**/ + trailing /) = %v, want %v", interiorAndTrailing, wantInterior)
+	}
+}
+
+func TestSplitVirtualFSPath(t *testing.T) {
+	cases := []struct {
+		in         string
+		wantPrefix string
+		wantInner  string
+		wantOK     bool
+	}{
+		{"dev(254,0):/tmp/podman/foo", "dev(254,0):", "/tmp/podman/foo", true},
+		{"dev(*,*):/tmp/podman/", "dev(*,*):", "/tmp/podman/", true},
+		{"proc:/sys/net/ipv4", "proc:", "/sys/net/ipv4", true},
+		{"/home/u/foo:bar/baz", "", "", false},
+		{"@/tmp/.X11-unix/X0", "", "", false},
+		{"bad prefix:/foo", "", "", false},
+	}
+	for _, tc := range cases {
+		p, inner, ok := SplitVirtualFSPath(tc.in)
+		if p != tc.wantPrefix || inner != tc.wantInner || ok != tc.wantOK {
+			t.Errorf("SplitVirtualFSPath(%q) = (%q, %q, %v), want (%q, %q, %v)",
+				tc.in, p, inner, ok, tc.wantPrefix, tc.wantInner, tc.wantOK)
+		}
+	}
 }
 
 func TestCompileIsolationAndDefaults(t *testing.T) {
@@ -763,5 +873,79 @@ func TestIsGPURequest(t *testing.T) {
 		if IsGPURequest(tc.qType, tc.op, tc.args) {
 			t.Errorf("IsGPURequest(%q, %q, %v) = true, want false", tc.qType, tc.op, tc.args)
 		}
+	}
+}
+
+func TestCompileLayeredPathGroupsAvoidCartesianExplosion(t *testing.T) {
+	s := NewSyncer(1000, "/home/u")
+	st := config.Store{
+		Programs: map[string]config.Policy{
+			"git":  {RO: []string{"/home/u/.gitconfig"}, RW: []string{"/home/u/.cache/git"}},
+			"node": {RO: []string{"/home/u/.npmrc"}, RW: []string{"/home/u/.npm"}},
+		},
+		Projects: map[string]config.ProjectSpec{
+			"p1": {Name: "p1", Base: config.Policy{Root: "/home/u/projects/p1"}},
+			"p2": {Name: "p2", Base: config.Policy{Root: "/home/u/projects/p2"}, Programs: map[string]config.Policy{
+				"git": {RW: []string{"/home/u/extra-p2-git"}},
+			}},
+			"p3": {Name: "p3", Base: config.Policy{Root: "/home/u/projects/p3"}},
+		},
+	}
+	defs := Defaults{
+		Project: config.Policy{RW: []string{"/home/u/Downloads", "/tmp"}},
+	}
+	ex, doms := s.Compile(st, defs)
+
+	// Shared project defaults and global program groups must be emitted once, not per project.
+	if !ex["path_group NDI_PROJ_DEF_RW /tmp"] {
+		t.Fatalf("missing shared NDI_PROJ_DEF_RW /tmp")
+	}
+	gitRO := groupTag("RO", "prog/git")
+	gitRW := groupTag("RW", "prog/git")
+	if !ex["path_group "+gitRO+" /home/u/.gitconfig"] {
+		t.Fatalf("missing shared global prog/git RO group")
+	}
+	if !ex["path_group "+gitRW+" /home/u/.cache/git"] {
+		t.Fatalf("missing shared global prog/git RW group")
+	}
+	// p1/git has no per-project override, so it must NOT allocate a proj/p1/git path_group.
+	p1GitRW := groupTag("RW", "proj/p1/git")
+	for line := range ex {
+		if strings.HasPrefix(line, "path_group "+p1GitRW+" ") {
+			t.Fatalf("unexpected per-project-program path_group for unmodified p1/git: %q", line)
+		}
+	}
+	// p2/git has a per-project override and must get its own group plus cross-layer rename.
+	p2GitRW := groupTag("RW", "proj/p2/git")
+	if !ex["path_group "+p2GitRW+" /home/u/extra-p2-git"] {
+		t.Fatalf("missing per-project override group for p2/git")
+	}
+	p2GitDom := doms[ProjectProgDomain("p2", "git")]
+	p2ProjRW := groupTag("RW", "proj/p2")
+	for _, want := range []string{
+		"file read/execute @" + gitRO,
+		"file read/write/append/unlink/rmdir/truncate/execute/symlink @NDI_PROJ_DEF_RW",
+		"file read/write/append/unlink/rmdir/truncate/execute/symlink @" + p2ProjRW,
+		"file read/write/append/unlink/rmdir/truncate/execute/symlink @" + gitRW,
+		"file read/write/append/unlink/rmdir/truncate/execute/symlink @" + p2GitRW,
+		"file link/rename @NDI_PROJ_DEF_RW @" + p2ProjRW,
+		"file link/rename @" + p2ProjRW + " @" + p2GitRW,
+	} {
+		if !p2GitDom[want] {
+			t.Fatalf("p2/git domain missing rule %q", want)
+		}
+	}
+}
+
+func TestAppDomainAllowsPrivateRuntimeDir(t *testing.T) {
+	s := NewSyncer(1000, "/home/u")
+	st := config.Store{Apps: map[string]config.Policy{"fluffychat": {}}}
+	ex, doms := s.Compile(st, Defaults{})
+	if !ex[`path_group NDI_APP_TMP /run/ndi-rt/\*`] {
+		t.Fatalf("expected /run/ndi-rt in NDI_APP_TMP")
+	}
+	dom := doms[AppDomain("fluffychat")]
+	if !dom[`network unix stream bind/listen/connect /run/ndi-rt/\*`] {
+		t.Fatalf("expected unix socket bind/connect rule for /run/ndi-rt/*")
 	}
 }

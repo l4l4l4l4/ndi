@@ -242,7 +242,7 @@ func TestRemapOpenURIFDBwrap(t *testing.T) {
 		if raw == pcbHostPath {
 			t.Skip("kernel exposed full host path across bwrap bind mount")
 		}
-		hostFD, ok := remapOpenURIFD(clientFD, []string{appHome, downloads}, "", "")
+		hostFD, ok := remapOpenURIFD(clientFD, []string{appHome, downloads}, nil, "", "")
 		if !ok {
 			t.Fatalf("remapOpenURIFD failed for raw=%q", raw)
 		}
@@ -260,7 +260,7 @@ func TestRemapOpenURIFDBwrap(t *testing.T) {
 		clientFD := openFDInBwrap(t, []string{"--ro-bind", singleHostPath, singleMountDst}, singleMountDst)
 		defer syscall.Close(clientFD)
 
-		hostFD, ok := remapOpenURIFD(clientFD, []string{appHome, singleHostPath}, "", "")
+		hostFD, ok := remapOpenURIFD(clientFD, []string{appHome, singleHostPath}, nil, "", "")
 		if !ok {
 			t.Fatalf("remapOpenURIFD failed for single-file bind mount")
 		}
@@ -298,7 +298,7 @@ func TestRemapOpenURIFDBwrap(t *testing.T) {
 		// 1. Inside bwrap bind-mount of docMountRoot.
 		bwrapFD := openFDInBwrap(t, []string{"--bind", docMountRoot, docMountRoot}, byAppFile)
 		defer syscall.Close(bwrapFD)
-		hostFD, ok := remapOpenURIFD(bwrapFD, []string{appHome, docMountRoot}, docMountRoot, "")
+		hostFD, ok := remapOpenURIFD(bwrapFD, []string{appHome, docMountRoot}, nil, docMountRoot, "")
 		if !ok {
 			t.Fatalf("remapOpenURIFD failed for bwrap doc/by-app file")
 		}
@@ -317,7 +317,7 @@ func TestRemapOpenURIFDBwrap(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer syscall.Close(ownFD)
-		hostFD2, ok := remapOpenURIFD(ownFD, []string{appHome, docMountRoot}, docMountRoot, "")
+		hostFD2, ok := remapOpenURIFD(ownFD, []string{appHome, docMountRoot}, nil, docMountRoot, "")
 		if !ok {
 			t.Fatalf("remapOpenURIFD failed for host doc/by-app file")
 		}
@@ -438,4 +438,105 @@ func TestRemapOpenURIFDBwrap(t *testing.T) {
 			t.Fatal("host bus did not receive OpenFile call")
 		}
 	})
+}
+
+func TestRemapOpenURIFDPrefixRewriteForHomeMirror(t *testing.T) {
+	tmp := t.TempDir()
+	hostDownloads := filepath.Join(tmp, "home", "Downloads")
+	subDir := filepath.Join(hostDownloads, "AyuGram Desktop")
+	mirrorStub := filepath.Join(tmp, "home", ".local/share/ndi/homes/ayugram/Downloads")
+	if err := os.MkdirAll(subDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(mirrorStub, 0755); err != nil {
+		t.Fatal(err)
+	}
+	pdf := filepath.Join(subDir, "doc.pdf")
+	if err := os.WriteFile(pdf, []byte("%PDF-1.7"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// Verify PathRewrite resolves sandbox mirror paths when the real file lives at rw.To.
+	f, err := os.Open(pdf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	rewrites := []PathRewrite{{From: mirrorStub, To: hostDownloads}}
+	// Using a bind-mount-relative simulation: raw path is /home/.../Downloads/AyuGram Desktop/doc.pdf,
+	// already matching on host; also verify tryWithReal fallback via rw.To succeeds.
+	var st syscall.Stat_t
+	if err := syscall.Fstat(int(f.Fd()), &st); err != nil {
+		t.Fatal(err)
+	}
+	if !sameInodePath(filepath.Join(rewrites[0].To, "AyuGram Desktop/doc.pdf"), st) {
+		t.Fatalf("expected rewritten host target to match inode")
+	}
+	// Simulate bwrap mount namespace if unshare is available, verifying full end-to-end rewrite.
+	if bwrap, err := exec.LookPath("bwrap"); err == nil {
+		sockPath := filepath.Join(tmp, "fd.sock")
+		ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sockPath, Net: "unix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		done := make(chan int, 1)
+		go func() {
+			c, err := ln.AcceptUnix()
+			if err != nil {
+				done <- -1
+				return
+			}
+			defer c.Close()
+			buf := make([]byte, 8)
+			oob := make([]byte, syscall.CmsgSpace(4))
+			_, oobn, _, _, err := c.ReadMsgUnix(buf, oob)
+			if err != nil {
+				done <- -1
+				return
+			}
+			scms, _ := syscall.ParseSocketControlMessage(oob[:oobn])
+			for _, scm := range scms {
+				if fds, err := syscall.ParseUnixRights(&scm); err == nil && len(fds) > 0 {
+					done <- fds[0]
+					return
+				}
+			}
+			done <- -1
+		}()
+		py, pyErr := exec.LookPath("python3")
+		if pyErr == nil {
+			targetInSandbox := filepath.Join(mirrorStub, "AyuGram Desktop", "doc.pdf")
+			script := `import os, socket, array, sys
+fd = os.open(sys.argv[2], os.O_RDONLY)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+s.sendmsg([b'x'], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [fd]))])
+s.close()
+os.close(fd)`
+			cmd := exec.Command(bwrap,
+				"--ro-bind", "/", "/",
+				"--bind", hostDownloads, mirrorStub,
+				"--", py, "-c", script, sockPath, targetInSandbox,
+			)
+			if out, err := cmd.CombinedOutput(); err == nil {
+				clientFD := <-done
+				if clientFD >= 0 {
+					defer syscall.Close(clientFD)
+					hostFD, ok := remapOpenURIFD(clientFD, nil, rewrites, "", "")
+					if !ok {
+						raw, _ := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", clientFD))
+						t.Fatalf("remapOpenURIFD failed for home-mirror bind (raw=%q)", raw)
+					}
+					defer syscall.Close(hostFD)
+					gotPath, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", hostFD))
+					if err != nil || gotPath != pdf {
+						t.Fatalf("remapped path = %q (err=%v), want %q", gotPath, err, pdf)
+					}
+				}
+			} else {
+				_ = ln.Close()
+				t.Logf("bwrap subtest skipped: %v (%s)", err, string(out))
+			}
+		}
+	}
 }

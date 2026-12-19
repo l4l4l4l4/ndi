@@ -269,7 +269,14 @@ func canonicalDocPortalPath(path, docMountRoot string) (string, bool) {
 // When the verified file lives under docMountRoot (".../doc/by-app/<appID>"),
 // it is opened via the canonical ".../doc/<docID>/..." path so host
 // xdg-desktop-portal resolves it to the underlying host file.
-func remapOpenURIFD(clientFD int, roots []string, docMountRoot, liveMountRoot string) (int, bool) {
+// PathRewrite maps a sandbox bind-mount target prefix (From) to its backing host
+// directory (To), e.g. ~/.local/share/ndi/homes/ayugram/Downloads -> ~/Downloads.
+type PathRewrite struct {
+	From string
+	To   string
+}
+
+func remapOpenURIFD(clientFD int, roots []string, rewrites []PathRewrite, docMountRoot, liveMountRoot string) (int, bool) {
 	var clientSt syscall.Stat_t
 	if err := syscall.Fstat(clientFD, &clientSt); err != nil {
 		return -1, false
@@ -309,7 +316,66 @@ func remapOpenURIFD(clientFD int, roots []string, docMountRoot, liveMountRoot st
 		return openCanonicalDoc(rawPath)
 	}
 
-	seen := make(map[string]struct{}, len(roots)+8)
+	openVerified := func(candidate string) (int, bool) {
+		if !sameInodePath(candidate, clientSt) {
+			return -1, false
+		}
+		if hostFD, ok := openCanonicalDoc(candidate); ok {
+			return hostFD, true
+		}
+		hostFD, err := syscall.Open(candidate, openFlags, 0)
+		if err != nil {
+			return -1, false
+		}
+		var hostSt syscall.Stat_t
+		if err := syscall.Fstat(hostFD, &hostSt); err != nil || hostSt.Dev != clientSt.Dev || hostSt.Ino != clientSt.Ino {
+			_ = syscall.Close(hostFD)
+			return -1, false
+		}
+		return hostFD, true
+	}
+
+	// Rewrite sandbox home-mirror mounts (e.g. appHome/Downloads/<rel> -> ~/Downloads/<rel>).
+	cleanRaw := filepath.Clean(rawPath)
+	for _, rw := range rewrites {
+		from := filepath.Clean(rw.From)
+		to := filepath.Clean(rw.To)
+		if !filepath.IsAbs(from) || from == "/" || !filepath.IsAbs(to) || to == "/" {
+			continue
+		}
+		var rel string
+		if cleanRaw == from {
+			rel = ""
+		} else if strings.HasPrefix(cleanRaw, from+"/") {
+			rel = strings.TrimPrefix(cleanRaw, from+"/")
+		} else {
+			continue
+		}
+		for _, dst := range []string{to} {
+			candidate := dst
+			if rel != "" {
+				candidate = filepath.Join(dst, rel)
+			}
+			if pathWithin(candidate, dst) {
+				if fd, ok := openVerified(candidate); ok {
+					return fd, true
+				}
+			}
+			if realTo, err := filepath.EvalSymlinks(dst); err == nil && realTo != dst {
+				cand2 := realTo
+				if rel != "" {
+					cand2 = filepath.Join(realTo, rel)
+				}
+				if pathWithin(cand2, realTo) {
+					if fd, ok := openVerified(cand2); ok {
+						return fd, true
+					}
+				}
+			}
+		}
+	}
+
+	seen := make(map[string]struct{}, len(roots)+len(rewrites)+8)
 	tryRoot := func(root string) (int, bool) {
 		root = filepath.Clean(root)
 		if !filepath.IsAbs(root) || root == "/" {
@@ -351,6 +417,11 @@ func remapOpenURIFD(clientFD int, roots []string, docMountRoot, liveMountRoot st
 
 	for _, root := range roots {
 		if fd, ok := tryWithReal(root); ok {
+			return fd, true
+		}
+	}
+	for _, rw := range rewrites {
+		if fd, ok := tryWithReal(rw.To); ok {
 			return fd, true
 		}
 	}

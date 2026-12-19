@@ -82,9 +82,26 @@ expand() {
   esac
 }
 
+ensure_wildcard_folder() {
+  local p=$1
+  case $p in
+    */|*/\*|*/\*\*|*/\*\*/\*) printf '%s' "$p" ;;
+    *) printf '%s/' "$p" ;;
+  esac
+}
+
 line=
 start_real=
-if [[ $mode == path || $mode == new ]]; then
+if [[ $mode == path && $initial =~ ^([^/[:space:]]+:)(/.*)$ ]]; then
+  vfs_inner=${BASH_REMATCH[2]}
+  if [[ -d $vfs_inner ]]; then
+    cd -- "$vfs_inner" 2>/dev/null || cd -- "$HOME" || exit 1
+  else
+    cd -- "$HOME" || exit 1
+  fi
+  line=$initial
+  [[ $line == */ ]] || line+=/
+elif [[ $mode == path || $mode == new ]]; then
   start=$initial
   [[ -d $start ]] || start=$HOME
   cd -- "$start" || exit 1
@@ -100,7 +117,7 @@ if [[ $mode == text ]]; then
 elif [[ $mode == new ]]; then
   hint='New project (Tab complete · ^W segment · Enter create · Esc cancel)'
 else
-  hint='Folder (Tab complete · ^W segment · Enter pick · Esc cancel)'
+  hint='Folder (Tab complete · ^W segment · wildcards * ** ok · Enter pick · Esc cancel)'
 fi
 
 trap 'exit 1' INT TERM HUP
@@ -132,11 +149,32 @@ while :; do
     err_msg='Enter a new or existing subfolder path'
   else
     cand=$(expand "${line:-.}")
-    if resolved=$(realpath -e -- "$cand" 2>/dev/null) && [[ -d $resolved && $resolved != / ]]; then
+    if [[ $cand =~ ^([^/[:space:]]+:)(/.*)$ ]]; then
+      vfs_prefix=${BASH_REMATCH[1]}
+      vfs_inner=${BASH_REMATCH[2]}
+      if [[ $cand == *'*'* || $cand == *'?'* ]]; then
+        printf '%s\n' "$(ensure_wildcard_folder "$cand")" >"$out"
+        exit 0
+      elif resolved=$(realpath -m -- "$vfs_inner" 2>/dev/null) && [[ -n $resolved ]]; then
+        printf '%s%s\n' "$vfs_prefix" "$resolved" >"$out"
+        exit 0
+      fi
+      err_msg='Invalid virtual filesystem path'
+    elif [[ $cand == /* && ( $cand == *'*'* || $cand == *'?'* ) ]]; then
+      stripped=${cand//\*/}
+      stripped=${stripped//\?/}
+      stripped=${stripped//\//}
+      if [[ -n $stripped ]]; then
+        printf '%s\n' "$(ensure_wildcard_folder "$cand")" >"$out"
+        exit 0
+      fi
+      err_msg='Wildcard folder too broad'
+    elif resolved=$(realpath -e -- "$cand" 2>/dev/null) && [[ -d $resolved && $resolved != / ]]; then
       printf '%s\n' "$resolved" >"$out"
       exit 0
+    else
+      err_msg='Directory does not exist'
     fi
-    err_msg='Directory does not exist'
   fi
   printf '\a'
 done

@@ -230,15 +230,17 @@ func ResolveLiveMounts(pol config.Policy, home, appHome, runUser string) map[str
 }
 
 type mountEntry struct {
-	MountPoint string
-	FSType     string
-	RW         bool
+	MountPoint  string
+	FSType      string
+	RW          bool
+	SharedGroup string
 }
 
 type mountOps interface {
 	readMountInfo() ([]mountEntry, error)
 	mountSharedTmpfs(target string) error
 	mountBind(src, dst string, rw bool) error
+	isolatePropagation(target string) error
 	unmount(target string) error
 	sameDev(a, b string) bool
 }
@@ -282,12 +284,20 @@ func (m *Manager) Sync(st config.Store, appDefaults config.Policy) error {
 		return fmt.Errorf("read mountinfo: %w", err)
 	}
 
+	basePrefix := filepath.Clean(m.baseDir) + "/"
+	hostShared := make(map[string]bool)
+	for _, e := range entries {
+		if e.SharedGroup != "" && !strings.HasPrefix(e.MountPoint, basePrefix) && e.MountPoint != filepath.Clean(m.baseDir) {
+			hostShared[e.SharedGroup] = true
+		}
+	}
+
 	runUser := fmt.Sprintf("/run/user/%d", m.uid)
 	var errs []string
 
 	for _, app := range config.SortedKeys(st.Apps) {
 		pol := config.Merge(appDefaults, st.Apps[app])
-		if err := m.syncApp(app, pol, runUser, entries); err != nil {
+		if err := m.syncApp(app, pol, runUser, entries, hostShared); err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", app, err))
 		}
 	}
@@ -314,7 +324,7 @@ func (m *Manager) Sync(st config.Store, appDefaults config.Policy) error {
 	return nil
 }
 
-func (m *Manager) syncApp(app string, pol config.Policy, runUser string, allMounts []mountEntry) error {
+func (m *Manager) syncApp(app string, pol config.Policy, runUser string, allMounts []mountEntry, hostShared map[string]bool) error {
 	root := AppRoot(m.baseDir, app)
 	if err := os.MkdirAll(root, 0755); err != nil {
 		return err
@@ -329,6 +339,12 @@ func (m *Manager) syncApp(app string, pol config.Policy, runUser string, allMoun
 			continue
 		}
 		if strings.HasPrefix(e.MountPoint, prefix) {
+			// Detach any pre-existing bind mounts still sharing a host peer group
+			// (e.g. shared:1) before mounting/unmounting so operations never
+			// propagate back to the host root or sibling apps.
+			if e.SharedGroup != "" && hostShared[e.SharedGroup] {
+				_ = m.ops.isolatePropagation(e.MountPoint)
+			}
 			rel := "/" + strings.TrimPrefix(e.MountPoint, prefix)
 			current[rel] = e.RW
 		}
@@ -619,10 +635,18 @@ func parseMountInfo(data []byte) []mountEntry {
 				break
 			}
 		}
+		sharedGrp := ""
+		for _, opt := range fields[6:sep] {
+			if grp, ok := strings.CutPrefix(opt, "shared:"); ok {
+				sharedGrp = grp
+				break
+			}
+		}
 		out = append(out, mountEntry{
-			MountPoint: mp,
-			FSType:     fields[sep+1],
-			RW:         rw,
+			MountPoint:  mp,
+			FSType:      fields[sep+1],
+			RW:          rw,
+			SharedGroup: sharedGrp,
 		})
 	}
 	return out
@@ -699,8 +723,13 @@ func (linuxOps) mountBind(src, dst string, rw bool) error {
 	fd := int(r1)
 	defer syscall.Close(fd)
 
+	// First detach the cloned tree from the host's mount peer group (e.g. shared:1)
+	// while applying nosuid/nodev/(ro), then place it in its own fresh MS_SHARED
+	// peer group so nested mounts propagate into this app's bwrap sandboxes without
+	// ever propagating back to the host filesystem or sibling apps.
 	attr := mountAttr{
-		AttrSet: mountAttrNosuid | mountAttrNodev,
+		AttrSet:     mountAttrNosuid | mountAttrNodev,
+		Propagation: syscall.MS_PRIVATE,
 	}
 	if !rw {
 		attr.AttrSet |= mountAttrRdonly
@@ -718,6 +747,22 @@ func (linuxOps) mountBind(src, dst string, rw bool) error {
 		return fmt.Errorf("mount_setattr %s: %w", src, errno)
 	}
 
+	shareAttr := mountAttr{
+		Propagation: syscall.MS_SHARED,
+	}
+	_, _, errno = syscall.Syscall6(
+		sysMountSetattr,
+		uintptr(fd),
+		uintptr(unsafe.Pointer(emptyPtr)),
+		uintptr(atEmptyPath|atRecursive),
+		uintptr(unsafe.Pointer(&shareAttr)),
+		uintptr(unsafe.Sizeof(shareAttr)),
+		0,
+	)
+	if errno != 0 {
+		return fmt.Errorf("mount_setattr share %s: %w", src, errno)
+	}
+
 	_, _, errno = syscall.Syscall6(
 		sysMoveMount,
 		uintptr(fd),
@@ -731,6 +776,13 @@ func (linuxOps) mountBind(src, dst string, rw bool) error {
 		return fmt.Errorf("move_mount %s -> %s: %w", src, dst, errno)
 	}
 	return nil
+}
+
+func (linuxOps) isolatePropagation(target string) error {
+	if err := syscall.Mount("", target, "", syscall.MS_PRIVATE, ""); err != nil {
+		return err
+	}
+	return syscall.Mount("", target, "", syscall.MS_SHARED, "")
 }
 
 func (linuxOps) unmount(target string) error {
