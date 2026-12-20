@@ -1586,6 +1586,10 @@ doneFlags:
 	env = setEnv(env, "NDI_SCOPE", "project:"+name)
 	env = setEnv(env, "BROWSER", portalBrowser)
 	env = setEnv(env, "NDI_PROJECT", name)
+	env = setEnv(env, "NDI_PROJECT_ROOT", root)
+	if pol.Agent != "" {
+		env = setEnv(env, "NDI_AGENT", pol.Agent)
+	}
 	env = setEnv(env, "TMUX_TMPDIR", projTmp)
 	env = setEnv(env, "TMPDIR", projSubTmp)
 	env = setEnv(env, "TMPPREFIX", filepath.Join(projSubTmp, "zsh"))
@@ -1676,9 +1680,13 @@ doneFlags:
 		}
 	}
 	if cfg.suspendTimeout > 0 {
-		if err := ensureProjectScope(cfg, name, root, dom, projTmp, npDir, env, texecBin, tmuxBin, nsPID); err != nil {
+		created, err := ensureProjectScope(cfg, name, root, dom, projTmp, npDir, env, texecBin, tmuxBin, nsPID)
+		if err != nil {
 			notifyError(fmt.Sprintf("ndi: project %s: %v", name, err))
 			return 1
+		}
+		if created {
+			ensureProjectMainAgentOnCreate(cfg, name, root, pol, tmuxBin, tmuxSock)
 		}
 	}
 	tmuxArgs := []string{texecBin, tomoyo.SelfDomainPath, dom, "--", tmuxBin, "new-session", "-A", "-s", name, "-c", root}
@@ -1764,9 +1772,9 @@ func thawProjectScope(name, projTmp string) {
 	_ = exec.Command(sc, "--user", "thaw", scope).Run()
 }
 
-func ensureProjectScope(cfg envCfg, name, root, dom, projTmp, npDir string, projEnv []string, texecBin, tmuxBin string, nsPID int) error {
+func ensureProjectScope(cfg envCfg, name, root, dom, projTmp, npDir string, projEnv []string, texecBin, tmuxBin string, nsPID int) (bool, error) {
 	if os.Getenv("NDI_SCOPE") != "" {
-		return nil
+		return false, nil
 	}
 	sock := filepath.Join(projTmp, fmt.Sprintf("tmux-%d", cfg.uid), "default")
 	if _, err := os.Stat(sock); err == nil {
@@ -1774,16 +1782,16 @@ func ensureProjectScope(cfg envCfg, name, root, dom, projTmp, npDir string, proj
 		alive := exec.CommandContext(ctx, tmuxBin, "-S", sock, "list-sessions").Run() == nil
 		cancel()
 		if alive {
-			return nil
+			return false, nil
 		}
 	}
 	srun, err := exec.LookPath("systemd-run")
 	if err != nil {
-		return nil
+		return false, nil
 	}
 	envBin, err := exec.LookPath("env")
 	if err != nil {
-		return nil
+		return false, nil
 	}
 	innerCmd := []string{
 		texecBin, tomoyo.SelfDomainPath, dom, "--",
@@ -1792,7 +1800,7 @@ func ensureProjectScope(cfg envCfg, name, root, dom, projTmp, npDir string, proj
 	if nsPID > 0 {
 		wrapped, werr := wrapWithNetns(npDir, nsPID, innerCmd)
 		if werr != nil {
-			return werr
+			return false, werr
 		}
 		innerCmd = wrapped
 	}
@@ -1816,8 +1824,9 @@ func ensureProjectScope(cfg envCfg, name, root, dom, projTmp, npDir string, proj
 	cmd.Stderr = &stderrBuf
 	if err := cmd.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "ndi: warning: failed to start %s: %v (%s)\n", projectScopeUnit(name), err, strings.TrimSpace(stderrBuf.String()))
+		return false, nil
 	}
-	return nil
+	return true, nil
 }
 
 func scheduleProjectFreeze(cfg envCfg, name, projTmp, tmuxBin string) {
@@ -2930,6 +2939,8 @@ Usage:
   ndi app <name> [-- cmd ...]       Run a GUI app in bubblewrap + TOMOYO
   ndi project <name> [-- cmd ...]   Open a project terminal (or run cmd) under TOMOYO
   ndi proxy [status|set|add|clear]  Manage rotating network proxies for a project
+  ndi agent [run|spawn|tmux|status|use|pin|reset]
+                                    Manage a project's persistent main agent session
   ndi open <file|URL>              Open a file or URL through the desktop portal
   ndi pick                          Pick or create a project (bind to Win+Enter)
   ndi edit [policy-rel-path]        Edit or grant permissions in ~/.config/ndi (bind to Win+G)
@@ -2955,6 +2966,8 @@ func main() {
 		os.Exit(cmdProject(cfg, os.Args[2:]))
 	case "proxy":
 		os.Exit(cmdProxy(cfg, os.Args[2:]))
+	case "agent":
+		os.Exit(cmdAgent(cfg, os.Args[2:]))
 	case "netproxy-daemon":
 		os.Exit(cmdNetproxyDaemon(cfg, os.Args[2:]))
 	case "netns-init":

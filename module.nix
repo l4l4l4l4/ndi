@@ -103,6 +103,7 @@ let
       ++ lib.optional (p.internet or false) "internet"
       ++ lib.optional (p.localhost or false) "localhost"
       ++ lib.optional (p.hostLocalhost or false) "host-localhost"
+      ++ lib.optional ((p.agent or null) != null && p.agent != "") "agent ${p.agent}"
       ++ map (x: "ro ${x}") (p.ro or [ ])
       ++ map (x: "rw ${x}") (p.rw or [ ])
       ++ map (x: "deny ${x}") (p.deny or [ ])
@@ -534,6 +535,11 @@ in
         hostLocalhost = mkOption { type = types.bool; default = false; };
         proxies = mkOption { type = types.listOf types.str; default = [ ]; };
         proxyLists = mkOption { type = types.listOf types.str; default = [ ]; };
+        agent = mkOption {
+          type = types.nullOr types.str;
+          default = null;
+          description = "Default main agent driver for CLI projects (e.g. agy-freehand, freehand).";
+        };
         extraConfig = mkOption { type = types.lines; default = ""; };
       };
 

@@ -18,6 +18,7 @@ var validName = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 // Policy represents one plain-text policy file (an app, a project's _project, or a project program).
 type Policy struct {
 	Root          string   // project root directory (projects only)
+	Agent         string   // default main agent driver for project (e.g. freehand, agy-freehand)
 	RO            []string // read-only paths or glob patterns
 	RW            []string // read-write paths or glob patterns
 	Deny          []string // silently denied paths/sockets or glob patterns (no prompt)
@@ -163,6 +164,10 @@ func ParseFile(path, home string) (Policy, error) {
 			if len(fields) >= 2 {
 				p.Root = filepath.Clean(ExpandHome(strings.Join(fields[1:], " "), home))
 			}
+		case "agent":
+			if len(fields) >= 2 && ValidName(fields[1]) {
+				p.Agent = fields[1]
+			}
 		case "ro":
 			if len(fields) >= 2 {
 				p.RO = appendUnique(p.RO, cleanPattern(ExpandHome(strings.Join(fields[1:], " "), home)))
@@ -255,6 +260,7 @@ func appendUnique(dst []string, v string) []string {
 func Merge(base, extra Policy) Policy {
 	out := Policy{
 		Root:         base.Root,
+		Agent:        base.Agent,
 		Internet:      base.Internet || extra.Internet,
 		DenyInternet:  base.DenyInternet || extra.DenyInternet,
 		Localhost:     base.Localhost || extra.Localhost,
@@ -266,6 +272,9 @@ func Merge(base, extra Policy) Policy {
 	}
 	if extra.Root != "" {
 		out.Root = extra.Root
+	}
+	if extra.Agent != "" {
+		out.Agent = extra.Agent
 	}
 	mergeSlice := func(a, b []string) []string {
 		var dst []string

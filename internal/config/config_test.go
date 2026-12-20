@@ -207,3 +207,34 @@ func TestDenyGPUDirective(t *testing.T) {
 		t.Fatalf("expected merged GPU=true DenyGPU=true, got %+v", merged)
 	}
 }
+
+func TestAgentPolicyParseAndMerge(t *testing.T) {
+	dir := t.TempDir()
+	baseFile := filepath.Join(dir, "base")
+	extraFile := filepath.Join(dir, "extra")
+	if err := os.WriteFile(baseFile, []byte("agent agy-freehand\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(extraFile, []byte("agent freehand\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	basePol, err := ParseFile(baseFile, "/home/alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if basePol.Agent != "agy-freehand" {
+		t.Fatalf("basePol.Agent = %q, want agy-freehand", basePol.Agent)
+	}
+	extraPol, err := ParseFile(extraFile, "/home/alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged := Merge(basePol, extraPol)
+	if merged.Agent != "freehand" {
+		t.Fatalf("merged.Agent = %q, want freehand", merged.Agent)
+	}
+	kept := Merge(basePol, Policy{})
+	if kept.Agent != "agy-freehand" {
+		t.Fatalf("kept.Agent = %q, want agy-freehand", kept.Agent)
+	}
+}
