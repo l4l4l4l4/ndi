@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -621,6 +622,13 @@ func runMainAgent(cfg envCfg, project, root string, pol config.Policy, agentOver
 	if root != "" {
 		cmd.Dir = root
 	}
+	rtDir := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR"))
+	if rtDir == "" {
+		rtDir = projectRuntimeDir(project)
+	}
+	childEnv := setEnv(os.Environ(), "AGY_MAIN_SOCK", filepath.Join(rtDir, "agy-main.sock"))
+	childEnv = setEnv(childEnv, "AGY_STATUS_FILE", filepath.Join(rtDir, "agy-status.json"))
+	cmd.Env = childEnv
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -716,6 +724,27 @@ func runMainAgent(cfg envCfg, project, root string, pol config.Policy, agentOver
 		return 1
 	}
 	return 0
+}
+
+func runMainAgentKeepalive(cfg envCfg, project, root string, pol config.Policy, agentOverride string, extraArgs []string) int {
+	stateDir := projectStateDir(cfg, project)
+	reader := bufio.NewReader(os.Stdin)
+	for {
+		code := runMainAgent(cfg, project, root, pol, agentOverride, extraArgs)
+		fmt.Fprintf(os.Stderr, "\n[ndi agent] exited (code %d) — Enter: resume, n: new session\n", code)
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return code
+		}
+		choice := strings.ToLower(strings.TrimSpace(line))
+		if choice == "n" || choice == "new" {
+			st, _ := loadAgentState(stateDir)
+			if drv, derr := resolveAgentDriver(pol, st, agentOverride); derr == nil {
+				delete(st.Sessions, drv.Name())
+				_ = saveAgentState(stateDir, st)
+			}
+		}
+	}
 }
 
 func runSideAgent(cfg envCfg, project, root string, pol config.Policy, agentOverride string, extraArgs []string) int {
@@ -848,7 +877,7 @@ func ndiSelfCommand() string {
 }
 
 func buildAgentRunCmd(project, agentOverride string, extraArgs []string) []string {
-	cmd := []string{ndiSelfCommand(), "agent", "run"}
+	cmd := []string{ndiSelfCommand(), "agent", "run", "--keepalive"}
 	if project != "" {
 		cmd = append(cmd, "--project", project)
 	}
@@ -1065,28 +1094,27 @@ func ensureMainAgentTmux(cfg envCfg, project, root string, pol config.Policy, tm
 		defer cancel2()
 		_ = exec.CommandContext(ctx2, tmuxBin, "-S", sock, "set-window-option", "-t", winID, "automatic-rename", "off").Run()
 		_ = exec.CommandContext(ctx2, tmuxBin, "-S", sock, "set-option", "-p", "-t", paneID, agentTmuxPaneOption, "1").Run()
-		_ = exec.CommandContext(ctx2, tmuxBin, "-S", sock, "set-option", "-p", "-t", paneID, "remain-on-exit", "failed").Run()
+		_ = exec.CommandContext(ctx2, tmuxBin, "-S", sock, "set-option", "-p", "-t", paneID, "remain-on-exit", "on").Run()
 	}
 	return nil
 }
 
-// ensureProjectMainAgentOnCreate is called by `ndi project` right after a fresh
-// tmux session is created; if the project already has a pinned main agent
-// session, it spawns a detached `agent` window inside that tmux server.
-func ensureProjectMainAgentOnCreate(cfg envCfg, project, root string, pol config.Policy, tmuxBin, tmuxSock string) {
+// ensureProjectMainAgent ensures the project's permanent detached `agent` window
+// exists inside its tmux session whenever an agent driver is configured.
+func ensureProjectMainAgent(cfg envCfg, project, root string, pol config.Policy, tmuxBin, tmuxSock string) {
 	stateDir := projectStateDir(cfg, project)
-	st, err := loadAgentState(stateDir)
-	if err != nil || len(st.Sessions) == 0 {
+	st, _ := loadAgentState(stateDir)
+	if _, err := resolveAgentDriver(pol, st, ""); err != nil {
 		return
 	}
-	_ = ensureMainAgentTmux(cfg, project, root, pol, tmuxBin, tmuxSock, agentTmuxEnsureIfExists, "", defaultAgentWinName, nil)
+	_ = ensureMainAgentTmux(cfg, project, root, pol, tmuxBin, tmuxSock, agentTmuxEnsure, "", defaultAgentWinName, nil)
 }
 
 // --- CLI entrypoint ---
 
 func agentUsage() {
 	fmt.Printf(`usage:
-  ndi agent [run] [--project <name>] [--agent <name>] [--new] [-- <agent-args...>]
+  ndi agent [run] [--project <name>] [--agent <name>] [--new] [--keepalive] [-- <agent-args...>]
   ndi agent spawn [--project <name>] [--agent <name>] [-- <agent-args...>]
   ndi agent tmux [--toggle | --focus | --menu | --restart | --ensure | --ensure-if-exists] [--project <name>] [--agent <name>] [--window <name>] [-- <agent-args...>]
   ndi agent status [--project <name>]
@@ -1103,6 +1131,7 @@ func cmdAgent(cfg envCfg, args []string) int {
 	agentOverride := ""
 	winName := defaultAgentWinName
 	spawnNew := false
+	keepalive := false
 	mode := agentTmuxFocus
 	modeSet := false
 
@@ -1140,6 +1169,8 @@ func cmdAgent(cfg envCfg, args []string) int {
 			winName = args[i]
 		case "--new":
 			spawnNew = true
+		case "--keepalive":
+			keepalive = true
 		case "--focus":
 			mode = agentTmuxFocus
 			modeSet = true
@@ -1193,6 +1224,9 @@ func cmdAgent(cfg envCfg, args []string) int {
 	case "run":
 		if spawnNew {
 			return runSideAgent(cfg, project, root, pol, agentOverride, extraArgs)
+		}
+		if keepalive {
+			return runMainAgentKeepalive(cfg, project, root, pol, agentOverride, extraArgs)
 		}
 		return runMainAgent(cfg, project, root, pol, agentOverride, extraArgs)
 

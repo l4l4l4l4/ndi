@@ -1438,6 +1438,7 @@ func ensureProjectConfig(cfg envCfg, name, rootOverride string) (string, string,
 
 func cmdProject(cfg envCfg, args []string) int {
 	gui := false
+	ensureOnly := false
 	cliHostLocalhost := false
 	var cliProxies []string
 	var cliProxyLists []string
@@ -1445,6 +1446,9 @@ func cmdProject(cfg envCfg, args []string) int {
 		switch args[0] {
 		case "--gui":
 			gui = true
+			args = args[1:]
+		case "--ensure":
+			ensureOnly = true
 			args = args[1:]
 		case "--host-localhost":
 			cliHostLocalhost = true
@@ -1590,6 +1594,7 @@ doneFlags:
 	if pol.Agent != "" {
 		env = setEnv(env, "NDI_AGENT", pol.Agent)
 	}
+	env = setEnv(env, "NDI_AGENT_BROKER", filepath.Join(hostRT, "ndi-agent-broker.sock"))
 	env = setEnv(env, "TMUX_TMPDIR", projTmp)
 	env = setEnv(env, "TMPDIR", projSubTmp)
 	env = setEnv(env, "TMPPREFIX", filepath.Join(projSubTmp, "zsh"))
@@ -1610,6 +1615,9 @@ doneFlags:
 		if unixSocketAlive(outSock) {
 			env = setEnv(env, "DBUS_SESSION_BUS_ADDRESS", "unix:path="+outSock)
 			env = setEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL", "1")
+		} else if ensureOnly {
+			env = unsetEnv(env, "DBUS_SESSION_BUS_ADDRESS")
+			env = unsetEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL")
 		} else if psrv, err := startDBusProxy(hostBus, outSock, cfg, "project", name, nil, pol, dbusproxy.FileChooserConfig{
 			Kind:        "project",
 			Name:        name,
@@ -1679,15 +1687,33 @@ doneFlags:
 			return 1
 		}
 	}
-	if cfg.suspendTimeout > 0 {
-		created, err := ensureProjectScope(cfg, name, root, dom, projTmp, npDir, env, texecBin, tmuxBin, nsPID)
+	if cfg.suspendTimeout > 0 || ensureOnly {
+		_, err := ensureProjectScope(cfg, name, root, dom, projTmp, npDir, env, texecBin, tmuxBin, nsPID)
 		if err != nil {
 			notifyError(fmt.Sprintf("ndi: project %s: %v", name, err))
 			return 1
 		}
-		if created {
-			ensureProjectMainAgentOnCreate(cfg, name, root, pol, tmuxBin, tmuxSock)
+		ensureProjectMainAgent(cfg, name, root, pol, tmuxBin, tmuxSock)
+	} else {
+		if !unixSocketAlive(tmuxSock) {
+			detachArgs := []string{texecBin, tomoyo.SelfDomainPath, dom, "--", tmuxBin, "new-session", "-d", "-s", name, "-c", root}
+			if nsPID > 0 {
+				var werr error
+				detachArgs, werr = wrapWithNetns(npDir, nsPID, detachArgs)
+				if werr != nil {
+					notifyError(fmt.Sprintf("ndi: project %s: %v", name, werr))
+					return 1
+				}
+			}
+			dcmd := exec.Command(detachArgs[0], detachArgs[1:]...)
+			dcmd.Dir = root
+			dcmd.Env = env
+			_ = dcmd.Run()
 		}
+		ensureProjectMainAgent(cfg, name, root, pol, tmuxBin, tmuxSock)
+	}
+	if ensureOnly {
+		return 0
 	}
 	tmuxArgs := []string{texecBin, tomoyo.SelfDomainPath, dom, "--", tmuxBin, "new-session", "-A", "-s", name, "-c", root}
 	if nsPID > 0 {
@@ -2133,11 +2159,19 @@ func cmdPick(cfg envCfg) int {
 		return 1
 	}
 	items := discoverProjects(cfg)
-	var lines []string
-	lines = append(lines, "+ New project")
+	statuses := make(map[string]agentLiveStatus, len(items))
 	for _, it := range items {
-		lines = append(lines, fmt.Sprintf("%s  (%s)", it.name, config.ContractHome(it.root, cfg.home)))
+		statuses[it.name] = readProjectAgentStatus(it.name)
 	}
+	sortProjectsForPick(items, statuses)
+
+	labels := make([]string, len(items))
+	lines := make([]string, 0, len(items)+1)
+	for i, it := range items {
+		labels[i] = formatPickProjectLine(it, statuses[it.name], cfg.home)
+		lines = append(lines, labels[i])
+	}
+	lines = append(lines, "+ New project")
 
 	sel, err := runFuzzel(context.Background(), "pick",
 		[]string{"--dmenu", "--prompt", "project> "},
@@ -2169,12 +2203,19 @@ func cmdPick(cfg envCfg) int {
 	}
 
 	// Match existing entry or treat custom typed text as a new project name!
-	for _, it := range items {
-		label := fmt.Sprintf("%s  (%s)", it.name, config.ContractHome(it.root, cfg.home))
-		if sel == label || sel == it.name {
+	for i, it := range items {
+		if sel == labels[i] || sel == it.name {
 			if _, _, err := ensureProjectConfig(cfg, it.name, it.root); err != nil {
 				notifyError(fmt.Sprintf("ndi: project %s: %v", it.name, err))
 				return 1
+			}
+			st := statuses[it.name]
+			if st.Alive && (st.EffectiveState == "done" || st.EffectiveState == "error") {
+				ackProjectAgentStatus(it.name)
+				if tmuxBin, lerr := exec.LookPath("tmux"); lerr == nil {
+					pol := loadProjectPolicyBestEffort(cfg, it.name)
+					_ = ensureMainAgentTmux(cfg, it.name, it.root, pol, tmuxBin, projectTmuxSocket(cfg, it.name), agentTmuxFocus, "", defaultAgentWinName, nil)
+				}
 			}
 			return cmdProject(cfg, []string{"--gui", it.name})
 		}
@@ -2526,6 +2567,11 @@ func formatPromptHeader(ev promptEvent, home string) string {
 		if len(ev.Args) >= 2 && ev.Args[1] != "" {
 			what += " (" + ev.Args[1] + ")"
 		}
+	} else if ev.Type == "agent" && len(ev.Args) >= 1 {
+		what = fmt.Sprintf("agent %s -> %s", ev.Operation, ev.Args[0])
+		if len(ev.Args) >= 2 && ev.Args[1] != "" {
+			what += "\n\"" + ev.Args[1] + "\""
+		}
 	} else if ev.Type == "file" {
 		paths := tomoyo.FilePathArgs(ev.Operation, ev.Args)
 		if len(paths) >= 2 {
@@ -2628,24 +2674,33 @@ func handlePrompt(cfg envCfg, client *http.Client, ev promptEvent) (waylandUnava
 	}
 
 	var choices []string
-	choices = append(choices, "Deny")
-	if hasProg {
-		choices = append(choices, fmt.Sprintf("Allow (%s/%s)", ev.Name, ev.Program))
-		choices = append(choices, fmt.Sprintf("Allow (%s in all projects)", ev.Program))
-		choices = append(choices, fmt.Sprintf("Allow (project: %s)", ev.Name))
-	} else if ev.Kind == "project" {
-		choices = append(choices, fmt.Sprintf("Allow (project: %s)", ev.Name))
+	if ev.Type == "agent" && len(ev.Args) >= 1 {
+		choices = []string{
+			"Deny",
+			"Allow once",
+			fmt.Sprintf("Allow always (%s -> %s)", ev.Name, ev.Args[0]),
+			"Deny always",
+		}
 	} else {
-		choices = append(choices, fmt.Sprintf("Allow (%s)", ev.Name))
-	}
-	if ev.Type == "file" && !tomoyo.IsGPURequest(ev.Type, ev.Operation, ev.Args) {
-		choices = append(choices, "Folder…")
-	}
-	choices = append(choices, "Pattern…")
-	if hasProg {
-		choices = append(choices, "Deny always…")
-	} else {
-		choices = append(choices, "Deny always")
+		choices = append(choices, "Deny")
+		if hasProg {
+			choices = append(choices, fmt.Sprintf("Allow (%s/%s)", ev.Name, ev.Program))
+			choices = append(choices, fmt.Sprintf("Allow (%s in all projects)", ev.Program))
+			choices = append(choices, fmt.Sprintf("Allow (project: %s)", ev.Name))
+		} else if ev.Kind == "project" {
+			choices = append(choices, fmt.Sprintf("Allow (project: %s)", ev.Name))
+		} else {
+			choices = append(choices, fmt.Sprintf("Allow (%s)", ev.Name))
+		}
+		if ev.Type == "file" && !tomoyo.IsGPURequest(ev.Type, ev.Operation, ev.Args) {
+			choices = append(choices, "Folder…")
+		}
+		choices = append(choices, "Pattern…")
+		if hasProg {
+			choices = append(choices, "Deny always…")
+		} else {
+			choices = append(choices, "Deny always")
+		}
 	}
 
 	ctx, cancel := context.WithDeadline(context.Background(), ev.Expires)
@@ -2672,6 +2727,10 @@ func handlePrompt(cfg envCfg, client *http.Client, ev promptEvent) (waylandUnava
 
 	picked := choices[idx]
 	switch {
+	case picked == "Allow once":
+		send("allow-once", "", "", "")
+	case strings.HasPrefix(picked, "Allow always ("):
+		send("allow", "project", "", "")
 	case strings.HasSuffix(picked, " in all projects)"):
 		send("allow", "global", "", "")
 	case strings.HasPrefix(picked, "Allow (project: "):
@@ -2819,6 +2878,19 @@ func cmdPrompt(cfg envCfg) int {
 		}
 	}
 
+	if os.Getenv("NDI_AGENT_BROKER") != "0" {
+		rt := os.Getenv("XDG_RUNTIME_DIR")
+		if rt == "" {
+			rt = fmt.Sprintf("/run/user/%d", cfg.uid)
+		}
+		brokerSock := filepath.Join(rt, "ndi-agent-broker.sock")
+		if bsrv, err := startAgentBroker(cfg, brokerSock); err != nil {
+			fmt.Fprintf(os.Stderr, "ndi prompt: agent broker warning: %v\n", err)
+		} else {
+			defer bsrv.Close()
+		}
+	}
+
 	pollClient := &http.Client{
 		Timeout:   15 * time.Second,
 		Transport: ctlTransport(cfg.socket, true),
@@ -2939,6 +3011,8 @@ Usage:
   ndi app <name> [-- cmd ...]       Run a GUI app in bubblewrap + TOMOYO
   ndi project <name> [-- cmd ...]   Open a project terminal (or run cmd) under TOMOYO
   ndi proxy [status|set|add|clear]  Manage rotating network proxies for a project
+  ndi ask <project> "<question>"    Ask another project's live main agent session
+  ndi send <project> "<message>"    Send a message to another project's live main agent session
   ndi agent [run|spawn|tmux|status|use|pin|reset]
                                     Manage a project's persistent main agent session
   ndi open <file|URL>              Open a file or URL through the desktop portal
@@ -2968,6 +3042,10 @@ func main() {
 		os.Exit(cmdProxy(cfg, os.Args[2:]))
 	case "agent":
 		os.Exit(cmdAgent(cfg, os.Args[2:]))
+	case "ask":
+		os.Exit(cmdBrokerMessage(cfg, "ask", os.Args[2:]))
+	case "send":
+		os.Exit(cmdBrokerMessage(cfg, "send", os.Args[2:]))
 	case "netproxy-daemon":
 		os.Exit(cmdNetproxyDaemon(cfg, os.Args[2:]))
 	case "netns-init":

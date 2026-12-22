@@ -328,7 +328,7 @@ exit 0
 	}
 	log2, _ := os.ReadFile(tmuxLog)
 	s2 := string(log2)
-	if !strings.Contains(s2, "new-window") || !strings.Contains(s2, " -t =demo: ") || !strings.Contains(s2, " -d ") || !strings.Contains(s2, "@ndi_main_agent 1") || !strings.Contains(s2, "remain-on-exit failed") {
+	if !strings.Contains(s2, "new-window") || !strings.Contains(s2, " -t =demo: ") || !strings.Contains(s2, " -d ") || !strings.Contains(s2, "@ndi_main_agent 1") || !strings.Contains(s2, "remain-on-exit on") {
 		t.Fatalf("unexpected tmux commands for ensure-if-exists:\n%s", s2)
 	}
 

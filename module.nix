@@ -704,6 +704,11 @@ in
         Environment = [
           "NDI_CONFIG_DIR=${configDir}"
           "NDI_PROJECTS_DIR=${projectsDir}"
+          "NDI_PROJECT_DEFAULTS=/etc/ndi/defaults/project"
+          "NDI_APP_DEFAULTS=/etc/ndi/defaults/app"
+          "NDI_SUSPEND_TIMEOUT=${toString cfg.projectSuspendTimeout}"
+          "NDI_TUN2SOCKS_BIN=${pkgs.tun2socks}/bin/tun2socks"
+          "NDI_IP_BIN=${pkgs.iproute2}/bin/ip"
           "NDI_GPG_PROXY=${if cfg.gpgProxy.enable then "1" else "0"}"
           "PATH=${lib.makeBinPath [ ndiPackage pkgs.fuzzel pkgs.foot pkgs.bash pkgs.coreutils pkgs.libnotify ]}:/etc/profiles/per-user/${user.name}/bin:/run/current-system/sw/bin"
         ];

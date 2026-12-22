@@ -142,8 +142,9 @@ type liveRule struct {
 	rw       bool
 	dbusOp   string
 	dbusName string
-	gpgOp    string
-	gpgKey   string
+	gpgOp       string
+	gpgKey      string
+	agentTarget string
 }
 
 type QueryRequest struct {
@@ -344,6 +345,9 @@ func (d *daemon) storeAllows(kind, name, prog string, q tomoyo.Request) bool {
 	if q.Type == "gpg" && len(q.Args) > 0 {
 		return config.PolicyAllowsGPG(pol, q.Operation, q.Args[0])
 	}
+	if q.Type == "agent" && len(q.Args) > 0 {
+		return config.PolicyAllowsAgentTalk(pol, q.Args[0])
+	}
 	return false
 }
 
@@ -362,6 +366,9 @@ func (d *daemon) storeDenies(kind, name, prog string, q tomoyo.Request) bool {
 	}
 	if q.Type == "gpg" && len(q.Args) > 0 {
 		return config.PolicyDeniesGPG(pol, q.Operation, q.Args[0])
+	}
+	if q.Type == "agent" && len(q.Args) > 0 {
+		return config.PolicyDeniesAgentTalk(pol, q.Args[0])
 	}
 	if q.Type == "network" && len(q.Args) > 0 {
 		if q.Args[0] == "inet" {
@@ -737,7 +744,7 @@ func (d *daemon) decideInteractive(ctx context.Context, kind, name, prog, qType,
 	d.mu.Lock()
 	var pq *pendingQuery
 	for _, existing := range d.pending {
-		if existing.done != nil &&
+		if qType != "agent" && existing.done != nil &&
 			now.Before(existing.event.Expires) &&
 			existing.event.Kind == kind &&
 			existing.event.Name == name &&
@@ -859,6 +866,10 @@ func (d *daemon) applyDecision(dec Decision) error {
 			d.mu.Unlock()
 		}
 		pq.finish(false)
+		return nil
+	}
+	if dec.Action == "allow-once" {
+		pq.finish(true)
 		return nil
 	}
 
@@ -1026,6 +1037,25 @@ func (d *daemon) applyDecision(dec Decision) error {
 			}
 			lr.gpgOp = ev.Operation
 			lr.gpgKey = target
+		case "agent":
+			if len(ev.Args) == 0 || (ev.Operation != "ask" && ev.Operation != "send") {
+				pq.finish(false)
+				return errors.New("invalid agent query")
+			}
+			target := strings.TrimSpace(ev.Args[0])
+			if dec.Action == "pattern" && strings.TrimSpace(dec.Value) != "" {
+				target = strings.TrimSpace(dec.Value)
+			}
+			if target == "" || strings.ContainsAny(target, " \t\r\n") {
+				pq.finish(false)
+				return errors.New("invalid agent target")
+			}
+			if denyAlways {
+				ruleLine = "deny agent-talk " + target
+			} else {
+				ruleLine = "agent-talk " + target
+			}
+			lr.agentTarget = target
 		}
 	}
 
@@ -1042,7 +1072,7 @@ func (d *daemon) applyDecision(dec Decision) error {
 				d.store = st
 				d.storeMu.Unlock()
 			}
-			if !denyAlways && ev.Type != "dbus" && ev.Type != "gpg" {
+			if !denyAlways && ev.Type != "dbus" && ev.Type != "gpg" && ev.Type != "agent" {
 				d.triggerAsyncSync()
 			}
 		}
@@ -1116,6 +1146,9 @@ func matchLive(r liveRule, q tomoyo.Request) bool {
 		if r.gpgOp == q.Operation {
 			return config.MatchGPGKey(r.gpgKey, q.Args[0])
 		}
+	}
+	if q.Type == "agent" && len(q.Args) > 0 && r.agentTarget != "" {
+		return config.MatchDBusName(r.agentTarget, q.Args[0])
 	}
 	return false
 }
@@ -1372,6 +1405,41 @@ func (d *daemon) handler() http.Handler {
 				}
 				allow = d.decideGPG(r.Context(), qr.Kind, qr.Name, qr.Program, qr.Operation, args)
 			}
+		case "agent":
+			if (qr.Operation != "ask" && qr.Operation != "send") ||
+				len(qr.Args) < 1 || len(qr.Args) > 2 || !config.ValidName(strings.TrimSpace(qr.Args[0])) {
+				http.Error(w, "invalid agent query", http.StatusBadRequest)
+				return
+			}
+			callerPID, ok := peerPID(r)
+			if !ok {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			if callerDom, err := d.getProcessDomain(callerPID); err != nil || callerDom != "<kernel>" {
+				log.Printf("ndi-daemon: /query agent rejected caller pid=%d dom=%q err=%v", callerPID, callerDom, err)
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			args := append([]string(nil), qr.Args...)
+			args[0] = strings.TrimSpace(args[0])
+			kind, name, _, unconfined, rok := d.resolveCallerByPID(qr.PID)
+			resp := map[string]any{
+				"allow":       false,
+				"caller_kind": kind,
+				"caller_name": name,
+				"unconfined":  unconfined,
+			}
+			if !rok {
+				log.Printf("ndi-daemon: /query agent could not resolve peer pid=%d", qr.PID)
+			} else if unconfined {
+				resp["allow"] = true
+			} else if kind == "project" && config.ValidName(name) {
+				resp["allow"] = d.decideInteractive(r.Context(), "project", name, "", "agent", qr.Operation, args)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp)
+			return
 		default:
 			http.Error(w, "invalid query", http.StatusBadRequest)
 			return

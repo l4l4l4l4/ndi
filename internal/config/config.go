@@ -33,6 +33,8 @@ type Policy struct {
 	DenyGPGDecrypt []string // silently denied GPG decrypt keygrips/patterns (no prompt)
 	DenyGPGSign    []string // silently denied GPG sign keygrips/patterns (no prompt)
 	DenyGPGAuth    []string // silently denied GPG auth keygrips/patterns (no prompt)
+	AgentTalk      []string // allowed inter-project agent targets/patterns
+	DenyAgentTalk  []string // silently denied inter-project agent targets/patterns (no prompt)
 	SessionShells  []string // binaries folded into project base instead of /prog/<name>
 	ExactPaths     []string // sensitive path roots where Allow/Deny-always keeps the exact file instead of widening to parent dir
 	BlockExecEnv   []string // env var names/globs that block elevation into /prog/<prog> subdomains
@@ -202,6 +204,8 @@ func ParseFile(path, home string) (Policy, error) {
 					p.DenyGPGDecrypt = appendUnique(p.DenyGPGDecrypt, pat)
 					p.DenyGPGSign = appendUnique(p.DenyGPGSign, pat)
 					p.DenyGPGAuth = appendUnique(p.DenyGPGAuth, pat)
+				} else if fields[1] == "agent-talk" && len(fields) == 3 {
+					p.DenyAgentTalk = appendUnique(p.DenyAgentTalk, fields[2])
 				} else {
 					p.Deny = appendUnique(p.Deny, cleanPattern(ExpandHome(strings.Join(fields[1:], " "), home)))
 				}
@@ -231,6 +235,10 @@ func ParseFile(path, home string) (Policy, error) {
 					p.GPGSign = appendUnique(p.GPGSign, pat)
 					p.GPGAuth = appendUnique(p.GPGAuth, pat)
 				}
+			}
+		case "agent-talk":
+			if len(fields) == 2 {
+				p.AgentTalk = appendUnique(p.AgentTalk, fields[1])
 			}
 		}
 	}
@@ -300,6 +308,8 @@ func Merge(base, extra Policy) Policy {
 	out.DenyGPGDecrypt = mergeSlice(base.DenyGPGDecrypt, extra.DenyGPGDecrypt)
 	out.DenyGPGSign = mergeSlice(base.DenyGPGSign, extra.DenyGPGSign)
 	out.DenyGPGAuth = mergeSlice(base.DenyGPGAuth, extra.DenyGPGAuth)
+	out.AgentTalk = mergeSlice(base.AgentTalk, extra.AgentTalk)
+	out.DenyAgentTalk = mergeSlice(base.DenyAgentTalk, extra.DenyAgentTalk)
 	out.SessionShells = mergeSlice(base.SessionShells, extra.SessionShells)
 	out.ExactPaths = mergeSlice(base.ExactPaths, extra.ExactPaths)
 	out.BlockExecEnv = mergeSlice(base.BlockExecEnv, extra.BlockExecEnv)
@@ -411,6 +421,26 @@ func PolicyDeniesGPG(pol Policy, op, keygrip string) bool {
 	}
 	for _, pat := range list {
 		if MatchGPGKey(pat, keygrip) {
+			return true
+		}
+	}
+	return false
+}
+
+// PolicyAllowsAgentTalk reports whether pol allows inter-project agent messages to target.
+func PolicyAllowsAgentTalk(pol Policy, target string) bool {
+	for _, pat := range pol.AgentTalk {
+		if MatchDBusName(pat, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// PolicyDeniesAgentTalk reports whether pol explicitly denies inter-project agent messages to target.
+func PolicyDeniesAgentTalk(pol Policy, target string) bool {
+	for _, pat := range pol.DenyAgentTalk {
+		if MatchDBusName(pat, target) {
 			return true
 		}
 	}

@@ -805,6 +805,9 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 			}
 		}
 		addDom(dom, fmt.Sprintf("network unix stream connect /run/user/%d/ndi-gpg-agent.sock", s.uid))
+		if !isApp {
+			addDom(dom, fmt.Sprintf("network unix stream connect /run/user/%d/ndi-agent-broker.sock", s.uid))
+		}
 
 		if isApp {
 			// GUI apps run inside bwrap with private /tmp, private /dev/shm,
