@@ -782,6 +782,14 @@ func projectTmuxSocket(cfg envCfg, project string) string {
 	return filepath.Join("/tmp/ndi", "project-"+project, fmt.Sprintf("tmux-%d", cfg.uid), "default")
 }
 
+// tmuxSessionTarget formats an exact tmux session target with a trailing colon
+// so commands expecting target-window or target-pane (new-window, last-pane,
+// display-message, display-menu) always resolve the session itself rather than
+// matching a window whose automatic-rename title equals the project name.
+func tmuxSessionTarget(session string) string {
+	return "=" + session + ":"
+}
+
 func parseAgentTmuxPanes(raw string) []agentTmuxPane {
 	var panes []agentTmuxPane
 	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
@@ -806,7 +814,7 @@ func listAgentTmuxPanes(tmuxBin, sock, session string) ([]agentTmuxPane, error) 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(
-		ctx, tmuxBin, "-S", sock, "list-panes", "-s", "-t", session,
+		ctx, tmuxBin, "-S", sock, "list-panes", "-s", "-t", tmuxSessionTarget(session),
 		"-F", fmt.Sprintf("#{pane_id}\t#{window_id}\t#{%s}\t#{pane_dead}", agentTmuxPaneOption),
 	).Output()
 	if err != nil {
@@ -874,7 +882,7 @@ func toggleBackFromMainAgent(tmuxBin, sock, session string) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(
-		ctx, tmuxBin, "-S", sock, "display-message", "-p", "-t", session,
+		ctx, tmuxBin, "-S", sock, "display-message", "-p", "-t", tmuxSessionTarget(session),
 		fmt.Sprintf("#{%s}	#{window_panes}	#{session_windows}", agentTmuxPaneOption),
 	).Output()
 	if err != nil {
@@ -885,11 +893,11 @@ func toggleBackFromMainAgent(tmuxBin, sock, session string) bool {
 		return false
 	}
 	if parts[1] != "1" {
-		_ = exec.CommandContext(ctx, tmuxBin, "-S", sock, "last-pane", "-t", session).Run()
+		_ = exec.CommandContext(ctx, tmuxBin, "-S", sock, "last-pane", "-t", tmuxSessionTarget(session)).Run()
 		return true
 	}
 	if parts[2] != "1" {
-		_ = exec.CommandContext(ctx, tmuxBin, "-S", sock, "last-window", "-t", session).Run()
+		_ = exec.CommandContext(ctx, tmuxBin, "-S", sock, "last-window", "-t", tmuxSessionTarget(session)).Run()
 	}
 	return true
 }
@@ -926,7 +934,7 @@ func showAgentTmuxMenu(cfg envCfg, project, root string, pol config.Policy, tmux
 
 	args := []string{
 		"-S", sock, "display-menu",
-		"-t", project,
+		"-t", tmuxSessionTarget(project),
 		"-x", "C", "-y", "C",
 		"-T", "#[align=centre] " + title + " ",
 		"Toggle main agent", "g", fmt.Sprintf("run-shell -b '%s agent tmux --toggle%s%s'", ndiBin, projArg, winArg),
@@ -1032,7 +1040,7 @@ func ensureMainAgentTmux(cfg envCfg, project, root string, pol config.Policy, tm
 	}
 
 	// 4. Create dedicated window running `ndi agent run`.
-	args := []string{"-S", sock, "new-window", "-P", "-F", "#{pane_id}\t#{window_id}", "-t", project, "-n", winName}
+	args := []string{"-S", sock, "new-window", "-P", "-F", "#{pane_id}\t#{window_id}", "-t", tmuxSessionTarget(project), "-n", winName}
 	if !shouldFocus {
 		args = append(args, "-d")
 	}

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -327,7 +328,7 @@ exit 0
 	}
 	log2, _ := os.ReadFile(tmuxLog)
 	s2 := string(log2)
-	if !strings.Contains(s2, "new-window") || !strings.Contains(s2, " -d ") || !strings.Contains(s2, "@ndi_main_agent 1") || !strings.Contains(s2, "remain-on-exit failed") {
+	if !strings.Contains(s2, "new-window") || !strings.Contains(s2, " -t =demo: ") || !strings.Contains(s2, " -d ") || !strings.Contains(s2, "@ndi_main_agent 1") || !strings.Contains(s2, "remain-on-exit failed") {
 		t.Fatalf("unexpected tmux commands for ensure-if-exists:\n%s", s2)
 	}
 
@@ -407,7 +408,7 @@ exit 0
 		t.Fatal(err)
 	}
 	log1, _ := os.ReadFile(tmuxLog)
-	if !strings.Contains(string(log1), "last-window -t demo") {
+	if !strings.Contains(string(log1), "last-window -t =demo:") || !strings.Contains(string(log1), "display-message -p -t =demo:") {
 		t.Fatalf("expected last-window on toggle from main agent:\n%s", string(log1))
 	}
 
@@ -430,7 +431,64 @@ exit 0
 	}
 	log3, _ := os.ReadFile(tmuxLog)
 	s3 := string(log3)
-	if !strings.Contains(s3, "display-menu") || !strings.Contains(s3, "Use agy-freehand") || !strings.Contains(s3, "Use freehand") {
+	if !strings.Contains(s3, "display-menu -t =demo:") || !strings.Contains(s3, "Use agy-freehand") || !strings.Contains(s3, "Use freehand") {
 		t.Fatalf("unexpected display-menu args:\n%s", s3)
+	}
+}
+
+func TestEnsureMainAgentTmuxWindowNamedLikeSession(t *testing.T) {
+	tmuxBin, err := exec.LookPath("tmux")
+	if err != nil {
+		t.Skip("tmux not installed")
+	}
+
+	home := t.TempDir()
+	projRoot := filepath.Join(home, "demo")
+	_ = os.MkdirAll(projRoot, 0755)
+	binDir := filepath.Join(home, "bin")
+	_ = os.MkdirAll(binDir, 0755)
+
+	// Fake ndi binary so the spawned agent window stays alive cleanly.
+	fakeNdi := filepath.Join(binDir, "ndi")
+	if err := os.WriteFile(fakeNdi, []byte("#!/bin/sh\nsleep 30\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	sock := filepath.Join(t.TempDir(), "tmux.sock")
+	// Start isolated server with session "demo" and window 1 also named "demo"
+	// (matching automatic-rename-format '#{b:pane_current_path}').
+	cmd := exec.Command(tmuxBin, "-f", "/dev/null", "-S", sock, "new-session", "-d", "-s", "demo", "-n", "demo", "-c", projRoot, "sleep 30")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("start tmux server: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	t.Cleanup(func() {
+		_ = exec.Command(tmuxBin, "-S", sock, "kill-server").Run()
+	})
+	_ = exec.Command(tmuxBin, "-S", sock, "set-option", "-g", "base-index", "1").Run()
+
+	cfg := envCfg{home: home, uid: os.Getuid(), configDir: filepath.Join(home, ".config/ndi")}
+
+	// 1. Toggle creates window "agent" without colliding with window "demo" at index 1.
+	if err := ensureMainAgentTmux(cfg, "demo", projRoot, config.Policy{Agent: "agy-freehand"}, tmuxBin, sock, agentTmuxToggle, "", "agent", nil); err != nil {
+		t.Fatalf("first toggle failed: %v", err)
+	}
+	activeWin := func() string {
+		out, err := exec.Command(tmuxBin, "-S", sock, "display-message", "-p", "-t", "=demo:", "#{window_name}").Output()
+		if err != nil {
+			t.Fatalf("query active window: %v", err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if got := activeWin(); got != "agent" {
+		t.Fatalf("active window after first toggle = %q, want %q", got, "agent")
+	}
+
+	// 2. Second toggle switches back to window "demo" (not confused by window "demo" name).
+	if err := ensureMainAgentTmux(cfg, "demo", projRoot, config.Policy{Agent: "agy-freehand"}, tmuxBin, sock, agentTmuxToggle, "", "agent", nil); err != nil {
+		t.Fatalf("second toggle failed: %v", err)
+	}
+	if got := activeWin(); got != "demo" {
+		t.Fatalf("active window after second toggle = %q, want %q", got, "demo")
 	}
 }
