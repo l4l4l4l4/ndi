@@ -195,27 +195,59 @@ func TestPickSortingAndFormatting(t *testing.T) {
 	now := float64(time.Now().Unix())
 	items := []projItem{
 		{name: "zebra", root: "/home/u/projects/zebra"},
+		{name: "older", root: "/home/u/projects/older"},
 		{name: "alpha", root: "/home/u/projects/alpha"},
 		{name: "gamma", root: "/home/u/projects/gamma"},
 		{name: "delta", root: "/home/u/projects/delta"},
 	}
 	statuses := map[string]agentLiveStatus{
-		"zebra": {Alive: false},
-		"alpha": {Alive: true, EffectiveState: "idle", UpdatedAt: now - 30},
-		"gamma": {Alive: true, EffectiveState: "busy", Summary: "running bash: go test", UpdatedAt: now - 5},
-		"delta": {Alive: true, EffectiveState: "done", Summary: "Finished refactoring broker", UpdatedAt: now - 120},
+		"zebra": {Alive: false, HasLastInput: true, LastInputAt: now - 3*86400},
+		"older": {Alive: false, HasLastInput: true, LastInputAt: 0},
+		"alpha": {Alive: true, EffectiveState: "idle", HasLastInput: true, LastInputAt: now - 3720},
+		"gamma": {Alive: true, EffectiveState: "busy", Summary: "running bash: go test", HasLastInput: true, LastInputAt: now - 12},
+		"delta": {Alive: true, EffectiveState: "done", Summary: "Finished refactoring broker", HasLastInput: true, LastInputAt: now - 120},
 	}
 	sortProjectsForPick(items, statuses)
-	want := []string{"delta", "gamma", "alpha", "zebra"}
+	want := []string{"delta", "gamma", "alpha", "zebra", "older"}
 	for i, w := range want {
 		if items[i].name != w {
 			t.Fatalf("pos %d: got %s, want %s", i, items[i].name, w)
 		}
 	}
-	line := formatPickProjectLine(items[0], statuses["delta"], "/home/u")
-	if !strings.HasPrefix(line, "● delta  DONE ") || !strings.Contains(line, "Finished refactoring broker") {
-		t.Fatalf("unexpected DONE line: %q", line)
+
+	doneLine := formatPickProjectLine(items[0], statuses["delta"], "/home/u")
+	if doneLine != "● delta  DONE  2m ago" {
+		t.Fatalf("unexpected DONE line: %q", doneLine)
 	}
+	busyLine := formatPickProjectLine(items[1], statuses["gamma"], "/home/u")
+	if !strings.HasPrefix(busyLine, "◐ gamma  BUSY  ") || strings.Contains(busyLine, "running bash") {
+		t.Fatalf("unexpected BUSY line: %q", busyLine)
+	}
+	idleLine := formatPickProjectLine(items[2], statuses["alpha"], "/home/u")
+	if idleLine != "○ alpha  IDLE  1h 2m ago" {
+		t.Fatalf("unexpected IDLE line: %q", idleLine)
+	}
+	errLine := formatPickProjectLine(projItem{name: "boom", root: "/home/u/projects/boom"}, agentLiveStatus{
+		Alive: true, EffectiveState: "error", Summary: "boom details", HasLastInput: true, LastInputAt: now - 1,
+	}, "/home/u")
+	if errLine != "✖ boom  ERR  just now" {
+		t.Fatalf("unexpected ERR line: %q", errLine)
+	}
+	offlineAged := formatPickProjectLine(items[3], statuses["zebra"], "/home/u")
+	if offlineAged != "  zebra  3d ago" {
+		t.Fatalf("unexpected offline aged line: %q", offlineAged)
+	}
+	offlineEmpty := formatPickProjectLine(items[4], statuses["older"], "/home/u")
+	if offlineEmpty != "  older" {
+		t.Fatalf("unexpected offline empty line: %q", offlineEmpty)
+	}
+	idleNoInput := formatPickProjectLine(projItem{name: "fresh", root: "/home/u/projects/fresh"}, agentLiveStatus{
+		Alive: true, EffectiveState: "idle", UpdatedAt: now, HasLastInput: true, LastInputAt: 0,
+	}, "/home/u")
+	if idleNoInput != "○ fresh  IDLE" {
+		t.Fatalf("unexpected idle no-input line: %q", idleNoInput)
+	}
+
 	hdr := formatPromptHeader(promptEvent{
 		Kind:      "project",
 		Name:      "alpha",
@@ -225,5 +257,42 @@ func TestPickSortingAndFormatting(t *testing.T) {
 	}, "/home/u")
 	if !strings.Contains(hdr, "agent ask -> beta") || !strings.Contains(hdr, "what port?") {
 		t.Fatalf("unexpected agent prompt header: %q", hdr)
+	}
+}
+
+func TestPickHumanAndAgentInputTimestamps(t *testing.T) {
+	// Untouched detached tmux session (activity == created, never attached) -> 0
+	if got := parseTmuxHumanActivity("1700000000\t1700000000\t\n"); got != 0 {
+		t.Fatalf("detached untouched session should return 0, got %v", got)
+	}
+	// Attached tmux session with human input -> returns session_activity
+	if got := parseTmuxHumanActivity("1700000000\t1700000500\t1700000100\n"); got != 1700000500 {
+		t.Fatalf("attached session activity = %v, want 1700000500", got)
+	}
+
+	// Agent session metadata: ignores 0-turn empty sessions, picks newest updated_at with turns > 0.
+	home := t.TempDir()
+	cfg := envCfg{home: home, uid: os.Getuid(), configDir: filepath.Join(home, ".config/ndi")}
+	sessRoot := filepath.Join(projectStateDir(cfg, "demo"), "agy-freehand", "sessions")
+	for _, s := range []struct {
+		id      string
+		turns   int
+		updated float64
+	}{
+		{"20261220-100000-empty0", 0, 1797999999},
+		{"20261220-090000-old001", 2, 1797900000},
+		{"20261220-110000-new002", 5, 1797910000},
+	} {
+		dir := filepath.Join(sessRoot, s.id)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		data, _ := json.Marshal(map[string]any{"id": s.id, "turns": s.turns, "updated_at": s.updated})
+		if err := os.WriteFile(filepath.Join(dir, "meta.json"), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := lastProjectAgentSessionActivity(cfg, "demo"); got != 1797910000 {
+		t.Fatalf("lastProjectAgentSessionActivity = %v, want 1797910000", got)
 	}
 }

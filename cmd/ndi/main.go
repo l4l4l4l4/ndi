@@ -31,11 +31,11 @@ import (
 )
 
 const (
-	defaultSocket   = "/run/ndi/ctl.sock"
-	wrapperBinDir   = "/run/current-system/ndi/bin"
-	seedsDir        = "/etc/ndi/seeds"
-	tomoyoExecBin   = "ndi-tomoyo-exec"
-	pickPathBin     = "ndi-pick-path"
+	defaultSocket = "/run/ndi/ctl.sock"
+	wrapperBinDir = "/run/current-system/ndi/bin"
+	seedsDir      = "/etc/ndi/seeds"
+	tomoyoExecBin = "ndi-tomoyo-exec"
+	pickPathBin   = "ndi-pick-path"
 )
 
 type envCfg struct {
@@ -1870,16 +1870,25 @@ func scheduleProjectFreeze(cfg envCfg, name, projTmp, tmuxBin string) {
 	_ = exec.Command(sc, "--user", "stop", projectFreezeTimer(name)).Run()
 	sock := filepath.Join(projTmp, fmt.Sprintf("tmux-%d", cfg.uid), "default")
 	marker := filepath.Join(projTmp, "frozen")
+	humanAct := projectHumanActivityPath(name)
 	script := `"$1" -S "$2" list-sessions >/dev/null 2>&1 || exit 0
 [ -z "$("$1" -S "$2" list-clients 2>/dev/null)" ] || exit 0
 "$3" --user is-active --quiet "$4" || exit 0
+if act=$("$1" -S "$2" display-message -p -t "=$6:" '#{session_created} #{session_activity} #{session_last_attached}' 2>/dev/null); then
+  read -r sc sa sla <<EOF
+$act
+EOF
+  if [ -n "$sa" ] && { [ -n "$sla" ] || [ "${sa:-0}" -gt "${sc:-0}" ]; }; then
+    mkdir -p "$(dirname "$7")" 2>/dev/null && printf '%s\n' "$sa" > "$7" 2>/dev/null || true
+  fi
+fi
 "$3" --user freeze "$4" && "$3" --user set-property "$4" MemoryHigh=1M && touch "$5"`
 	_ = exec.Command(
 		srun, "--user", "--collect", "--quiet",
 		"--unit="+projectFreezeUnit(name),
 		fmt.Sprintf("--on-active=%ds", cfg.suspendTimeout),
 		"--", "sh", "-c", script, "_",
-		tmuxBin, sock, sc, projectScopeUnit(name), marker,
+		tmuxBin, sock, sc, projectScopeUnit(name), marker, name, humanAct,
 	).Run()
 }
 
@@ -2159,10 +2168,7 @@ func cmdPick(cfg envCfg) int {
 		return 1
 	}
 	items := discoverProjects(cfg)
-	statuses := make(map[string]agentLiveStatus, len(items))
-	for _, it := range items {
-		statuses[it.name] = readProjectAgentStatus(it.name)
-	}
+	statuses := collectProjectPickStatuses(cfg, items)
 	sortProjectsForPick(items, statuses)
 
 	labels := make([]string, len(items))

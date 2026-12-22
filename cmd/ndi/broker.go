@@ -61,6 +61,8 @@ type agentLiveStatus struct {
 	UpdatedAt      float64 `json:"updated_at"`
 	Alive          bool    `json:"-"`
 	EffectiveState string  `json:"-"`
+	LastInputAt    float64 `json:"-"`
+	HasLastInput   bool    `json:"-"`
 }
 
 func readProjectAgentStatus(project string) agentLiveStatus {
@@ -117,6 +119,211 @@ func formatShortAge(updatedAt float64) string {
 	}
 }
 
+func formatHumanAge(ts float64) string {
+	if ts <= 0 {
+		return ""
+	}
+	d := time.Since(time.Unix(int64(ts), 0))
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < 5*time.Second:
+		return "just now"
+	case d < time.Minute:
+		return fmt.Sprintf("%ds ago", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 24*time.Hour:
+		h := int(d.Hours())
+		m := int(d.Minutes()) % 60
+		if h < 10 && m > 0 {
+			return fmt.Sprintf("%dh %dm ago", h, m)
+		}
+		return fmt.Sprintf("%dh ago", h)
+	case d < 30*24*time.Hour:
+		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
+	case d < 365*24*time.Hour:
+		return fmt.Sprintf("%dmo ago", int(d.Hours()/(24*30)))
+	default:
+		return fmt.Sprintf("%dy ago", int(d.Hours()/(24*365)))
+	}
+}
+
+func statusLastInputTS(st agentLiveStatus) float64 {
+	if st.HasLastInput {
+		return st.LastInputAt
+	}
+	if st.LastInputAt > 0 {
+		return st.LastInputAt
+	}
+	if st.Alive && st.UpdatedAt > 0 {
+		return st.UpdatedAt
+	}
+	return 0
+}
+
+func projectHumanActivityPath(project string) string {
+	return filepath.Join(projectRuntimeDir(project), "human-activity")
+}
+
+func readCachedHumanActivity(project string) float64 {
+	raw, err := os.ReadFile(projectHumanActivityPath(project))
+	if err != nil {
+		return 0
+	}
+	v, err := strconv.ParseFloat(strings.TrimSpace(string(raw)), 64)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	return v
+}
+
+func writeCachedHumanActivity(project string, ts float64) {
+	if ts <= 0 {
+		return
+	}
+	p := projectHumanActivityPath(project)
+	_ = os.MkdirAll(filepath.Dir(p), 0700)
+	_ = os.WriteFile(p, []byte(fmt.Sprintf("%d\n", int64(ts))), 0600)
+}
+
+func parseTmuxHumanActivity(raw string) float64 {
+	parts := strings.Split(strings.TrimRight(raw, "\r\n"), "\t")
+	if len(parts) < 3 {
+		return 0
+	}
+	created, _ := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
+	activity, err := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+	if err != nil || activity <= 0 {
+		return 0
+	}
+	lastAttached := strings.TrimSpace(parts[2])
+	if lastAttached == "" && activity <= created {
+		return 0
+	}
+	return float64(activity)
+}
+
+func lastProjectTmuxInputActivity(cfg envCfg, tmuxBin, project string) float64 {
+	projTmp := filepath.Join("/tmp/ndi", "project-"+project)
+	cached := readCachedHumanActivity(project)
+	if _, err := os.Stat(filepath.Join(projTmp, "frozen")); err == nil {
+		return cached
+	}
+	if tmuxBin == "" {
+		return cached
+	}
+	sock := filepath.Join(projTmp, fmt.Sprintf("tmux-%d", cfg.uid), "default")
+	if _, err := os.Stat(sock); err != nil {
+		return cached
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(
+		ctx, tmuxBin, "-S", sock, "display-message", "-p", "-t", tmuxSessionTarget(project),
+		"#{session_created}\t#{session_activity}\t#{session_last_attached}",
+	).Output()
+	if err != nil {
+		return cached
+	}
+	if ts := parseTmuxHumanActivity(string(out)); ts > 0 {
+		if ts > cached {
+			writeCachedHumanActivity(project, ts)
+			return ts
+		}
+	}
+	return cached
+}
+
+func lastProjectAgentSessionActivity(cfg envCfg, project string) float64 {
+	stateDir := projectStateDir(cfg, project)
+	var best float64
+
+	// 1. Check agy-freehand sessions (only sessions with turns > 0).
+	sessRoot := filepath.Join(stateDir, "agy-freehand", "sessions")
+	if entries, err := os.ReadDir(sessRoot); err == nil {
+		for _, ent := range entries {
+			if !ent.IsDir() {
+				continue
+			}
+			metaPath := filepath.Join(sessRoot, ent.Name(), "meta.json")
+			st, serr := os.Stat(metaPath)
+			if serr != nil {
+				continue
+			}
+			mtime := float64(st.ModTime().Unix())
+			if mtime+1 < best {
+				continue
+			}
+			raw, rerr := os.ReadFile(metaPath)
+			if rerr != nil {
+				continue
+			}
+			var meta struct {
+				Turns     int     `json:"turns"`
+				UpdatedAt float64 `json:"updated_at"`
+			}
+			if json.Unmarshal(raw, &meta) != nil || meta.Turns <= 0 {
+				continue
+			}
+			ts := meta.UpdatedAt
+			if ts <= 0 {
+				ts = mtime
+			}
+			if ts > best {
+				best = ts
+			}
+		}
+	}
+
+	// 2. Check pinned freehand session if present.
+	if st, err := loadAgentState(stateDir); err == nil {
+		if sid := st.Sessions["freehand"]; validSessionID(sid) {
+			fhRoot := freehandDriver{}.sessionsRoot(cfg.home)
+			metaPath := filepath.Join(fhRoot, sid, ".state", "meta.json")
+			if fi, serr := os.Stat(metaPath); serr == nil {
+				if ts := float64(fi.ModTime().Unix()); ts > best {
+					best = ts
+				}
+			}
+		}
+	}
+
+	return best
+}
+
+func collectProjectPickStatuses(cfg envCfg, items []projItem) map[string]agentLiveStatus {
+	tmuxBin, _ := exec.LookPath("tmux")
+	statuses := make(map[string]agentLiveStatus, len(items))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, it := range items {
+		wg.Add(1)
+		go func(it projItem) {
+			defer wg.Done()
+			st := readProjectAgentStatus(it.name)
+			var last float64
+			if st.Alive && st.State != "" && st.State != "idle" && st.UpdatedAt > last {
+				last = st.UpdatedAt
+			}
+			if ts := lastProjectAgentSessionActivity(cfg, it.name); ts > last {
+				last = ts
+			}
+			if ts := lastProjectTmuxInputActivity(cfg, tmuxBin, it.name); ts > last {
+				last = ts
+			}
+			st.LastInputAt = last
+			st.HasLastInput = true
+			mu.Lock()
+			statuses[it.name] = st
+			mu.Unlock()
+		}(it)
+	}
+	wg.Wait()
+	return statuses
+}
+
 func agentStatePriority(st agentLiveStatus) int {
 	if !st.Alive {
 		return 3
@@ -140,8 +347,10 @@ func sortProjectsForPick(items []projItem, statuses map[string]agentLiveStatus) 
 		if pi != pj {
 			return pi < pj
 		}
-		if si.Alive && sj.Alive && si.UpdatedAt != sj.UpdatedAt {
-			return si.UpdatedAt > sj.UpdatedAt
+		ti := statusLastInputTS(si)
+		tj := statusLastInputTS(sj)
+		if ti != tj {
+			return ti > tj
 		}
 		return items[i].name < items[j].name
 	})
@@ -159,30 +368,26 @@ func clipOneLine(s string, maxRunes int) string {
 	return strings.TrimSpace(string(r[:maxRunes-1])) + "…"
 }
 
-func formatPickProjectLine(it projItem, st agentLiveStatus, home string) string {
-	if !st.Alive {
-		return fmt.Sprintf("  %s  (%s)", it.name, config.ContractHome(it.root, home))
+func formatPickProjectLine(it projItem, st agentLiveStatus, _ string) string {
+	age := formatHumanAge(statusLastInputTS(st))
+	withAge := func(prefix string) string {
+		if age != "" {
+			return prefix + "  " + age
+		}
+		return prefix
 	}
-	age := formatShortAge(st.UpdatedAt)
-	summary := clipOneLine(st.Summary, 52)
+	if !st.Alive {
+		return withAge("  " + it.name)
+	}
 	switch st.EffectiveState {
 	case "done":
-		if summary != "" {
-			return fmt.Sprintf("● %s  DONE %s  %q", it.name, age, summary)
-		}
-		return fmt.Sprintf("● %s  DONE %s", it.name, age)
+		return withAge("● " + it.name + "  DONE")
 	case "error":
-		if summary != "" {
-			return fmt.Sprintf("✖ %s  ERR %s  %q", it.name, age, summary)
-		}
-		return fmt.Sprintf("✖ %s  ERR %s", it.name, age)
+		return withAge("✖ " + it.name + "  ERR")
 	case "busy":
-		if summary != "" {
-			return fmt.Sprintf("◐ %s  BUSY %s  %s", it.name, age, summary)
-		}
-		return fmt.Sprintf("◐ %s  BUSY %s", it.name, age)
+		return withAge("◐ " + it.name + "  BUSY")
 	default:
-		return fmt.Sprintf("○ %s  IDLE  (%s)", it.name, config.ContractHome(it.root, home))
+		return withAge("○ " + it.name + "  IDLE")
 	}
 }
 
