@@ -7,14 +7,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"ndi/internal/config"
 )
@@ -24,6 +28,7 @@ const (
 	agentLockFileName    = "ndi-agent.lock"
 	agentTmuxPaneOption  = "@ndi_main_agent"
 	defaultAgentWinName  = "agent"
+	defaultAgentWinIndex = 1
 	agentWatchFastPeriod = 1 * time.Second
 	agentWatchSlowPeriod = 3 * time.Second
 	agentWatchFastWindow = 15 * time.Second
@@ -545,7 +550,22 @@ func findNewSessionID(before map[string]bool, current []string) string {
 	return ""
 }
 
+func getTermios(fd uintptr) (syscall.Termios, bool) {
+	var t syscall.Termios
+	_, _, errno := syscall.Syscall6(syscall.SYS_IOCTL, fd, syscall.TCGETS, uintptr(unsafe.Pointer(&t)), 0, 0, 0)
+	return t, errno == 0
+}
+
+func setTermios(fd uintptr, t syscall.Termios) {
+	_, _, _ = syscall.Syscall6(syscall.SYS_IOCTL, fd, syscall.TCSETS, uintptr(unsafe.Pointer(&t)), 0, 0, 0)
+}
+
 func runMainAgent(cfg envCfg, project, root string, pol config.Policy, agentOverride string, extraArgs []string) int {
+	code, _ := runMainAgentOnce(cfg, project, root, pol, agentOverride, extraArgs)
+	return code
+}
+
+func runMainAgentOnce(cfg envCfg, project, root string, pol config.Policy, agentOverride string, extraArgs []string) (int, bool) {
 	stateDir := projectStateDir(cfg, project)
 	st, err := loadAgentState(stateDir)
 	if err != nil {
@@ -554,12 +574,12 @@ func runMainAgent(cfg envCfg, project, root string, pol config.Policy, agentOver
 	drv, err := resolveAgentDriver(pol, st, agentOverride)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ndi agent: %v\n", err)
-		return 1
+		return 1, false
 	}
 	bin, err := exec.LookPath(drv.Binary())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ndi agent: %s not found in PATH\n", drv.Binary())
-		return 1
+		return 1, false
 	}
 
 	lockInfo := agentLockInfo{
@@ -574,7 +594,7 @@ func runMainAgent(cfg envCfg, project, root string, pol config.Policy, agentOver
 		if holder != nil && holder.TmuxPane != "" && holder.TmuxSock != "" && holder.TmuxSock == currentTmuxSocket() {
 			if tmuxBin, lerr := exec.LookPath("tmux"); lerr == nil {
 				if ferr := focusTmuxPane(tmuxBin, holder.TmuxSock, holder.TmuxPane); ferr == nil {
-					return 0
+					return 0, false
 				}
 			}
 		}
@@ -587,11 +607,11 @@ func runMainAgent(cfg envCfg, project, root string, pol config.Policy, agentOver
 		} else {
 			fmt.Fprintf(os.Stderr, "ndi agent: main session for %s is already running\n", project)
 		}
-		return 1
+		return 1, false
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ndi agent: lock %s: %v\n", stateDir, err)
-		return 1
+		return 1, false
 	}
 	defer releaseAgentLock(lockFile)
 
@@ -634,11 +654,12 @@ func runMainAgent(cfg envCfg, project, root string, pol config.Policy, agentOver
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintf(os.Stderr, "ndi agent: start %s: %v\n", drv.Binary(), err)
-		return 1
+		return 1, false
 	}
 
 	// Let the interactive child handle Ctrl-C (SIGINT); forward SIGTERM/SIGHUP so
-	// closing a tmux pane cleanly terminates the agent.
+	// closing or respawning a tmux pane cleanly terminates the agent.
+	var terminated atomic.Bool
 	sigCh := make(chan os.Signal, 2)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	sigDone := make(chan struct{})
@@ -648,6 +669,7 @@ func runMainAgent(cfg envCfg, project, root string, pol config.Policy, agentOver
 			if sig == syscall.SIGINT {
 				continue
 			}
+			terminated.Store(true)
 			if cmd.Process != nil {
 				_ = cmd.Process.Signal(sig)
 			}
@@ -719,24 +741,89 @@ func runMainAgent(cfg envCfg, project, root string, pol config.Policy, agentOver
 	if waitErr != nil {
 		var exitErr *exec.ExitError
 		if errors.As(waitErr, &exitErr) {
-			return exitErr.ExitCode()
+			return exitErr.ExitCode(), terminated.Load()
 		}
-		return 1
+		return 1, terminated.Load()
 	}
-	return 0
+	return 0, terminated.Load()
+}
+
+func readKeepaliveChoice(in *os.File, reader *bufio.Reader, isTTY bool) (string, bool) {
+	var eofCount int
+	var lastEOF time.Time
+	for {
+		line, err := reader.ReadString('\n')
+		if err == nil {
+			return strings.ToLower(strings.TrimSpace(line)), true
+		}
+		if errors.Is(err, io.EOF) {
+			if line != "" {
+				return strings.ToLower(strings.TrimSpace(line)), true
+			}
+			// On a live TTY, Ctrl-D emits EOF without closing the terminal.
+			// Keep waiting unless the TTY is gone or EOF repeats in a tight loop.
+			if isTTY {
+				if _, ok := getTermios(in.Fd()); ok {
+					now := time.Now()
+					if !lastEOF.IsZero() && now.Sub(lastEOF) < 100*time.Millisecond {
+						eofCount++
+						if eofCount >= 5 {
+							return "", false
+						}
+					} else {
+						eofCount = 1
+					}
+					lastEOF = now
+					continue
+				}
+			}
+		}
+		return "", false
+	}
 }
 
 func runMainAgentKeepalive(cfg envCfg, project, root string, pol config.Policy, agentOverride string, extraArgs []string) int {
 	stateDir := projectStateDir(cfg, project)
+	savedTermios, isTTY := getTermios(os.Stdin.Fd())
+
+	// Never let Ctrl-C / Ctrl-\ / Ctrl-Z kill or suspend the permanent keepalive
+	// wrapper (which would leave a dead tmux pane). Using signal.Notify (instead
+	// of signal.Ignore) installs a Go handler that execve resets to SIG_DFL in
+	// child processes, so interactive agents still handle Ctrl-C normally.
+	var atPrompt atomic.Bool
+	keepSigCh := make(chan os.Signal, 4)
+	signal.Notify(keepSigCh, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTSTP)
+	keepSigDone := make(chan struct{})
+	go func() {
+		defer close(keepSigDone)
+		for sig := range keepSigCh {
+			if sig == syscall.SIGINT && atPrompt.Load() {
+				_, _ = os.Stderr.WriteString("\n")
+			}
+		}
+	}()
+	defer func() {
+		signal.Stop(keepSigCh)
+		close(keepSigCh)
+		<-keepSigDone
+	}()
+
 	reader := bufio.NewReader(os.Stdin)
 	for {
-		code := runMainAgent(cfg, project, root, pol, agentOverride, extraArgs)
-		fmt.Fprintf(os.Stderr, "\n[ndi agent] exited (code %d) — Enter: resume, n: new session\n", code)
-		line, err := reader.ReadString('\n')
-		if err != nil {
+		code, terminated := runMainAgentOnce(cfg, project, root, pol, agentOverride, extraArgs)
+		if isTTY {
+			setTermios(os.Stdin.Fd(), savedTermios)
+		}
+		if terminated {
 			return code
 		}
-		choice := strings.ToLower(strings.TrimSpace(line))
+		fmt.Fprintf(os.Stderr, "\n[ndi agent] exited (code %d) — Enter: resume, n: new session\n", code)
+		atPrompt.Store(true)
+		choice, ok := readKeepaliveChoice(os.Stdin, reader, isTTY)
+		atPrompt.Store(false)
+		if !ok {
+			return code
+		}
 		if choice == "n" || choice == "new" {
 			st, _ := loadAgentState(stateDir)
 			if drv, derr := resolveAgentDriver(pol, st, agentOverride); derr == nil {
@@ -785,10 +872,12 @@ const (
 )
 
 type agentTmuxPane struct {
-	PaneID   string
-	WindowID string
-	IsMain   bool
-	Dead     bool
+	PaneID      string
+	WindowID    string
+	WindowIndex int
+	HasWinIndex bool
+	IsMain      bool
+	Dead        bool
 }
 
 func currentTmuxSocket() string {
@@ -819,9 +908,13 @@ func tmuxSessionTarget(session string) string {
 	return "=" + session + ":"
 }
 
+func tmuxWindowTarget(session string, idx int) string {
+	return fmt.Sprintf("=%s:%d", session, idx)
+}
+
 func parseAgentTmuxPanes(raw string) []agentTmuxPane {
 	var panes []agentTmuxPane
-	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+	for _, line := range strings.Split(strings.TrimRight(raw, "\r\n"), "\n") {
 		if line == "" {
 			continue
 		}
@@ -829,12 +922,19 @@ func parseAgentTmuxPanes(raw string) []agentTmuxPane {
 		if len(parts) < 4 {
 			continue
 		}
-		panes = append(panes, agentTmuxPane{
+		p := agentTmuxPane{
 			PaneID:   parts[0],
 			WindowID: parts[1],
 			IsMain:   parts[2] == "1",
 			Dead:     parts[3] == "1",
-		})
+		}
+		if len(parts) >= 5 {
+			if idx, err := strconv.Atoi(strings.TrimSpace(parts[4])); err == nil {
+				p.WindowIndex = idx
+				p.HasWinIndex = true
+			}
+		}
+		panes = append(panes, p)
 	}
 	return panes
 }
@@ -844,12 +944,64 @@ func listAgentTmuxPanes(tmuxBin, sock, session string) ([]agentTmuxPane, error) 
 	defer cancel()
 	out, err := exec.CommandContext(
 		ctx, tmuxBin, "-S", sock, "list-panes", "-s", "-t", tmuxSessionTarget(session),
-		"-F", fmt.Sprintf("#{pane_id}\t#{window_id}\t#{%s}\t#{pane_dead}", agentTmuxPaneOption),
+		"-F", fmt.Sprintf("#{pane_id}\t#{window_id}\t#{%s}\t#{pane_dead}\t#{window_index}", agentTmuxPaneOption),
 	).Output()
 	if err != nil {
 		return nil, err
 	}
 	return parseAgentTmuxPanes(string(out)), nil
+}
+
+// pinAgentWindowToIndex moves the main agent window to index 1 if it is not
+// already there, preserving the currently active window unless shouldFocus is true.
+func pinAgentWindowToIndex(tmuxBin, sock, session, winID string, curIdx int, hasCurIdx, shouldFocus bool) {
+	if winID == "" {
+		return
+	}
+	if hasCurIdx && curIdx == defaultAgentWinIndex {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	if !hasCurIdx {
+		out, err := exec.CommandContext(ctx, tmuxBin, "-S", sock, "display-message", "-p", "-t", winID, "#{window_index}").Output()
+		if err != nil {
+			return
+		}
+		if idx, err := strconv.Atoi(strings.TrimSpace(string(out))); err == nil && idx == defaultAgentWinIndex {
+			return
+		}
+	}
+
+	detach := !shouldFocus
+	if detach {
+		if out, err := exec.CommandContext(ctx, tmuxBin, "-S", sock, "display-message", "-p", "-t", tmuxSessionTarget(session), "#{window_id}").Output(); err == nil {
+			if strings.TrimSpace(string(out)) == winID {
+				detach = false
+			}
+		}
+	}
+
+	target := tmuxWindowTarget(session, defaultAgentWinIndex)
+
+	// 1. Direct move succeeds when index 1 is free (e.g. only 2:agent exists).
+	directArgs := []string{"-S", sock, "move-window"}
+	if detach {
+		directArgs = append(directArgs, "-d")
+	}
+	directArgs = append(directArgs, "-s", winID, "-t", target)
+	if exec.CommandContext(ctx, tmuxBin, directArgs...).Run() == nil {
+		return
+	}
+
+	// 2. Index 1 is occupied: insert before index 1, shifting existing windows up.
+	beforeArgs := []string{"-S", sock, "move-window", "-b"}
+	if detach {
+		beforeArgs = append(beforeArgs, "-d")
+	}
+	beforeArgs = append(beforeArgs, "-s", winID, "-t", target)
+	_ = exec.CommandContext(ctx, tmuxBin, beforeArgs...).Run()
 }
 
 func focusTmuxPane(tmuxBin, sock, paneID string) error {
@@ -912,21 +1064,28 @@ func toggleBackFromMainAgent(tmuxBin, sock, session string) bool {
 	defer cancel()
 	out, err := exec.CommandContext(
 		ctx, tmuxBin, "-S", sock, "display-message", "-p", "-t", tmuxSessionTarget(session),
-		fmt.Sprintf("#{%s}	#{window_panes}	#{session_windows}", agentTmuxPaneOption),
+		fmt.Sprintf("#{%s}\t#{window_panes}\t#{session_windows}\t#{window_id}\t#{window_index}\t#{pane_dead}", agentTmuxPaneOption),
 	).Output()
 	if err != nil {
 		return false
 	}
-	parts := strings.Split(strings.TrimSpace(string(out)), "	")
+	parts := strings.Split(strings.TrimRight(string(out), "\r\n"), "\t")
 	if len(parts) < 3 || parts[0] != "1" {
+		return false
+	}
+	// If the main agent pane is dead, do not toggle away — let ensureMainAgentTmux respawn it.
+	if len(parts) >= 6 && parts[5] == "1" {
 		return false
 	}
 	if parts[1] != "1" {
 		_ = exec.CommandContext(ctx, tmuxBin, "-S", sock, "last-pane", "-t", tmuxSessionTarget(session)).Run()
-		return true
-	}
-	if parts[2] != "1" {
+	} else if parts[2] != "1" {
 		_ = exec.CommandContext(ctx, tmuxBin, "-S", sock, "last-window", "-t", tmuxSessionTarget(session)).Run()
+	}
+	if len(parts) >= 5 && parts[3] != "" {
+		if idx, perr := strconv.Atoi(strings.TrimSpace(parts[4])); perr == nil && idx != defaultAgentWinIndex {
+			pinAgentWindowToIndex(tmuxBin, sock, session, parts[3], idx, true, false)
+		}
 	}
 	return true
 }
@@ -1016,6 +1175,7 @@ func ensureMainAgentTmux(cfg envCfg, project, root string, pol config.Policy, tm
 		if !p.IsMain {
 			continue
 		}
+		pinAgentWindowToIndex(tmuxBin, sock, project, p.WindowID, p.WindowIndex, p.HasWinIndex, shouldFocus)
 		if !p.Dead && mode != agentTmuxRestart {
 			if shouldFocus {
 				_ = focusTmuxPane(tmuxBin, sock, p.PaneID)
@@ -1030,6 +1190,9 @@ func ensureMainAgentTmux(cfg envCfg, project, root string, pol config.Policy, tm
 		args = append(args, runCmd...)
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		rerr := exec.CommandContext(ctx, tmuxBin, args...).Run()
+		if rerr == nil {
+			_ = exec.CommandContext(ctx, tmuxBin, "-S", sock, "set-option", "-p", "-t", p.PaneID, "remain-on-exit", "on").Run()
+		}
 		cancel()
 		if rerr != nil {
 			return fmt.Errorf("respawn main agent pane %s: %w", p.PaneID, rerr)
@@ -1046,6 +1209,7 @@ func ensureMainAgentTmux(cfg envCfg, project, root string, pol config.Policy, tm
 			if p.PaneID == holder.TmuxPane && !p.Dead {
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				_ = exec.CommandContext(ctx, tmuxBin, "-S", sock, "set-option", "-p", "-t", p.PaneID, agentTmuxPaneOption, "1").Run()
+				_ = exec.CommandContext(ctx, tmuxBin, "-S", sock, "set-option", "-p", "-t", p.PaneID, "remain-on-exit", "on").Run()
 				if mode == agentTmuxRestart {
 					args := []string{"-S", sock, "respawn-pane", "-k", "-t", p.PaneID}
 					if root != "" {
@@ -1055,6 +1219,7 @@ func ensureMainAgentTmux(cfg envCfg, project, root string, pol config.Policy, tm
 					_ = exec.CommandContext(ctx, tmuxBin, args...).Run()
 				}
 				cancel()
+				pinAgentWindowToIndex(tmuxBin, sock, project, p.WindowID, p.WindowIndex, p.HasWinIndex, shouldFocus)
 				if shouldFocus {
 					_ = focusTmuxPane(tmuxBin, sock, p.PaneID)
 				}
@@ -1068,8 +1233,13 @@ func ensureMainAgentTmux(cfg envCfg, project, root string, pol config.Policy, tm
 		return nil
 	}
 
-	// 4. Create dedicated window running `ndi agent run`.
-	args := []string{"-S", sock, "new-window", "-P", "-F", "#{pane_id}\t#{window_id}", "-t", tmuxSessionTarget(project), "-n", winName}
+	// 4. Create dedicated window at index 1 running `ndi agent run --keepalive`.
+	args := []string{
+		"-S", sock, "new-window", "-b",
+		"-P", "-F", "#{pane_id}\t#{window_id}\t#{window_index}",
+		"-t", tmuxWindowTarget(project, defaultAgentWinIndex),
+		"-n", winName,
+	}
 	if !shouldFocus {
 		args = append(args, "-d")
 	}
@@ -1087,7 +1257,7 @@ func ensureMainAgentTmux(cfg envCfg, project, root string, pol config.Policy, tm
 	if err != nil {
 		return fmt.Errorf("tmux new-window: %v (%s)", err, strings.TrimSpace(stderrBuf.String()))
 	}
-	parts := strings.Split(strings.TrimSpace(string(out)), "\t")
+	parts := strings.Split(strings.TrimRight(string(out), "\r\n"), "\t")
 	if len(parts) >= 2 {
 		paneID, winID := parts[0], parts[1]
 		ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
@@ -1095,6 +1265,11 @@ func ensureMainAgentTmux(cfg envCfg, project, root string, pol config.Policy, tm
 		_ = exec.CommandContext(ctx2, tmuxBin, "-S", sock, "set-window-option", "-t", winID, "automatic-rename", "off").Run()
 		_ = exec.CommandContext(ctx2, tmuxBin, "-S", sock, "set-option", "-p", "-t", paneID, agentTmuxPaneOption, "1").Run()
 		_ = exec.CommandContext(ctx2, tmuxBin, "-S", sock, "set-option", "-p", "-t", paneID, "remain-on-exit", "on").Run()
+		if len(parts) >= 3 {
+			if idx, ierr := strconv.Atoi(strings.TrimSpace(parts[2])); ierr == nil && idx != defaultAgentWinIndex {
+				pinAgentWindowToIndex(tmuxBin, sock, project, winID, idx, true, shouldFocus)
+			}
+		}
 	}
 	return nil
 }

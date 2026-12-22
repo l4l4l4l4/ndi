@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -328,7 +332,7 @@ exit 0
 	}
 	log2, _ := os.ReadFile(tmuxLog)
 	s2 := string(log2)
-	if !strings.Contains(s2, "new-window") || !strings.Contains(s2, " -t =demo: ") || !strings.Contains(s2, " -d ") || !strings.Contains(s2, "@ndi_main_agent 1") || !strings.Contains(s2, "remain-on-exit on") {
+	if !strings.Contains(s2, "new-window -b") || !strings.Contains(s2, " -t =demo:1 ") || !strings.Contains(s2, " -d ") || !strings.Contains(s2, "@ndi_main_agent 1") || !strings.Contains(s2, "remain-on-exit on") {
 		t.Fatalf("unexpected tmux commands for ensure-if-exists:\n%s", s2)
 	}
 
@@ -490,5 +494,240 @@ func TestEnsureMainAgentTmuxWindowNamedLikeSession(t *testing.T) {
 	}
 	if got := activeWin(); got != "demo" {
 		t.Fatalf("active window after second toggle = %q, want %q", got, "demo")
+	}
+}
+
+func TestEnsureMainAgentAlwaysWindowOne(t *testing.T) {
+	tmuxBin, err := exec.LookPath("tmux")
+	if err != nil {
+		t.Skip("tmux not installed")
+	}
+
+	home := t.TempDir()
+	projRoot := filepath.Join(home, "demo")
+	_ = os.MkdirAll(projRoot, 0755)
+	binDir := filepath.Join(home, "bin")
+	_ = os.MkdirAll(binDir, 0755)
+
+	fakeNdi := filepath.Join(binDir, "ndi")
+	if err := os.WriteFile(fakeNdi, []byte("#!/bin/sh\nsleep 30\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	sock := filepath.Join(t.TempDir(), "tmux.sock")
+	// Start server with base-index 1 (matching user tmux.conf) and initial shell at window 1.
+	cmd := exec.Command(tmuxBin, "-f", "/dev/null", "-S", sock, "start-server", ";", "set-option", "-g", "base-index", "1", ";", "new-session", "-d", "-s", "demo", "-n", "shell", "-c", projRoot, "sleep 30")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("start tmux server: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	t.Cleanup(func() {
+		_ = exec.Command(tmuxBin, "-S", sock, "kill-server").Run()
+	})
+
+	listWins := func() string {
+		out, err := exec.Command(tmuxBin, "-S", sock, "list-windows", "-t", "=demo:", "-F", "#{window_index}:#{window_name}:active=#{window_active}").Output()
+		if err != nil {
+			t.Fatalf("list-windows: %v", err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	cfg := envCfg{home: home, uid: os.Getuid(), configDir: filepath.Join(home, ".config/ndi")}
+
+	// 1. Fresh project ensure: agent must be created at index 1 (detached), shifting shell to 2 (active).
+	if err := ensureMainAgentTmux(cfg, "demo", projRoot, config.Policy{Agent: "agy-freehand"}, tmuxBin, sock, agentTmuxEnsure, "", "agent", nil); err != nil {
+		t.Fatalf("ensure fresh: %v", err)
+	}
+	if got, want := listWins(), "1:agent:active=0\n2:shell:active=1"; got != want {
+		t.Fatalf("after fresh ensure:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+
+	// 2. Kill shell and move agent to index 2 (simulating stale 2:agent* alone); ensure moves it back to 1.
+	if err := exec.Command(tmuxBin, "-S", sock, "kill-window", "-t", "=demo:2").Run(); err != nil {
+		t.Fatalf("kill shell: %v", err)
+	}
+	if err := exec.Command(tmuxBin, "-S", sock, "move-window", "-s", "=demo:1", "-t", "=demo:2").Run(); err != nil {
+		t.Fatalf("move agent to 2: %v", err)
+	}
+	if err := ensureMainAgentTmux(cfg, "demo", projRoot, config.Policy{Agent: "agy-freehand"}, tmuxBin, sock, agentTmuxEnsure, "", "agent", nil); err != nil {
+		t.Fatalf("ensure lone 2:agent: %v", err)
+	}
+	if got, want := listWins(), "1:agent:active=1"; got != want {
+		t.Fatalf("after healing lone 2:agent:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+
+	// 3. 1:shell (active), 2:agent (inactive) -> ensure moves agent back to 1 while keeping shell active at 2.
+	if err := exec.Command(tmuxBin, "-S", sock, "new-window", "-t", "=demo:2", "-n", "shell", "sleep 30").Run(); err != nil {
+		t.Fatalf("new shell: %v", err)
+	}
+	if err := exec.Command(tmuxBin, "-S", sock, "swap-window", "-s", "=demo:1", "-t", "=demo:2").Run(); err != nil {
+		t.Fatalf("swap to 1:shell 2:agent: %v", err)
+	}
+	if err := exec.Command(tmuxBin, "-S", sock, "select-window", "-t", "=demo:1").Run(); err != nil {
+		t.Fatalf("select shell: %v", err)
+	}
+	if err := ensureMainAgentTmux(cfg, "demo", projRoot, config.Policy{Agent: "agy-freehand"}, tmuxBin, sock, agentTmuxEnsure, "", "agent", nil); err != nil {
+		t.Fatalf("ensure 1:shell 2:agent: %v", err)
+	}
+	if got, want := listWins(), "1:agent:active=0\n2:shell:active=1"; got != want {
+		t.Fatalf("after healing 1:shell(active) 2:agent:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+
+	// 4. 1:shell (inactive), 2:agent (active) -> ensure moves agent back to 1 while keeping agent active.
+	if err := exec.Command(tmuxBin, "-S", sock, "swap-window", "-s", "=demo:1", "-t", "=demo:2").Run(); err != nil {
+		t.Fatalf("swap again: %v", err)
+	}
+	if err := exec.Command(tmuxBin, "-S", sock, "select-window", "-t", "=demo:2").Run(); err != nil {
+		t.Fatalf("select agent at 2: %v", err)
+	}
+	if err := ensureMainAgentTmux(cfg, "demo", projRoot, config.Policy{Agent: "agy-freehand"}, tmuxBin, sock, agentTmuxEnsure, "", "agent", nil); err != nil {
+		t.Fatalf("ensure 1:shell 2:agent(active): %v", err)
+	}
+	if got, want := listWins(), "1:agent:active=1\n2:shell:active=0"; got != want {
+		t.Fatalf("after healing 1:shell 2:agent(active):\ngot:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestKeepaliveHelperProcess(t *testing.T) {
+	if os.Getenv("NDI_TEST_KEEPALIVE_HELPER") != "1" {
+		return
+	}
+	home := os.Getenv("NDI_TEST_HOME")
+	root := os.Getenv("NDI_TEST_ROOT")
+	cfg := envCfg{
+		home:      home,
+		uid:       os.Getuid(),
+		configDir: filepath.Join(home, ".config/ndi"),
+	}
+	os.Exit(runMainAgentKeepalive(cfg, "demo", root, config.Policy{Agent: "agy-freehand"}, "", nil))
+}
+
+func TestRunMainAgentKeepaliveSurvivesSignalsAndResumes(t *testing.T) {
+	home := t.TempDir()
+	projRoot := filepath.Join(home, "proj")
+	_ = os.MkdirAll(projRoot, 0755)
+	binDir := filepath.Join(home, "bin")
+	_ = os.MkdirAll(binDir, 0755)
+	countFile := filepath.Join(home, "runs.log")
+	childPIDFile := filepath.Join(home, "child.pid")
+	childIntFile := filepath.Join(home, "child.int")
+
+	// Fake agent: on run 1 waits for SIGINT (proving child still receives SIGINT
+	// normally across execve despite keepalive catching SIGINT); on run 2 exits immediately.
+	script := fmt.Sprintf(`#!/bin/sh
+echo run >> %s
+if [ ! -f %s ]; then
+  trap 'echo got-int > %s; exit 0' INT
+  echo $$ > %s
+  i=0
+  while [ $i -lt 100 ]; do
+    sleep 0.05
+    i=$((i + 1))
+  done
+  exit 2
+fi
+exit 0
+`, shellQuote(countFile), shellQuote(childIntFile), shellQuote(childIntFile), shellQuote(childPIDFile))
+	if err := os.WriteFile(filepath.Join(binDir, "agy-freehand"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestKeepaliveHelperProcess$")
+	cmd.Env = append(os.Environ(),
+		"NDI_TEST_KEEPALIVE_HELPER=1",
+		"NDI_TEST_HOME="+home,
+		"NDI_TEST_ROOT="+projRoot,
+		"PATH="+binDir+":"+os.Getenv("PATH"),
+		"TMUX=",
+		"TMUX_PANE=",
+	)
+	stdinPipe, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stderrBuf syncBuffer
+	cmd.Stderr = &stderrBuf
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	waitCond := func(desc string, fn func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if fn() {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		_ = cmd.Process.Kill()
+		t.Fatalf("timed out waiting for %s; stderr=%q", desc, stderrBuf.String())
+	}
+
+	// 1. Wait for child agent to start and send SIGINT to child -> must be delivered (not SIG_IGN).
+	var childPID int
+	waitCond("child pid file", func() bool {
+		raw, err := os.ReadFile(childPIDFile)
+		if err != nil {
+			return false
+		}
+		_, err = fmt.Sscanf(strings.TrimSpace(string(raw)), "%d", &childPID)
+		return err == nil && childPID > 0
+	})
+	if err := syscall.Kill(childPID, syscall.SIGINT); err != nil {
+		t.Fatalf("kill child SIGINT: %v", err)
+	}
+	waitCond("first exit prompt", func() bool {
+		return strings.Contains(stderrBuf.String(), "[ndi agent] exited (code 0)")
+	})
+	if _, err := os.Stat(childIntFile); err != nil {
+		t.Fatalf("expected child to receive SIGINT, missing %s", childIntFile)
+	}
+
+	// 2. Send SIGINT (twice) and SIGQUIT to the keepalive wrapper at the prompt: must NOT die!
+	_ = cmd.Process.Signal(syscall.SIGINT)
+	time.Sleep(50 * time.Millisecond)
+	_ = cmd.Process.Signal(syscall.SIGINT)
+	time.Sleep(50 * time.Millisecond)
+	_ = cmd.Process.Signal(syscall.SIGQUIT)
+	time.Sleep(100 * time.Millisecond)
+	if err := syscall.Kill(cmd.Process.Pid, 0); err != nil {
+		t.Fatalf("keepalive process died after SIGINT/SIGQUIT: %v", err)
+	}
+
+	// 3. Press Enter -> resumes agent for a 2nd run.
+	if _, err := stdinPipe.Write([]byte("\n")); err != nil {
+		t.Fatal(err)
+	}
+	waitCond("second agent run", func() bool {
+		raw, err := os.ReadFile(countFile)
+		if err != nil {
+			return false
+		}
+		return strings.Count(string(raw), "run\n") >= 2
+	})
+
+	// 4. Close non-TTY stdin -> exits cleanly.
+	_ = stdinPipe.Close()
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("keepalive Wait() failed: %v; stderr=%q", err, stderrBuf.String())
 	}
 }
