@@ -296,3 +296,42 @@ func TestPickHumanAndAgentInputTimestamps(t *testing.T) {
 		t.Fatalf("lastProjectAgentSessionActivity = %v, want 1797910000", got)
 	}
 }
+
+func TestBrokerPickOpAndDelegation(t *testing.T) {
+	if !shouldFocusAgentOnPick(agentLiveStatus{Alive: true, EffectiveState: "done"}) {
+		t.Fatalf("expected done alive agent to focus")
+	}
+	if !shouldFocusAgentOnPick(agentLiveStatus{Alive: true, EffectiveState: "error"}) {
+		t.Fatalf("expected error alive agent to focus")
+	}
+	if shouldFocusAgentOnPick(agentLiveStatus{Alive: true, EffectiveState: "busy"}) {
+		t.Fatalf("expected busy agent not to auto-focus")
+	}
+	if shouldFocusAgentOnPick(agentLiveStatus{Alive: false, EffectiveState: "done"}) {
+		t.Fatalf("expected dead agent not to auto-focus")
+	}
+
+	tmp := t.TempDir()
+	sock := filepath.Join(tmp, "broker.sock")
+	cfg := envCfg{home: tmp, uid: os.Getuid(), configDir: filepath.Join(tmp, "cfg"), projectsDir: filepath.Join(tmp, "projects")}
+	srv, err := startAgentBroker(cfg, sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	var picked int
+	srv.launchPickFn = func() error {
+		picked++
+		return nil
+	}
+
+	t.Setenv("NDI_SCOPE", "project:caller")
+	t.Setenv("NDI_AGENT_BROKER", sock)
+	if rc := cmdPick(cfg); rc != 0 {
+		t.Fatalf("cmdPick inside NDI_SCOPE returned %d, want 0", rc)
+	}
+	if picked != 1 {
+		t.Fatalf("expected broker launchPickFn to be called once, got %d", picked)
+	}
+}

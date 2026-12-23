@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -414,4 +415,244 @@ func TestFormatPromptHeaderGPU(t *testing.T) {
 	}
 }
 
+func TestThawProjectScopePreservesFrozenMarkerInConfinedScope(t *testing.T) {
+	projTmp := t.TempDir()
+	marker := filepath.Join(projTmp, "frozen")
+	if err := os.WriteFile(marker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("NDI_SCOPE", "project:caller")
+	if thawed := thawProjectScope("target", projTmp); thawed {
+		t.Fatalf("expected thawProjectScope to return false inside NDI_SCOPE")
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("frozen marker must not be removed when NDI_SCOPE is set: %v", err)
+	}
+}
 
+func TestHostRuntimeDirSkipsProjectTmp(t *testing.T) {
+	cfg := envCfg{uid: 1000}
+	t.Setenv("XDG_RUNTIME_DIR", "/tmp/ndi/project-caller/run")
+	if got := hostRuntimeDir(cfg); got != "/run/user/1000" {
+		t.Fatalf("got %q, want /run/user/1000", got)
+	}
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	if got := hostRuntimeDir(cfg); got != "/run/user/1000" {
+		t.Fatalf("got %q, want /run/user/1000", got)
+	}
+	t.Setenv("XDG_RUNTIME_DIR", "/run/user/2000")
+	if got := hostRuntimeDir(cfg); got != "/run/user/2000" {
+		t.Fatalf("got %q, want /run/user/2000", got)
+	}
+}
+
+func TestEnsureProjectScopeRaces(t *testing.T) {
+	t.Run("post-thaw dying tmux recovers with new scope", func(t *testing.T) {
+		now := time.Unix(1700000000, 0)
+		hasCalls := 0
+		alive := false
+		stateSeq := []string{"deactivating", "deactivating", "inactive"}
+		stateIdx := 0
+		starts := 0
+
+		ops := projectScopeOps{
+			hasSession: func(_, _ string) bool {
+				hasCalls++
+				if hasCalls == 1 {
+					return true // briefly alive right after thaw, then dies during settle
+				}
+				return alive
+			},
+			activeState: func(string) string {
+				if stateIdx < len(stateSeq) {
+					s := stateSeq[stateIdx]
+					stateIdx++
+					return s
+				}
+				return "inactive"
+			},
+			resetFailed: func(string) {},
+			startScopedTmux: func(string) (string, error) {
+				starts++
+				alive = true
+				return "", nil
+			},
+			sleep: func(d time.Duration) { now = now.Add(d) },
+			now:   func() time.Time { return now },
+		}
+
+		started, err := ensureProjectScopeWithOps(ops, "demo", "/tmp/fake.sock", true)
+		if err != nil || !started {
+			t.Fatalf("got (%v, %v), want (true, nil)", started, err)
+		}
+		if starts != 1 {
+			t.Fatalf("expected 1 scoped start, got %d", starts)
+		}
+	})
+
+	t.Run("retries on transient Unit already exists", func(t *testing.T) {
+		now := time.Unix(1700000000, 0)
+		alive := false
+		attempts := 0
+
+		ops := projectScopeOps{
+			hasSession:  func(_, _ string) bool { return alive },
+			activeState: func(string) string { return "inactive" },
+			resetFailed: func(string) {},
+			startScopedTmux: func(string) (string, error) {
+				attempts++
+				if attempts == 1 {
+					return "Failed to start transient scope unit: Unit ndi-project-demo.scope already exists.", errors.New("exit status 1")
+				}
+				alive = true
+				return "", nil
+			},
+			sleep: func(d time.Duration) { now = now.Add(d) },
+			now:   func() time.Time { return now },
+		}
+
+		started, err := ensureProjectScopeWithOps(ops, "demo", "/tmp/fake.sock", false)
+		if err != nil || !started {
+			t.Fatalf("got (%v, %v), want (true, nil)", started, err)
+		}
+		if attempts != 2 {
+			t.Fatalf("expected 2 attempts, got %d", attempts)
+		}
+	})
+
+	t.Run("stops stuck active scope with dead tmux", func(t *testing.T) {
+		now := time.Unix(1700000000, 0)
+		alive := false
+		scopeState := "active"
+		stopped := 0
+
+		ops := projectScopeOps{
+			hasSession:  func(_, _ string) bool { return alive },
+			activeState: func(string) string { return scopeState },
+			stopScope: func(string) {
+				stopped++
+				scopeState = "inactive"
+			},
+			resetFailed: func(string) {},
+			startScopedTmux: func(string) (string, error) {
+				if scopeState != "inactive" {
+					return "Unit already exists", errors.New("exit status 1")
+				}
+				alive = true
+				return "", nil
+			},
+			sleep: func(d time.Duration) { now = now.Add(d) },
+			now:   func() time.Time { return now },
+		}
+
+		started, err := ensureProjectScopeWithOps(ops, "demo", "/tmp/fake.sock", false)
+		if err != nil || !started {
+			t.Fatalf("got (%v, %v), want (true, nil)", started, err)
+		}
+		if stopped != 1 {
+			t.Fatalf("expected stale scope to be stopped once, got %d", stopped)
+		}
+	})
+
+	t.Run("falls back to direct tmux when systemd-run fails", func(t *testing.T) {
+		now := time.Unix(1700000000, 0)
+		alive := false
+		directCalls := 0
+
+		ops := projectScopeOps{
+			hasSession:  func(_, _ string) bool { return alive },
+			activeState: func(string) string { return "inactive" },
+			startScopedTmux: func(string) (string, error) {
+				return "Failed to connect to bus", errors.New("exit status 1")
+			},
+			startDirectTmux: func() error {
+				directCalls++
+				alive = true
+				return nil
+			},
+			sleep: func(d time.Duration) { now = now.Add(d) },
+			now:   func() time.Time { return now },
+		}
+
+		started, err := ensureProjectScopeWithOps(ops, "demo", "/tmp/fake.sock", false)
+		if err != nil || started {
+			t.Fatalf("got (%v, %v), want (false, nil)", started, err)
+		}
+		if directCalls != 1 {
+			t.Fatalf("expected 1 direct tmux fallback, got %d", directCalls)
+		}
+	})
+
+	t.Run("returns error when both scoped and direct tmux fail", func(t *testing.T) {
+		now := time.Unix(1700000000, 0)
+		ops := projectScopeOps{
+			hasSession:  func(_, _ string) bool { return false },
+			activeState: func(string) string { return "inactive" },
+			startScopedTmux: func(string) (string, error) {
+				return "Unit already exists", errors.New("exit status 1")
+			},
+			startDirectTmux: func() error { return errors.New("tmux failed") },
+			sleep:           func(d time.Duration) { now = now.Add(d) },
+			now:             func() time.Time { return now },
+		}
+
+		if _, err := ensureProjectScopeWithOps(ops, "demo", "/tmp/fake.sock", false); err == nil {
+			t.Fatalf("expected non-nil error when tmux cannot be started")
+		}
+	})
+}
+
+func TestParseSwayFocusSuccess(t *testing.T) {
+	if !parseSwayFocusSuccess([]byte(`[{"success":true}]`)) {
+		t.Fatalf("expected success=true to pass")
+	}
+	for _, raw := range []string{
+		`[]`,
+		`[{"success":false,"error":"not found"}]`,
+		`[{"success":true},{"success":false}]`,
+		`not json`,
+	} {
+		if parseSwayFocusSuccess([]byte(raw)) {
+			t.Fatalf("expected %s to return false", raw)
+		}
+	}
+}
+
+func TestShouldRetryFastFootExit(t *testing.T) {
+	if !shouldRetryFastFootExit(50*time.Millisecond, func() bool { return false }) {
+		t.Fatalf("expected fast exit with dead tmux session to retry")
+	}
+	if shouldRetryFastFootExit(50*time.Millisecond, func() bool { return true }) {
+		t.Fatalf("expected fast exit with live tmux session not to retry")
+	}
+	if shouldRetryFastFootExit(2*time.Second, func() bool { return false }) {
+		t.Fatalf("expected normal-duration exit not to retry")
+	}
+}
+
+func TestAcquireProjectLaunchLockSerializes(t *testing.T) {
+	dir := t.TempDir()
+	unlock1, err := acquireProjectLaunchLock(dir, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acquired2 := make(chan struct{})
+	go func() {
+		unlock2, err := acquireProjectLaunchLock(dir, 2*time.Second)
+		if err == nil {
+			close(acquired2)
+			unlock2()
+		}
+	}()
+	select {
+	case <-acquired2:
+		t.Fatalf("second locker acquired lock before first released it")
+	case <-time.After(80 * time.Millisecond):
+	}
+	unlock1()
+	select {
+	case <-acquired2:
+	case <-time.After(time.Second):
+		t.Fatalf("second locker did not acquire lock after release")
+	}
+}

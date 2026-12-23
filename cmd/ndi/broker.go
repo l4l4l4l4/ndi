@@ -368,6 +368,23 @@ func clipOneLine(s string, maxRunes int) string {
 	return strings.TrimSpace(string(r[:maxRunes-1])) + "…"
 }
 
+func shouldFocusAgentOnPick(st agentLiveStatus) bool {
+	return st.Alive && (st.EffectiveState == "done" || st.EffectiveState == "error")
+}
+
+func delegatePickToBroker(cfg envCfg) int {
+	resp, err := brokerRPC(cfg, brokerReq{Op: "pick"}, 10*time.Second)
+	if err != nil {
+		notifyError(fmt.Sprintf("ndi pick: cannot delegate from inside %s: %v", os.Getenv("NDI_SCOPE"), err))
+		return 1
+	}
+	if !resp.OK {
+		notifyError(fmt.Sprintf("ndi pick: broker rejected pick: %s", resp.Error))
+		return 1
+	}
+	return 0
+}
+
 func formatPickProjectLine(it projItem, st agentLiveStatus, _ string) string {
 	age := formatHumanAge(statusLastInputTS(st))
 	withAge := func(prefix string) string {
@@ -433,9 +450,10 @@ type agentBroker struct {
 	ln       *net.UnixListener
 
 	// Injectable hooks for deterministic unit tests
-	authorizeFn func(pid uint32, op, target, preview string) (brokerAuthResult, error)
-	ensureFn    func(target string) error
-	targetSock  func(target string) string
+	authorizeFn  func(pid uint32, op, target, preview string) (brokerAuthResult, error)
+	ensureFn     func(target string) error
+	targetSock   func(target string) string
+	launchPickFn func() error
 
 	mu      sync.Mutex
 	waiting map[string]string // caller -> target for active synchronous ask
@@ -465,6 +483,7 @@ func startAgentBroker(cfg envCfg, sockPath string) (*agentBroker, error) {
 	b.authorizeFn = b.authorizeViaDaemon
 	b.ensureFn = b.ensureTargetProject
 	b.targetSock = projectMainSockPath
+	b.launchPickFn = b.launchPick
 	b.wg.Add(1)
 	go b.acceptLoop()
 	return b, nil
@@ -565,6 +584,26 @@ func (b *agentBroker) projectKnown(target string) bool {
 		}
 	}
 	return false
+}
+
+func (b *agentBroker) launchPick() error {
+	exe, err := os.Executable()
+	if err != nil || exe == "" {
+		exe = ndiSelfCommand()
+	}
+	cmd := exec.Command(exe, "pick")
+	env := unsetEnv(os.Environ(), "NDI_SCOPE")
+	env = unsetEnv(env, "NDI_PROJECT")
+	env = unsetEnv(env, "NDI_PROJECT_ROOT")
+	cmd.Env = env
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("launch ndi pick: %w", err)
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
 }
 
 func (b *agentBroker) ensureTargetProject(target string) error {
@@ -694,6 +733,14 @@ func (b *agentBroker) serveConn(c *net.UnixConn) {
 	}
 
 	switch req.Op {
+	case "pick":
+		if err := b.launchPickFn(); err != nil {
+			writeBrokerResp(c, brokerResp{OK: false, Error: err.Error()})
+			return
+		}
+		writeBrokerResp(c, brokerResp{OK: true})
+		return
+
 	case "list":
 		items := discoverProjects(b.cfg)
 		statuses := make(map[string]agentLiveStatus, len(items))

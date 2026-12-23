@@ -1274,15 +1274,20 @@ func ensureMainAgentTmux(cfg envCfg, project, root string, pol config.Policy, tm
 	return nil
 }
 
-// ensureProjectMainAgent ensures the project's permanent detached `agent` window
-// exists inside its tmux session whenever an agent driver is configured.
-func ensureProjectMainAgent(cfg envCfg, project, root string, pol config.Policy, tmuxBin, tmuxSock string) {
+// ensureProjectMainAgent ensures the project's permanent `agent` window exists
+// inside its tmux session whenever an agent driver is configured. When focus is
+// true, it also switches the tmux session to the main agent window/pane.
+func ensureProjectMainAgent(cfg envCfg, project, root string, pol config.Policy, tmuxBin, tmuxSock string, focus bool) {
 	stateDir := projectStateDir(cfg, project)
 	st, _ := loadAgentState(stateDir)
 	if _, err := resolveAgentDriver(pol, st, ""); err != nil {
 		return
 	}
-	_ = ensureMainAgentTmux(cfg, project, root, pol, tmuxBin, tmuxSock, agentTmuxEnsure, "", defaultAgentWinName, nil)
+	mode := agentTmuxEnsure
+	if focus {
+		mode = agentTmuxFocus
+	}
+	_ = ensureMainAgentTmux(cfg, project, root, pol, tmuxBin, tmuxSock, mode, "", defaultAgentWinName, nil)
 }
 
 // --- CLI entrypoint ---

@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -267,10 +268,7 @@ func runFuzzel(ctx context.Context, lockName string, args []string, stdin string
 	_ = os.MkdirAll(privRT, 0700)
 	// Symlink WAYLAND_DISPLAY socket into the private runtime dir so fuzzel connects to Sway.
 	if wd := os.Getenv("WAYLAND_DISPLAY"); wd != "" && !filepath.IsAbs(wd) {
-		target := filepath.Join(rt, wd)
-		link := filepath.Join(privRT, wd)
-		_ = os.Remove(link)
-		_ = os.Symlink(target, link)
+		ensureSymlink(filepath.Join(rt, wd), filepath.Join(privRT, wd))
 	}
 	cleanArgs := make([]string, len(args))
 	for i, a := range args {
@@ -405,18 +403,30 @@ func unixSocketAlive(path string) bool {
 // setupIsolatedRuntimeDir prepares a per-project or per-app XDG_RUNTIME_DIR
 // under /tmp/ndi so tools (nvim, gamescope, xkbcomp) never create files in host
 // /run/user/<uid>, while symlinking requested host Wayland/PipeWire/Pulse sockets.
+func ensureSymlink(target, link string) {
+	if cur, err := os.Readlink(link); err == nil && cur == target {
+		return
+	}
+	_ = os.Remove(link)
+	_ = os.Symlink(target, link)
+}
+
+func hostRuntimeDir(cfg envCfg) string {
+	rt := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR"))
+	if rt == "" || isUnderDir(rt, "/tmp/ndi") || filepath.Clean(rt) == "/tmp/ndi" {
+		return fmt.Sprintf("/run/user/%d", cfg.uid)
+	}
+	return rt
+}
+
 func setupIsolatedRuntimeDir(rtDir, hostRT, waylandDisplay string, pipewire, pulse bool) {
 	_ = os.MkdirAll(rtDir, 0700)
 	if waylandDisplay != "" && !filepath.IsAbs(waylandDisplay) {
-		link := filepath.Join(rtDir, waylandDisplay)
-		_ = os.Remove(link)
-		_ = os.Symlink(filepath.Join(hostRT, waylandDisplay), link)
+		ensureSymlink(filepath.Join(hostRT, waylandDisplay), filepath.Join(rtDir, waylandDisplay))
 	}
 	if pipewire {
 		if src := filepath.Join(hostRT, "pipewire-0"); func() bool { _, err := os.Stat(src); return err == nil }() {
-			link := filepath.Join(rtDir, "pipewire-0")
-			_ = os.Remove(link)
-			_ = os.Symlink(src, link)
+			ensureSymlink(src, filepath.Join(rtDir, "pipewire-0"))
 		}
 	}
 	// libpulse calls pa_make_secure_dir(XDG_RUNTIME_DIR/pulse) with O_NOFOLLOW,
@@ -428,9 +438,7 @@ func setupIsolatedRuntimeDir(rtDir, hostRT, waylandDisplay string, pipewire, pul
 				_ = os.Remove(pulseDir)
 			}
 			_ = os.MkdirAll(pulseDir, 0700)
-			link := filepath.Join(pulseDir, "native")
-			_ = os.Remove(link)
-			_ = os.Symlink(src, link)
+			ensureSymlink(src, filepath.Join(pulseDir, "native"))
 		}
 	}
 }
@@ -1439,6 +1447,7 @@ func ensureProjectConfig(cfg envCfg, name, rootOverride string) (string, string,
 func cmdProject(cfg envCfg, args []string) int {
 	gui := false
 	ensureOnly := false
+	focusAgent := false
 	cliHostLocalhost := false
 	var cliProxies []string
 	var cliProxyLists []string
@@ -1449,6 +1458,9 @@ func cmdProject(cfg envCfg, args []string) int {
 			args = args[1:]
 		case "--ensure":
 			ensureOnly = true
+			args = args[1:]
+		case "--focus-agent":
+			focusAgent = true
 			args = args[1:]
 		case "--host-localhost":
 			cliHostLocalhost = true
@@ -1473,7 +1485,7 @@ func cmdProject(cfg envCfg, args []string) int {
 	}
 doneFlags:
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "usage: ndi project [--gui] [--host-localhost] [--proxy <spec>] [--proxy-list <file>] <name> [-- command [args...]]")
+		fmt.Fprintln(os.Stderr, "usage: ndi project [--gui] [--ensure] [--focus-agent] [--host-localhost] [--proxy <spec>] [--proxy-list <file>] <name> [-- command [args...]]")
 		return 2
 	}
 	rawName := args[0]
@@ -1542,8 +1554,16 @@ doneFlags:
 	touchMRU(cfg, name)
 
 	tmuxSock := filepath.Join(projTmp, fmt.Sprintf("tmux-%d", cfg.uid), "default")
-	if len(cmdArgs) == 0 && cfg.suspendTimeout > 0 {
-		thawProjectScope(name, projTmp)
+	unlockLaunch := func() {}
+	wasFrozen := false
+	if len(cmdArgs) == 0 {
+		if u, lerr := acquireProjectLaunchLock(projTmp, 10*time.Second); lerr == nil {
+			unlockLaunch = u
+		}
+		defer unlockLaunch()
+		if cfg.suspendTimeout > 0 || exists(filepath.Join(projTmp, "frozen")) {
+			wasFrozen = thawProjectScope(name, projTmp)
+		}
 	}
 
 	hostLocalhost := pol.HostLocalhost || cliHostLocalhost
@@ -1577,10 +1597,7 @@ doneFlags:
 	// Isolate XDG_RUNTIME_DIR per project so tools like nvim create their RPC
 	// sockets inside projTmp/run instead of locking host /run/user/<uid>.
 	// Symlink Wayland/audio sockets from host runtime dir so clipboard/audio work.
-	hostRT := os.Getenv("XDG_RUNTIME_DIR")
-	if hostRT == "" {
-		hostRT = fmt.Sprintf("/run/user/%d", cfg.uid)
-	}
+	hostRT := hostRuntimeDir(cfg)
 	setupIsolatedRuntimeDir(projRT, hostRT, os.Getenv("WAYLAND_DISPLAY"), true, true)
 	projGnupg := filepath.Join(projTmp, "gnupg")
 	gpgProxySock := filepath.Join(hostRT, "ndi-gpg-agent.sock")
@@ -1687,31 +1704,11 @@ doneFlags:
 			return 1
 		}
 	}
-	if cfg.suspendTimeout > 0 || ensureOnly {
-		_, err := ensureProjectScope(cfg, name, root, dom, projTmp, npDir, env, texecBin, tmuxBin, nsPID)
-		if err != nil {
-			notifyError(fmt.Sprintf("ndi: project %s: %v", name, err))
-			return 1
-		}
-		ensureProjectMainAgent(cfg, name, root, pol, tmuxBin, tmuxSock)
-	} else {
-		if !unixSocketAlive(tmuxSock) {
-			detachArgs := []string{texecBin, tomoyo.SelfDomainPath, dom, "--", tmuxBin, "new-session", "-d", "-s", name, "-c", root}
-			if nsPID > 0 {
-				var werr error
-				detachArgs, werr = wrapWithNetns(npDir, nsPID, detachArgs)
-				if werr != nil {
-					notifyError(fmt.Sprintf("ndi: project %s: %v", name, werr))
-					return 1
-				}
-			}
-			dcmd := exec.Command(detachArgs[0], detachArgs[1:]...)
-			dcmd.Dir = root
-			dcmd.Env = env
-			_ = dcmd.Run()
-		}
-		ensureProjectMainAgent(cfg, name, root, pol, tmuxBin, tmuxSock)
+	if err := prepareProjectSession(cfg, name, root, dom, projTmp, npDir, pol, env, texecBin, tmuxBin, tmuxSock, nsPID, ensureOnly, focusAgent, wasFrozen); err != nil {
+		notifyError(fmt.Sprintf("ndi: project %s: %v", name, err))
+		return 1
 	}
+	unlockLaunch()
 	if ensureOnly {
 		return 0
 	}
@@ -1729,7 +1726,7 @@ doneFlags:
 	// If a Sway foot window for this project is already open, focus it instead of spawning a duplicate.
 	isTTY := isTerminal(os.Stdin.Fd()) && isTerminal(os.Stdout.Fd())
 	if (gui || !isTTY) && os.Getenv("WAYLAND_DISPLAY") != "" {
-		if focusExistingProjectWindow(name) {
+		if focusExistingProjectWindow(cfg, name) {
 			return 0
 		}
 		footBin, err := exec.LookPath("foot")
@@ -1737,28 +1734,51 @@ doneFlags:
 			notifyError("ndi: foot not found in PATH")
 			return 1
 		}
-		footArgs := append([]string{
-			"--working-directory=" + root,
-			"--title=ndi: " + name,
-			"-e",
-		}, tmuxArgs...)
-		cmd := exec.Command(footBin, footArgs...)
-		cmd.Env = env
-		if proxyClean == nil && cfg.suspendTimeout <= 0 {
-			if err := cmd.Start(); err != nil {
-				notifyError(fmt.Sprintf("ndi: launch foot: %v", err))
+		retried := false
+		for {
+			footArgs := append([]string{
+				"--working-directory=" + root,
+				"--title=ndi: " + name,
+				"-e",
+			}, tmuxArgs...)
+			cmd := exec.Command(footBin, footArgs...)
+			cmd.Env = env
+			if proxyClean == nil && cfg.suspendTimeout <= 0 {
+				if err := cmd.Start(); err != nil {
+					notifyError(fmt.Sprintf("ndi: launch foot: %v", err))
+					return 1
+				}
+				return 0
+			}
+			started := time.Now()
+			err = cmd.Run()
+			if !retried && shouldRetryFastFootExit(time.Since(started), func() bool { return tmuxHasSession(tmuxBin, tmuxSock, name) }) {
+				retried = true
+				fmt.Fprintf(os.Stderr, "ndi: foot exited after %v with dead tmux session %q; recovering once\n", time.Since(started).Round(time.Millisecond), name)
+				reUnlock := func() {}
+				if u, lerr := acquireProjectLaunchLock(projTmp, 10*time.Second); lerr == nil {
+					reUnlock = u
+				}
+				reFrozen := false
+				if cfg.suspendTimeout > 0 || exists(filepath.Join(projTmp, "frozen")) {
+					reFrozen = thawProjectScope(name, projTmp)
+				}
+				perr := prepareProjectSession(cfg, name, root, dom, projTmp, npDir, pol, env, texecBin, tmuxBin, tmuxSock, nsPID, ensureOnly, focusAgent, reFrozen)
+				reUnlock()
+				if perr == nil {
+					continue
+				}
+				notifyError(fmt.Sprintf("ndi: project %s recovery failed: %v", name, perr))
+				return 1
+			}
+			if cfg.suspendTimeout > 0 {
+				scheduleProjectFreeze(cfg, name, projTmp, tmuxBin)
+			}
+			if err != nil {
 				return 1
 			}
 			return 0
 		}
-		err = cmd.Run()
-		if cfg.suspendTimeout > 0 {
-			scheduleProjectFreeze(cfg, name, projTmp, tmuxBin)
-		}
-		if err != nil {
-			return 1
-		}
-		return 0
 	}
 
 	_ = os.Chdir(root)
@@ -1779,46 +1799,318 @@ doneFlags:
 	return 0
 }
 
-func projectScopeUnit(name string) string   { return "ndi-project-" + name + ".scope" }
-func projectFreezeUnit(name string) string  { return "ndi-freeze-" + name }
-func projectFreezeTimer(name string) string { return projectFreezeUnit(name) + ".timer" }
+func projectScopeUnit(name string) string     { return "ndi-project-" + name + ".scope" }
+func projectFreezeUnit(name string) string    { return "ndi-freeze-" + name }
+func projectFreezeTimer(name string) string   { return projectFreezeUnit(name) + ".timer" }
+func projectFreezeService(name string) string { return projectFreezeUnit(name) + ".service" }
 
-func thawProjectScope(name, projTmp string) {
-	_ = os.Remove(filepath.Join(projTmp, "frozen"))
+func acquireProjectLaunchLock(projTmp string, timeout time.Duration) (func(), error) {
+	if err := os.MkdirAll(projTmp, 0700); err != nil {
+		return func() {}, err
+	}
+	lockPath := filepath.Join(projTmp, "launch.lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return func() {}, err
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+					_ = f.Close()
+				})
+			}, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			_ = f.Close()
+			return func() {}, err
+		}
+		if time.Now().After(deadline) {
+			_ = f.Close()
+			return func() {}, fmt.Errorf("timed out waiting for launch lock %s", lockPath)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func shouldRetryFastFootExit(elapsed time.Duration, sessionAlive func() bool) bool {
+	if elapsed >= time.Second {
+		return false
+	}
+	return !sessionAlive()
+}
+
+func tmuxHasSession(tmuxBin, sock, name string) bool {
+	if _, err := os.Stat(sock); err != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, tmuxBin, "-S", sock, "has-session", "-t", "="+name).Run() == nil
+}
+
+func tmuxServerAlive(tmuxBin, sock string) bool {
+	if _, err := os.Stat(sock); err != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, tmuxBin, "-S", sock, "list-sessions").Run() == nil
+}
+
+func waitForTmuxSession(tmuxBin, sock, name string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if tmuxHasSession(tmuxBin, sock, name) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func systemctlUserProp(sc, unit, prop string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, sc, "--user", "show", "-p", prop, "--value", unit).Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func waitScopeThawed(sc, scope string, timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for {
+		fs := systemctlUserProp(sc, scope, "FreezerState")
+		if fs != "frozen" && fs != "freezing" && fs != "thawing" {
+			return
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func prepareProjectSession(cfg envCfg, name, root, dom, projTmp, npDir string, pol config.Policy, env []string, texecBin, tmuxBin, tmuxSock string, nsPID int, ensureOnly, focusAgent, wasFrozen bool) error {
+	if cfg.suspendTimeout > 0 || ensureOnly {
+		if _, err := ensureProjectScope(cfg, name, root, dom, projTmp, npDir, env, texecBin, tmuxBin, nsPID, wasFrozen); err != nil {
+			return err
+		}
+	} else if !tmuxHasSession(tmuxBin, tmuxSock, name) {
+		detachArgs := []string{texecBin, tomoyo.SelfDomainPath, dom, "--", tmuxBin, "new-session", "-d", "-s", name, "-c", root}
+		if nsPID > 0 {
+			var werr error
+			detachArgs, werr = wrapWithNetns(npDir, nsPID, detachArgs)
+			if werr != nil {
+				return werr
+			}
+		}
+		dcmd := exec.Command(detachArgs[0], detachArgs[1:]...)
+		dcmd.Dir = root
+		dcmd.Env = env
+		if err := dcmd.Run(); err != nil {
+			return fmt.Errorf("start tmux session %q: %w", name, err)
+		}
+		if !waitForTmuxSession(tmuxBin, tmuxSock, name, 3*time.Second) {
+			return fmt.Errorf("tmux session %q did not become ready", name)
+		}
+	}
+	ensureProjectMainAgent(cfg, name, root, pol, tmuxBin, tmuxSock, focusAgent)
+	if focusAgent {
+		ackProjectAgentStatus(name)
+	}
+	return nil
+}
+
+func thawProjectScope(name, projTmp string) bool {
 	if os.Getenv("NDI_SCOPE") != "" {
-		return
+		return false
 	}
 	sc, err := exec.LookPath("systemctl")
 	if err != nil {
-		return
+		return false
 	}
+	marker := filepath.Join(projTmp, "frozen")
 	scope := projectScopeUnit(name)
-	_ = exec.Command(sc, "--user", "stop", projectFreezeTimer(name)).Run()
+	wasFrozen := exists(marker)
+	if !wasFrozen {
+		fs := systemctlUserProp(sc, scope, "FreezerState")
+		wasFrozen = fs == "frozen" || fs == "freezing" || fs == "thawing"
+	}
+	_ = exec.Command(sc, "--user", "stop", projectFreezeTimer(name), projectFreezeService(name)).Run()
 	_ = exec.Command(sc, "--user", "set-property", scope, "MemoryHigh=infinity").Run()
 	_ = exec.Command(sc, "--user", "thaw", scope).Run()
+	if wasFrozen {
+		waitScopeThawed(sc, scope, 2*time.Second)
+	}
+	_ = os.Remove(marker)
+	return wasFrozen
 }
 
-func ensureProjectScope(cfg envCfg, name, root, dom, projTmp, npDir string, projEnv []string, texecBin, tmuxBin string, nsPID int) (bool, error) {
+type projectScopeOps struct {
+	hasSession      func(sock, name string) bool
+	serverAlive     func(sock string) bool
+	activeState     func(scope string) string
+	stopScope       func(scope string)
+	resetFailed     func(scope string)
+	startScopedTmux func(scope string) (string, error)
+	startDirectTmux func() error
+	sleep           func(time.Duration)
+	now             func() time.Time
+	postThawSettle  time.Duration
+	activeGraceWait time.Duration
+	deactivateWait  time.Duration
+	tmuxReadyWait   time.Duration
+}
+
+func waitUntilScope(ops projectScopeOps, timeout time.Duration, pred func() bool) bool {
+	deadline := ops.now().Add(timeout)
+	for {
+		if pred() {
+			return true
+		}
+		if !ops.now().Before(deadline) {
+			return false
+		}
+		ops.sleep(25 * time.Millisecond)
+	}
+}
+
+func ensureProjectScopeWithOps(ops projectScopeOps, name, sock string, wasFrozen bool) (bool, error) {
+	if ops.sleep == nil {
+		ops.sleep = time.Sleep
+	}
+	if ops.now == nil {
+		ops.now = time.Now
+	}
+	if ops.postThawSettle <= 0 {
+		ops.postThawSettle = 100 * time.Millisecond
+	}
+	if ops.activeGraceWait <= 0 {
+		ops.activeGraceWait = 500 * time.Millisecond
+	}
+	if ops.deactivateWait <= 0 {
+		ops.deactivateWait = 3 * time.Second
+	}
+	if ops.tmuxReadyWait <= 0 {
+		ops.tmuxReadyWait = 3 * time.Second
+	}
+
+	if ops.hasSession(sock, name) {
+		if !wasFrozen {
+			return false, nil
+		}
+		// A freshly thawed tmux server can exit 10-50ms after thaw if its panes
+		// died or a signal was queued while frozen. Verify it stays alive.
+		ops.sleep(ops.postThawSettle)
+		if ops.hasSession(sock, name) {
+			return false, nil
+		}
+	}
+
+	if ops.serverAlive != nil && ops.serverAlive(sock) && ops.startDirectTmux != nil {
+		if err := ops.startDirectTmux(); err == nil && waitUntilScope(ops, ops.tmuxReadyWait, func() bool { return ops.hasSession(sock, name) }) {
+			return false, nil
+		}
+	}
+
+	scope := projectScopeUnit(name)
+	var lastErr error
+	var lastStderr string
+
+	if ops.startScopedTmux != nil {
+		const maxAttempts = 3
+		for attempt := 0; attempt < maxAttempts; attempt++ {
+			if ops.activeState != nil {
+				state := ops.activeState(scope)
+				if state == "deactivating" || state == "activating" {
+					waitUntilScope(ops, ops.deactivateWait, func() bool {
+						s := ops.activeState(scope)
+						return s != "deactivating" && s != "activating"
+					})
+					state = ops.activeState(scope)
+				}
+				if state == "active" {
+					// Scope is still active while tmux is unreachable: wait briefly
+					// for either a dying scope to finish exiting or tmux to respond.
+					settled := waitUntilScope(ops, ops.activeGraceWait, func() bool {
+						if ops.hasSession(sock, name) {
+							return true
+						}
+						s := ops.activeState(scope)
+						return s != "active" && s != "deactivating" && s != "activating"
+					})
+					if ops.hasSession(sock, name) {
+						return false, nil
+					}
+					state = ops.activeState(scope)
+					if !settled && (state == "active" || state == "deactivating") && ops.stopScope != nil {
+						ops.stopScope(scope)
+						waitUntilScope(ops, ops.deactivateWait, func() bool {
+							s := ops.activeState(scope)
+							return s != "active" && s != "deactivating" && s != "activating"
+						})
+					}
+				}
+			}
+
+			if ops.resetFailed != nil {
+				ops.resetFailed(scope)
+			}
+
+			stderr, err := ops.startScopedTmux(scope)
+			if err == nil {
+				if waitUntilScope(ops, ops.tmuxReadyWait, func() bool { return ops.hasSession(sock, name) }) {
+					return true, nil
+				}
+				lastErr = fmt.Errorf("tmux session %q did not become ready after starting %s", name, scope)
+				lastStderr = stderr
+			} else {
+				lastErr = err
+				lastStderr = stderr
+			}
+
+			if ops.hasSession(sock, name) {
+				return false, nil
+			}
+			if attempt+1 < maxAttempts {
+				ops.sleep(100 * time.Millisecond)
+			}
+		}
+	}
+
+	// Fallback to starting a detached tmux session directly so the project still opens cleanly.
+	if ops.startDirectTmux != nil {
+		if derr := ops.startDirectTmux(); derr == nil && waitUntilScope(ops, ops.tmuxReadyWait, func() bool { return ops.hasSession(sock, name) }) {
+			if lastErr != nil {
+				fmt.Fprintf(os.Stderr, "ndi: warning: failed to start %s (%v: %s); fell back to direct tmux session\n", scope, lastErr, strings.TrimSpace(lastStderr))
+			}
+			return false, nil
+		}
+	}
+
+	if lastErr == nil {
+		return false, fmt.Errorf("failed to start tmux session %q", name)
+	}
+	if strings.TrimSpace(lastStderr) != "" {
+		return false, fmt.Errorf("failed to start %s: %v (%s)", scope, lastErr, strings.TrimSpace(lastStderr))
+	}
+	return false, fmt.Errorf("failed to start %s: %v", scope, lastErr)
+}
+
+func ensureProjectScope(cfg envCfg, name, root, dom, projTmp, npDir string, projEnv []string, texecBin, tmuxBin string, nsPID int, wasFrozen bool) (bool, error) {
 	if os.Getenv("NDI_SCOPE") != "" {
 		return false, nil
 	}
 	sock := filepath.Join(projTmp, fmt.Sprintf("tmux-%d", cfg.uid), "default")
-	if _, err := os.Stat(sock); err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		alive := exec.CommandContext(ctx, tmuxBin, "-S", sock, "list-sessions").Run() == nil
-		cancel()
-		if alive {
-			return false, nil
-		}
-	}
-	srun, err := exec.LookPath("systemd-run")
-	if err != nil {
-		return false, nil
-	}
-	envBin, err := exec.LookPath("env")
-	if err != nil {
-		return false, nil
-	}
 	innerCmd := []string{
 		texecBin, tomoyo.SelfDomainPath, dom, "--",
 		tmuxBin, "new-session", "-d", "-s", name, "-c", root,
@@ -1830,29 +2122,54 @@ func ensureProjectScope(cfg envCfg, name, root, dom, projTmp, npDir string, proj
 		}
 		innerCmd = wrapped
 	}
-	args := []string{
-		"--user", "--scope", "--collect", "--quiet",
-		"--unit=" + strings.TrimSuffix(projectScopeUnit(name), ".scope"),
-		"--property=MemoryAccounting=yes",
-		"--description=ndi project: " + name,
-		"--",
-		envBin, "-i",
+
+	sc, _ := exec.LookPath("systemctl")
+	srun, srunErr := exec.LookPath("systemd-run")
+	envBin, envErr := exec.LookPath("env")
+
+	ops := projectScopeOps{
+		hasSession:  func(s, n string) bool { return tmuxHasSession(tmuxBin, s, n) },
+		serverAlive: func(s string) bool { return tmuxServerAlive(tmuxBin, s) },
+		startDirectTmux: func() error {
+			cmd := exec.Command(innerCmd[0], innerCmd[1:]...)
+			cmd.Dir = root
+			cmd.Env = projEnv
+			return cmd.Run()
+		},
 	}
-	if sc, serr := exec.LookPath("systemctl"); serr == nil {
-		_ = exec.Command(sc, "--user", "reset-failed", projectScopeUnit(name)).Run()
+	if sc != "" {
+		ops.activeState = func(scope string) string { return systemctlUserProp(sc, scope, "ActiveState") }
+		ops.stopScope = func(scope string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = exec.CommandContext(ctx, sc, "--user", "stop", scope).Run()
+		}
+		ops.resetFailed = func(scope string) {
+			_ = exec.Command(sc, "--user", "reset-failed", scope).Run()
+		}
 	}
-	args = append(args, projEnv...)
-	args = append(args, innerCmd...)
-	cmd := exec.Command(srun, args...)
-	cmd.Dir = root
-	cmd.Env = os.Environ()
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
-	if err := cmd.Run(); err != nil {
-		fmt.Fprintf(os.Stderr, "ndi: warning: failed to start %s: %v (%s)\n", projectScopeUnit(name), err, strings.TrimSpace(stderrBuf.String()))
-		return false, nil
+	if srunErr == nil && envErr == nil {
+		ops.startScopedTmux = func(scope string) (string, error) {
+			args := []string{
+				"--user", "--scope", "--collect", "--quiet",
+				"--unit=" + strings.TrimSuffix(scope, ".scope"),
+				"--property=MemoryAccounting=yes",
+				"--description=ndi project: " + name,
+				"--",
+				envBin, "-i",
+			}
+			args = append(args, projEnv...)
+			args = append(args, innerCmd...)
+			cmd := exec.Command(srun, args...)
+			cmd.Dir = root
+			cmd.Env = os.Environ()
+			var stderrBuf bytes.Buffer
+			cmd.Stderr = &stderrBuf
+			err := cmd.Run()
+			return stderrBuf.String(), err
+		}
 	}
-	return true, nil
+	return ensureProjectScopeWithOps(ops, name, sock, wasFrozen)
 }
 
 func scheduleProjectFreeze(cfg envCfg, name, projTmp, tmuxBin string) {
@@ -1867,7 +2184,8 @@ func scheduleProjectFreeze(cfg envCfg, name, projTmp, tmuxBin string) {
 	if err != nil {
 		return
 	}
-	_ = exec.Command(sc, "--user", "stop", projectFreezeTimer(name)).Run()
+	_ = exec.Command(sc, "--user", "stop", projectFreezeTimer(name), projectFreezeService(name)).Run()
+	_ = exec.Command(sc, "--user", "reset-failed", projectFreezeTimer(name), projectFreezeService(name)).Run()
 	sock := filepath.Join(projTmp, fmt.Sprintf("tmux-%d", cfg.uid), "default")
 	marker := filepath.Join(projTmp, "frozen")
 	humanAct := projectHumanActivityPath(name)
@@ -1958,16 +2276,52 @@ func findExistingProjectConID(treeJSON []byte, name string, matchPID func(int, s
 	return walk(&root)
 }
 
-func focusExistingProjectWindow(name string) bool {
-	if os.Getenv("SWAYSOCK") == "" {
+func findSwaySock(cfg envCfg) string {
+	if s := strings.TrimSpace(os.Getenv("SWAYSOCK")); s != "" {
+		return s
+	}
+	rt := hostRuntimeDir(cfg)
+	matches, err := filepath.Glob(filepath.Join(rt, fmt.Sprintf("sway-ipc.%d.*.sock", cfg.uid)))
+	if err != nil {
+		return ""
+	}
+	for _, m := range matches {
+		if unixSocketAlive(m) {
+			return m
+		}
+	}
+	return ""
+}
+
+func parseSwayFocusSuccess(out []byte) bool {
+	var results []struct {
+		Success bool `json:"success"`
+	}
+	if err := json.Unmarshal(out, &results); err != nil || len(results) == 0 {
+		return false
+	}
+	for _, r := range results {
+		if !r.Success {
+			return false
+		}
+	}
+	return true
+}
+
+func focusExistingProjectWindow(cfg envCfg, name string) bool {
+	swaySock := findSwaySock(cfg)
+	if swaySock == "" {
 		return false
 	}
 	swaymsgBin, err := exec.LookPath("swaymsg")
 	if err != nil {
 		return false
 	}
+	swayEnv := setEnv(os.Environ(), "SWAYSOCK", swaySock)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	out, err := exec.CommandContext(ctx, swaymsgBin, "-t", "get_tree").Output()
+	treeCmd := exec.CommandContext(ctx, swaymsgBin, "-t", "get_tree")
+	treeCmd.Env = swayEnv
+	out, err := treeCmd.Output()
 	cancel()
 	if err != nil {
 		return false
@@ -1977,9 +2331,14 @@ func focusExistingProjectWindow(name string) bool {
 		return false
 	}
 	fctx, fcancel := context.WithTimeout(context.Background(), 2*time.Second)
-	err = exec.CommandContext(fctx, swaymsgBin, fmt.Sprintf("[con_id=%d] focus", conID)).Run()
+	focusCmd := exec.CommandContext(fctx, swaymsgBin, "-r", fmt.Sprintf("[con_id=%d] focus", conID))
+	focusCmd.Env = swayEnv
+	focusOut, err := focusCmd.Output()
 	fcancel()
-	return err == nil
+	if err != nil {
+		return false
+	}
+	return parseSwayFocusSuccess(focusOut)
 }
 
 // -----------------------------------------------------------------------------
@@ -2164,6 +2523,9 @@ func exists(p string) bool {
 }
 
 func cmdPick(cfg envCfg) int {
+	if os.Getenv("NDI_SCOPE") != "" {
+		return delegatePickToBroker(cfg)
+	}
 	if err := requireDaemonReady(cfg); err != nil {
 		return 1
 	}
@@ -2215,15 +2577,12 @@ func cmdPick(cfg envCfg) int {
 				notifyError(fmt.Sprintf("ndi: project %s: %v", it.name, err))
 				return 1
 			}
-			st := statuses[it.name]
-			if st.Alive && (st.EffectiveState == "done" || st.EffectiveState == "error") {
-				ackProjectAgentStatus(it.name)
-				if tmuxBin, lerr := exec.LookPath("tmux"); lerr == nil {
-					pol := loadProjectPolicyBestEffort(cfg, it.name)
-					_ = ensureMainAgentTmux(cfg, it.name, it.root, pol, tmuxBin, projectTmuxSocket(cfg, it.name), agentTmuxFocus, "", defaultAgentWinName, nil)
-				}
+			projArgs := []string{"--gui"}
+			if shouldFocusAgentOnPick(statuses[it.name]) {
+				projArgs = append(projArgs, "--focus-agent")
 			}
-			return cmdProject(cfg, []string{"--gui", it.name})
+			projArgs = append(projArgs, it.name)
+			return cmdProject(cfg, projArgs)
 		}
 	}
 
