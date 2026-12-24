@@ -151,3 +151,18 @@ func TestIsWaylandUnavailableStderr(t *testing.T) {
 		t.Fatalf("benign warning must not be flagged as wayland unavailable")
 	}
 }
+
+func TestHostRuntimeDirSkipsProjectTmp(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", "/tmp/ndi/project-caller/run")
+	if got := HostRuntimeDir(1000); got != "/run/user/1000" {
+		t.Fatalf("got %q, want /run/user/1000", got)
+	}
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	if got := HostRuntimeDir(1000); got != "/run/user/1000" {
+		t.Fatalf("got %q, want /run/user/1000", got)
+	}
+	t.Setenv("XDG_RUNTIME_DIR", "/run/user/2000")
+	if got := HostRuntimeDir(1000); got != "/run/user/2000" {
+		t.Fatalf("got %q, want /run/user/2000", got)
+	}
+}
