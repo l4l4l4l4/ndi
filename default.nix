@@ -27,15 +27,25 @@ let
       cargoLock.lockFile = "${waySrc}/Cargo.lock";
     };
 
+  goBins = [
+    "ndi"
+    "ndi-daemon"
+    "ndi-app"
+    "ndi-project"
+    "ndi-proxy"
+    "ndi-agent"
+    "ndi-broker"
+    "ndi-open"
+    "ndi-prompt"
+    "ndi-wrap-gui"
+  ];
+
   goTools = pkgs.buildGoModule {
     pname = "ndi-go";
     version = "0.1.0";
     inherit src;
     vendorHash = null;
-    subPackages = [
-      "cmd/ndi"
-      "cmd/ndi-daemon"
-    ];
+    subPackages = map (b: "cmd/${b}") goBins;
     env.CGO_ENABLED = "0";
     checkPhase = ''
       runHook preCheck
@@ -67,8 +77,9 @@ let
     }
     ''
       mkdir -p "$out/bin"
-      install -m 0755 ${goTools}/bin/ndi "$out/bin/ndi"
-      install -m 0755 ${goTools}/bin/ndi-daemon "$out/bin/ndi-daemon"
+      ${pkgs.lib.concatMapStringsSep "\n" (b: ''
+        install -m 0755 ${goTools}/bin/${b} "$out/bin/${b}"
+      '') goBins}
       install -m 0755 ${tomoyoExec}/bin/ndi-tomoyo-exec "$out/bin/ndi-tomoyo-exec"
       install -m 0755 ${./bin/ndi-pick-path} "$out/bin/ndi-pick-path"
     '';

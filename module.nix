@@ -75,12 +75,12 @@ let
   aliasesFile = pkgs.writeText "ndi-aliases.json" (builtins.toJSON cfg.appAliases);
 
   guiWrappers = pkgs.runCommand "ndi-gui-wrappers" { } ''
-    ${ndiPackage}/bin/ndi wrap-gui \
+    ${ndiPackage}/bin/ndi-wrap-gui \
       --manifest="${pkgManifest}" \
       --exclude="${excludeFile}" \
       --never-wrap="${neverWrapFile}" \
       --aliases="${aliasesFile}" \
-      --ndi-bin="${ndiPackage}/bin/ndi" \
+      --ndi-app-bin="${ndiPackage}/bin/ndi-app" \
       --shell="${pkgs.runtimeShell}" \
       --out="$out"
   '';
@@ -92,7 +92,7 @@ let
     case "''${1-}" in
       --help|--manual|--version) exec ${pkgs.xdg-utils}/bin/xdg-open "$@" ;;
     esac
-    exec ${ndiPackage}/bin/ndi open "$@"
+    exec ${ndiPackage}/bin/ndi-open "$@"
   '';
 
   renderPolicy = p:
@@ -100,6 +100,7 @@ let
       lib.optional (p.gpu or false) "gpu"
       ++ lib.optional (p.audio or false) "audio"
       ++ lib.optional (p.camera or false) "camera"
+      ++ lib.optional (p.ownBwrap or false) "own-bwrap"
       ++ lib.optional (p.internet or false) "internet"
       ++ lib.optional (p.localhost or false) "localhost"
       ++ lib.optional (p.hostLocalhost or false) "host-localhost"
@@ -264,6 +265,9 @@ in
         "sway" "swaybg" "swaybar" "swayidle" "swaylock" "swaymsg"
         "Hyprland" "hyprctl" "eww" "i3status" "fuzzel" "foot"
         "footclient" "tmux" "ndi"
+        "ndi-daemon" "ndi-app" "ndi-project" "ndi-proxy" "ndi-agent"
+        "ndi-broker" "ndi-open" "ndi-prompt" "ndi-wrap-gui"
+        "ndi-tomoyo-exec" "ndi-pick-path"
       ];
       description = "Executable basenames that must never receive bin/ shims in /run/current-system/ndi/bin.";
     };
@@ -568,6 +572,11 @@ in
         camera = mkOption { type = types.bool; default = false; };
         internet = mkOption { type = types.bool; default = false; };
         localhost = mkOption { type = types.bool; default = false; };
+        ownBwrap = mkOption {
+          type = types.bool;
+          default = false;
+          description = "App manages its own nested bubblewrap/namespace sandbox (e.g. Steam/pressure-vessel); skip outer bwrap and rely on TOMOYO.";
+        };
         extraConfig = mkOption { type = types.lines; default = ""; };
       };
     };
@@ -800,7 +809,7 @@ in
       after = [ "graphical-session.target" ];
       wantedBy = [ "graphical-session.target" "sway-session.target" ];
       serviceConfig = {
-        ExecStart = "${ndiPackage}/bin/ndi prompt";
+        ExecStart = "${ndiPackage}/bin/ndi-prompt";
         Environment = [
           "NDI_CONFIG_DIR=${configDir}"
           "NDI_PROJECTS_DIR=${projectsDir}"
@@ -815,7 +824,7 @@ in
       description = "ndi inter-project agent and picker broker";
       wantedBy = [ "default.target" ];
       serviceConfig = {
-        ExecStart = "${ndiPackage}/bin/ndi broker";
+        ExecStart = "${ndiPackage}/bin/ndi-broker";
         Environment = [
           "NDI_CONFIG_DIR=${configDir}"
           "NDI_PROJECTS_DIR=${projectsDir}"
