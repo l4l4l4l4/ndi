@@ -723,13 +723,16 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 	for _, pat := range []string{
 		`proc:/`, `proc:/\*`, `proc:/\*/`, `proc:/\{\*\}/\*`, `proc:/\{\*\}/\*/`,
 		`sys:/`, `sys:/\*`, `sys:/\*/`, `sys:/\{\*\}/\*`, `sys:/\{\*\}/\*/`,
+		`sysfs:/`, `sysfs:/\*`, `sysfs:/\*/`, `sysfs:/\{\*\}/\*`, `sysfs:/\{\*\}/\*/`,
 	} {
 		addExcept("path_group NDI_BASE_RO " + pat)
 	}
 	// Process-inherent virtual kernel objects + configured base RW devices/proc knobs.
 	for _, pat := range []string{
-		`devpts:/\*`, `devpts:/ptmx`,
+		`devpts:/`, `devpts:/\*`, `devpts:/\*/`, `devpts:/\{\*\}/\*`, `devpts:/\{\*\}/\*/`, `devpts:/ptmx`,
 		`pipe:[\*]`, `socket:[\*]`, `anon_inode:[\*]`,
+		`net:[\*]`, `mnt:[\*]`, `user:[\*]`, `uts:[\*]`, `ipc:[\*]`,
+		`pid:[\*]`, `pid_for_children:[\*]`, `cgroup:[\*]`, `time:[\*]`, `time_for_children:[\*]`,
 		`/memfd:\*`, `memfd:\*`, `/memfd:/\*`, `memfd:/\*`,
 		`/memfd:/\{\*\}/\*`, `memfd:/\{\*\}/\*`,
 		`proc:/self/\*`, `proc:/self/\*/`, `proc:/self/\{\*\}/\*`, `proc:/self/\{\*\}/\*/`,
@@ -797,7 +800,12 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 		addDom(dom, "file read/write/append/unlink/rmdir/truncate/execute/symlink @NDI_BASE_RW")
 		addDom(dom, "file create/mkdir/mkfifo/mksock @NDI_BASE_RW 0-07777")
 		addDom(dom, "file chmod @NDI_BASE_RW 0-07777")
+		addDom(dom, "file chown/chgrp @NDI_BASE_RW 0-0xffffffff")
 		addDom(dom, "file link/rename @NDI_BASE_RW @NDI_BASE_RW")
+		// Linux Unix autobind/unnamed sockets carry no host path or named abstract socket.
+		addDom(dom, "network unix stream bind/listen/connect anonymous")
+		addDom(dom, "network unix dgram bind/send anonymous")
+		addDom(dom, "network unix seqpacket bind/listen/connect anonymous")
 		for _, u := range baseUnix {
 			for _, pat := range expandCached(u) {
 				addDom(dom, "network unix stream connect "+pat)
@@ -824,6 +832,7 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 			addDom(dom, "file read/write/append/unlink/rmdir/truncate/execute/symlink @NDI_APP_TMP")
 			addDom(dom, "file create/mkdir/mkfifo/mksock @NDI_APP_TMP 0-07777")
 			addDom(dom, "file chmod @NDI_APP_TMP 0-07777")
+			addDom(dom, "file chown/chgrp @NDI_APP_TMP 0-0xffffffff")
 			addDom(dom, "file link/rename @NDI_APP_TMP @NDI_APP_TMP")
 			addDom(dom, `network unix stream bind/listen/connect /tmp/\*`)
 			addDom(dom, `network unix stream bind/listen/connect /tmp/\{\*\}/\*`)
@@ -885,15 +894,18 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 		for _, rwGrp := range rwGroups {
 			addDom(dom, "file read/write/append/unlink/rmdir/truncate/execute/symlink @"+rwGrp)
 			addDom(dom, "file create/mkdir/mkfifo/mksock @"+rwGrp+" 0-07777")
+			addDom(dom, "file mkchar @"+rwGrp+" 0-07777 0 0")
 			addDom(dom, "file chmod @"+rwGrp+" 0-07777")
 			addDom(dom, "file chown/chgrp @"+rwGrp+" 0-0xffffffff")
 		}
 		// Allow cross-group link/rename across all RW groups of this domain
-		// (plus NDI_APP_TMP for GUI apps).
+		// (plus NDI_BASE_RW, and NDI_APP_TMP for GUI apps).
 		for _, g1 := range rwGroups {
 			for _, g2 := range rwGroups {
 				addDom(dom, "file link/rename @"+g1+" @"+g2)
 			}
+			addDom(dom, "file link/rename @NDI_BASE_RW @"+g1)
+			addDom(dom, "file link/rename @"+g1+" @NDI_BASE_RW")
 			if isApp {
 				addDom(dom, "file link/rename @NDI_APP_TMP @"+g1)
 				addDom(dom, "file link/rename @"+g1+" @NDI_APP_TMP")

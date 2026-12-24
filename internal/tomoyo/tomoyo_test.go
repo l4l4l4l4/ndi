@@ -949,3 +949,88 @@ func TestAppDomainAllowsPrivateRuntimeDir(t *testing.T) {
 		t.Fatalf("expected unix socket bind/connect rule for /run/ndi-rt/*")
 	}
 }
+
+func TestCompileContainerPrimitivesAndVirtualFS(t *testing.T) {
+	s := NewSyncer(1000, "/home/u")
+	st := config.Store{
+		Projects: map[string]config.ProjectSpec{
+			"demo": {
+				Name: "demo",
+				Base: config.Policy{Root: "/home/u/projects/demo"},
+			},
+		},
+	}
+	defs := Defaults{
+		Programs: map[string]config.Policy{
+			"podman": {
+				RO:        []string{"dev(*,*):/nix/store/", "dev(*,*):/etc/"},
+				RW:        []string{"tmpfs:/", "overlay:/", "dev(*,*):/tmp/", "proc:/sys/net/"},
+				Unix:      []string{"tmpfs:/*"},
+				Localhost: true,
+			},
+		},
+	}
+	ex, doms := s.Compile(st, defs)
+
+	// sysfs:/ must be in NDI_BASE_RO.
+	for _, pat := range []string{`path_group NDI_BASE_RO sysfs:/`, `path_group NDI_BASE_RO sysfs:/\{\*\}/\*`} {
+		if !ex[pat] {
+			t.Fatalf("missing %q in NDI_BASE_RO", pat)
+		}
+	}
+
+	// nsfs pseudo-objects and devpts root must be in NDI_BASE_RW.
+	for _, pat := range []string{
+		`path_group NDI_BASE_RW devpts:/`,
+		`path_group NDI_BASE_RW devpts:/\{\*\}/\*`,
+		`path_group NDI_BASE_RW net:[\*]`,
+		`path_group NDI_BASE_RW mnt:[\*]`,
+		`path_group NDI_BASE_RW user:[\*]`,
+		`path_group NDI_BASE_RW uts:[\*]`,
+		`path_group NDI_BASE_RW ipc:[\*]`,
+		`path_group NDI_BASE_RW pid:[\*]`,
+		`path_group NDI_BASE_RW pid_for_children:[\*]`,
+		`path_group NDI_BASE_RW cgroup:[\*]`,
+		`path_group NDI_BASE_RW time:[\*]`,
+		`path_group NDI_BASE_RW time_for_children:[\*]`,
+	} {
+		if !ex[pat] {
+			t.Fatalf("missing %q in NDI_BASE_RW", pat)
+		}
+	}
+
+	podDom := doms[ProjectProgDomain("demo", "podman")]
+	if podDom == nil {
+		t.Fatalf("missing podman program domain")
+	}
+	podRW := groupTag("RW", "prog/podman")
+	for _, want := range []string{
+		"file chown/chgrp @NDI_BASE_RW 0-0xffffffff",
+		"network unix stream bind/listen/connect anonymous",
+		"network unix dgram bind/send anonymous",
+		"network unix seqpacket bind/listen/connect anonymous",
+		"file mkchar @" + podRW + " 0-07777 0 0",
+		"file link/rename @NDI_BASE_RW @" + podRW,
+		"file link/rename @" + podRW + " @NDI_BASE_RW",
+		`network unix stream bind/listen/connect tmpfs:/\{\*\}/\*`,
+	} {
+		if !podDom[want] {
+			t.Fatalf("podman domain missing %q", want)
+		}
+	}
+
+	// Virtual-FS root patterns like tmpfs:/ and overlay:/ must expand recursively.
+	for _, want := range []string{
+		"path_group " + podRW + " tmpfs:/",
+		"path_group " + podRW + ` tmpfs:/\*`,
+		"path_group " + podRW + ` tmpfs:/\{\*\}/\*`,
+		"path_group " + podRW + " overlay:/",
+		"path_group " + podRW + ` overlay:/\{\*\}/\*`,
+		"path_group " + podRW + ` dev(\*,\*):/tmp/\{\*\}/\*`,
+		"path_group " + podRW + ` proc:/sys/net/\{\*\}/\*`,
+	} {
+		if !ex[want] {
+			t.Fatalf("missing podman path_group line %q", want)
+		}
+	}
+}

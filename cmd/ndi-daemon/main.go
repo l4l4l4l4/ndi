@@ -807,9 +807,18 @@ func (d *daemon) decideInteractive(ctx context.Context, kind, name, prog, qType,
 	}
 }
 
-func isNoWidenDir(dir, home string) bool {
+func isNoWidenDir(dir, home string, uid uint32) bool {
+	if dir == "" || dir == "." || !strings.Contains(dir, "/") {
+		return true
+	}
+	if _, inner, ok := tomoyo.SplitVirtualFSPath(dir); ok {
+		dir = inner
+	}
+	if dir == fmt.Sprintf("/run/user/%d", uid) {
+		return true
+	}
 	switch dir {
-	case "/", "/dev", "/etc", "/proc", "/sys", "/run", "/var/run", "/tmp", home:
+	case "/", "/dev", "/etc", "/proc", "/sys", "/run", "/run/user", "/var", "/var/run", "/tmp", "/home", "/usr", "/nix", "/nix/store", home:
 		return true
 	}
 	return false
@@ -972,14 +981,16 @@ func (d *daemon) applyDecision(dec Decision) error {
 				isNonDir := false
 				if isDirMutatingOp(ev.Operation) {
 					isNonDir = !strings.HasSuffix(path, "/") && ev.Operation != "mkdir" && ev.Operation != "rmdir"
-				} else {
+				} else if strings.HasPrefix(path, "/") {
 					st, err := os.Lstat(path)
 					isNonDir = (err == nil && !st.IsDir()) ||
 						(errors.Is(err, os.ErrNotExist) && !strings.HasSuffix(path, "/"))
+				} else {
+					isNonDir = !strings.HasSuffix(path, "/")
 				}
-				if isNonDir && !d.isExactFilePath(path) {
+				if isNonDir && strings.Contains(path, "/") && !d.isExactFilePath(path) {
 					dir := filepath.Dir(path)
-					if !isNoWidenDir(dir, d.home) {
+					if !isNoWidenDir(dir, d.home, d.uid) {
 						path = dir
 					}
 				}

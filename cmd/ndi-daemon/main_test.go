@@ -1029,3 +1029,87 @@ func TestFolderDecisionWildcardVirtualFS(t *testing.T) {
 		t.Fatalf("policy file missing %q; got:\n%s", wantRule, string(data))
 	}
 }
+
+func TestNoWidenPseudoObjectsAndVirtualRoots(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	cfgDir := filepath.Join(home, ".config/ndi")
+	d := &daemon{
+		uid:       1000,
+		gid:       100,
+		home:      home,
+		configDir: cfgDir,
+		pending:   make(map[string]*pendingQuery),
+		notify:    make(chan struct{}),
+		syncCh:    make(chan struct{}, 1),
+	}
+
+	cases := []struct {
+		tok      string
+		op       string
+		path     string
+		wantRule string
+	}{
+		{"p1", "chown", "pipe:[12345]", "rw pipe:[12345]"},
+		{"p2", "read", "net:[4026532912]", "ro net:[4026532912]"},
+		{"p3", "read", "dev(254,0):/etc", "ro dev(254,0):/etc"},
+		{"p4", "write", "tmpfs:/foo", "rw tmpfs:/foo"},
+		{"p5", "read", "/run/user/1000/secret.sock", "ro /run/user/1000/secret.sock"},
+		{"p6", "write", "dev(254,0):/tmp/podman/storage/lock", "rw dev(254,0):/tmp/podman/storage"},
+	}
+
+	for _, tc := range cases {
+		ev := PromptEvent{
+			Token:     tc.tok,
+			Kind:      "project",
+			Name:      "demo",
+			Program:   "podman",
+			Type:      "file",
+			Operation: tc.op,
+			Args:      []string{tc.path},
+		}
+		pq := &pendingQuery{
+			event:  ev,
+			req:    tomoyo.Request{Type: "file", Operation: tc.op, Args: []string{tc.path}},
+			ctx:    context.Background(),
+			result: make(chan bool, 1),
+		}
+		d.pending[tc.tok] = pq
+		if err := d.applyDecision(Decision{Token: tc.tok, Action: "allow", Scope: "program"}); err != nil {
+			t.Fatalf("case %s applyDecision: %v", tc.tok, err)
+		}
+		if !<-pq.result {
+			t.Fatalf("case %s expected allow", tc.tok)
+		}
+	}
+
+	raw, err := os.ReadFile(filepath.Join(cfgDir, "projects/demo/podman"))
+	if err != nil {
+		t.Fatalf("read policy: %v", err)
+	}
+	got := string(raw)
+	for _, tc := range cases {
+		if !strings.Contains(got, tc.wantRule+"\n") {
+			t.Errorf("policy missing %q; got:\n%s", tc.wantRule, got)
+		}
+	}
+	for _, bad := range []string{"ro .\n", "rw .\n", "ro dev(254,0):\n", "rw tmpfs:\n", "ro /run/user/1000\n"} {
+		if strings.Contains(got, bad) {
+			t.Errorf("policy must not contain over-widened rule %q; got:\n%s", bad, got)
+		}
+	}
+
+	// Verify matchSimple covers virtual-FS roots and anonymous sockets.
+	if !matchSimple("tmpfs:/", "tmpfs:/podman/run.sock") {
+		t.Errorf("expected tmpfs:/ to match tmpfs:/podman/run.sock")
+	}
+	if !matchSimple("tmpfs:/*", "tmpfs:/podman/run.sock") {
+		t.Errorf("expected tmpfs:/* to match tmpfs:/podman/run.sock")
+	}
+	if !matchSimple("dev(*,*):/tmp/", "dev(254,0):/tmp/podman/a/b") {
+		t.Errorf("expected dev(*,*):/tmp/ to match dev(254,0):/tmp/podman/a/b")
+	}
+	if !matchSimple("anonymous", "anonymous") {
+		t.Errorf("expected anonymous to match anonymous")
+	}
+}

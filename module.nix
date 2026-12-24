@@ -127,6 +127,8 @@ let
       rw = mkOption { type = types.listOf types.str; default = [ ]; };
       deny = mkOption { type = types.listOf types.str; default = [ ]; };
       unix = mkOption { type = types.listOf types.str; default = [ ]; };
+      dbusTalk = mkOption { type = types.listOf types.str; default = [ ]; };
+      dbusOwn = mkOption { type = types.listOf types.str; default = [ ]; };
       gpgDecrypt = mkOption { type = types.listOf types.str; default = [ ]; };
       gpgSign = mkOption { type = types.listOf types.str; default = [ ]; };
       gpgAuth = mkOption { type = types.listOf types.str; default = [ ]; };
@@ -309,6 +311,14 @@ in
       type = types.attrsOf programPolicySubmodule;
       default = { };
       description = "Global per-program Nix policies rendered to /etc/ndi/defaults/programs/<name> and applied across all projects.";
+    };
+
+    presets = {
+      podman.enable = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Enable the built-in rootless podman/docker per-program TOMOYO policy preset under services.ndi.programs.podman.";
+      };
     };
 
     appHooks = mkOption {
@@ -582,6 +592,115 @@ in
   };
 
   config = mkIf cfg.enable {
+    services.ndi.programs.podman = mkIf cfg.presets.podman.enable {
+      localhost = lib.mkDefault true;
+      ro = [
+        "dev(*,*):/nix/store/"
+        "dev(*,*):/etc/"
+      ];
+      rw = [
+        # Rootless container storage, config, cache, state, and temp extraction dirs.
+        "~/.local/share/containers"
+        "~/.config/containers"
+        "~/.cache/containers"
+        "~/.local/state/containers"
+        "/var/tmp"
+        # Backing filesystem paths seen across container mount namespaces (pivot_root).
+        # Covers both ${home}/... (root fs) and /${user.name}/... (separate /home mount/subvol).
+        "dev(*,*):/tmp/"
+        "dev(*,*):/var/tmp/"
+        "dev(*,*):${home}/.local/share/containers/"
+        "dev(*,*):${home}/.config/containers/"
+        "dev(*,*):${home}/.cache/containers/"
+        "dev(*,*):${home}/.local/state/containers/"
+        "dev(*,*):/${user.name}/.local/share/containers/"
+        "dev(*,*):/${user.name}/.config/containers/"
+        "dev(*,*):/${user.name}/.cache/containers/"
+        "dev(*,*):/${user.name}/.local/state/containers/"
+        "dev(*,*):/run/user/${toString uid}/containers/"
+        "dev(*,*):/run/user/${toString uid}/libpod/"
+        "dev(*,*):/run/user/${toString uid}/crun/"
+        "dev(*,*):/run/user/${toString uid}/netns/"
+        "dev(*,*):/run/user/${toString uid}/podman/"
+        "dev(*,*):/run/user/${toString uid}/storage/"
+        # Container virtual filesystems, devices, namespace sysctls, and user cgroup v2 subtree.
+        "tmpfs:/"
+        "overlay:/"
+        "fuse:/"
+        "cgroup2:/"
+        "mqueue:/"
+        "proc:/sys/net/"
+        "proc:/sys/kernel/"
+        "/dev/net"
+        "/dev/fuse"
+        "/dev/mqueue"
+        "/dev/console"
+        "/sys/fs/cgroup/user.slice/user-${toString uid}.slice/user@${toString uid}.service"
+        # Container rootfs directories (root-owned on host via Linux DAC; writable inside userns/overlay).
+        "/var"
+        "/opt"
+        "/root"
+        "/sbin"
+        "/srv"
+        "/mnt"
+        "/media"
+        "/etc"
+        "/usr"
+        "/bin"
+        "/lib"
+        "/lib64"
+        "/lib32"
+        "/libx32"
+        "/app"
+        "/work"
+        "/workspace"
+        "/src"
+        "/build"
+        "/data"
+        "/code"
+        "/project"
+        # Safe container runtime subdirs (never blanket /run or /run/user/<uid>).
+        "/run/lock"
+        "/run/containers"
+        "/run/libpod"
+        "/run/crun"
+        "/run/netns"
+        "/run/podman"
+        "/run/user/0"
+        "/run/user/${toString uid}/containers"
+        "/run/user/${toString uid}/libpod"
+        "/run/user/${toString uid}/crun"
+        "/run/user/${toString uid}/netns"
+        "/run/user/${toString uid}/podman"
+        "/run/user/${toString uid}/storage"
+      ];
+      unix = [
+        "/dev/log"
+        "/run/systemd/journal/socket"
+        "/run/systemd/journal/dev-log"
+        "/proc/self/fd/*"
+        "/run/user/0/*"
+        "/run/user/${toString uid}/containers/*"
+        "/run/user/${toString uid}/libpod/*"
+        "/run/user/${toString uid}/crun/*"
+        "/run/user/${toString uid}/podman/*"
+        "/run/user/${toString uid}/storage/*"
+        "/run/podman/*"
+        "/run/containers/*"
+        "/run/libpod/*"
+        "/run/crun/*"
+        "tmpfs:/*"
+      ];
+      deny = [
+        "dbus talk org.freedesktop.systemd1"
+        "unix /run/dbus/system_bus_socket"
+        "unix /var/run/dbus/system_bus_socket"
+        "unix /run/systemd/private"
+        "unix /run/user/${toString uid}/systemd/private"
+        "unix /run/user/${toString uid}/bus"
+      ];
+    };
+
     assertions = [
       {
         assertion = user.uid != null && user.uid != 0;
