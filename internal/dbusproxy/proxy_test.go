@@ -578,3 +578,11 @@ func TestProxySignalAndIncomingCallFiltering(t *testing.T) {
 		t.Fatalf("timed out waiting for client reply to incoming METHOD_CALL")
 	}
 }
+
+func TestDaemonDeciderFailsClosedWhenDaemonUnreachable(t *testing.T) {
+	dec := NewDaemonDecider(filepath.Join(t.TempDir(), "missing.sock"), "app", "notes", nil)
+	allowed, denied := dec.Check("talk", "org.freedesktop.Notifications", "")
+	if allowed || !denied {
+		t.Fatalf("expected fail-closed deny when daemon unreachable, got allowed=%v denied=%v", allowed, denied)
+	}
+}

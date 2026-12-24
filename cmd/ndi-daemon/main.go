@@ -167,20 +167,24 @@ func (d *daemon) syncPolicy() error {
 		return err
 	}
 	var defs tomoyo.Defaults
-	if d.baseDefaults != "" {
-		if p, err := config.ParseFile(d.baseDefaults, d.home); err == nil {
-			defs.Base = p
+	parseDefault := func(path string) (config.Policy, error) {
+		if path == "" {
+			return config.Policy{}, nil
 		}
+		p, err := config.ParseFile(path, d.home)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return config.Policy{}, fmt.Errorf("parse %s: %w", path, err)
+		}
+		return p, nil
 	}
-	if d.projectDefaults != "" {
-		if p, err := config.ParseFile(d.projectDefaults, d.home); err == nil {
-			defs.Project = p
-		}
+	if defs.Base, err = parseDefault(d.baseDefaults); err != nil {
+		return err
 	}
-	if d.appDefaults != "" {
-		if p, err := config.ParseFile(d.appDefaults, d.home); err == nil {
-			defs.App = p
-		}
+	if defs.Project, err = parseDefault(d.projectDefaults); err != nil {
+		return err
+	}
+	if defs.App, err = parseDefault(d.appDefaults); err != nil {
+		return err
 	}
 	if d.programDefaults != "" {
 		defs.Programs = config.LoadPolicyDir(d.programDefaults, d.home)
@@ -734,14 +738,8 @@ func (d *daemon) isExactFilePath(path string) bool {
 	d.storeMu.RLock()
 	roots := d.defs.Base.ExactPaths
 	d.storeMu.RUnlock()
-	if len(roots) == 0 && d.home != "" {
-		roots = []string{
-			filepath.Join(d.home, ".password-store"),
-			filepath.Join(d.home, ".password-store-*"),
-			filepath.Join(d.home, ".gnupg"),
-			filepath.Join(d.home, ".ssh"),
-			filepath.Join(d.home, ".config/sops"),
-		}
+	if len(roots) == 0 {
+		roots = config.DefaultExactPaths(d.home)
 	}
 	for _, r := range roots {
 		base := strings.TrimSuffix(r, "/")
@@ -1347,23 +1345,32 @@ func main() {
 	if err := d.syncer.EnsureProfile(); err != nil {
 		log.Fatalf("ndi-daemon: TOMOYO profile setup failed (is this binary listed in /sys/kernel/security/tomoyo/manager?): %v", err)
 	}
-	if exN, domN, err := d.syncer.SeedFromKernel(); err != nil {
-		log.Printf("ndi-daemon: seed from live kernel warning: %v", err)
-	} else if exN > 0 || domN > 0 {
+	exN, domN, err := d.syncer.SeedFromKernel()
+	if err != nil {
+		log.Fatalf("ndi-daemon: seed from live kernel failed: %v", err)
+	}
+	if exN > 0 || domN > 0 {
 		log.Printf("ndi-daemon: seeded %d exception lines and %d /prog rules from live kernel", exN, domN)
 	}
 	config.EnsureOwnership(d.configDir, int(d.uid), int(d.gid))
 	if err := d.syncPolicy(); err != nil {
-		log.Printf("ndi-daemon: initial sync warning: %v", err)
+		log.Fatalf("ndi-daemon: initial policy sync failed: %v", err)
 	}
 
-	_ = os.MkdirAll(filepath.Dir(*sockPath), 0755)
+	if err := os.MkdirAll(filepath.Dir(*sockPath), 0755); err != nil {
+		log.Fatalf("ndi-daemon: mkdir %s: %v", filepath.Dir(*sockPath), err)
+	}
 	_ = os.Remove(*sockPath)
 	ln, err := net.Listen("unix", *sockPath)
 	if err != nil {
 		log.Fatalf("ndi-daemon: listen %s: %v", *sockPath, err)
 	}
-	_ = os.Chmod(*sockPath, 0666)
+	if err := os.Chown(*sockPath, int(d.uid), int(d.gid)); err != nil {
+		log.Fatalf("ndi-daemon: chown %s: %v", *sockPath, err)
+	}
+	if err := os.Chmod(*sockPath, 0660); err != nil {
+		log.Fatalf("ndi-daemon: chmod %s: %v", *sockPath, err)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

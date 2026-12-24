@@ -15,7 +15,6 @@ import (
 )
 
 const (
-	MsgInvalid      byte = 0
 	MsgMethodCall   byte = 1
 	MsgMethodReturn byte = 2
 	MsgError        byte = 3

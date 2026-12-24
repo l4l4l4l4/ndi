@@ -576,20 +576,18 @@ func TestEnsureProjectScopeRaces(t *testing.T) {
 		}
 	})
 
-	t.Run("falls back to direct tmux when systemd-run fails", func(t *testing.T) {
+	t.Run("fails closed when systemd-run fails without direct tmux fallback", func(t *testing.T) {
 		now := time.Unix(1700000000, 0)
-		alive := false
 		directCalls := 0
 
 		ops := projectScopeOps{
-			hasSession:  func(_, _ string) bool { return alive },
+			hasSession:  func(_, _ string) bool { return false },
 			activeState: func(string) string { return "inactive" },
 			startScopedTmux: func(string) (string, error) {
 				return "Failed to connect to bus", errors.New("exit status 1")
 			},
 			startDirectTmux: func() error {
 				directCalls++
-				alive = true
 				return nil
 			},
 			sleep: func(d time.Duration) { now = now.Add(d) },
@@ -597,11 +595,11 @@ func TestEnsureProjectScopeRaces(t *testing.T) {
 		}
 
 		started, err := ensureProjectScopeWithOps(ops, "demo", "/tmp/fake.sock", false)
-		if err != nil || started {
-			t.Fatalf("got (%v, %v), want (false, nil)", started, err)
+		if err == nil || started {
+			t.Fatalf("got (%v, %v), want (false, error)", started, err)
 		}
-		if directCalls != 1 {
-			t.Fatalf("expected 1 direct tmux fallback, got %d", directCalls)
+		if directCalls != 0 {
+			t.Fatalf("must not fall back to direct tmux, got %d calls", directCalls)
 		}
 	})
 

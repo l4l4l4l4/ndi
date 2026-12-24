@@ -236,12 +236,6 @@ in
       };
     };
 
-    waySecure.enable = mkOption {
-      type = types.bool;
-      default = true;
-      description = "Use way-secure for Wayland wp-security-context-v1 isolation of GUI apps.";
-    };
-
     autoWrapGuiApps = mkOption {
       type = types.bool;
       default = true;
@@ -731,8 +725,8 @@ in
         pkgs.libnotify
         pkgs.tun2socks
         pkgs.iproute2
-      ]
-      ++ lib.optional cfg.waySecure.enable waySecurePackage;
+        waySecurePackage
+      ];
 
     environment.sessionVariables = {
       NDI_CONFIG_DIR = configDir;

@@ -338,8 +338,8 @@ func loadAutoDBusOwn(app string) []string {
 	return out
 }
 
-func startDBusProxy(hostBus, outSock string, cfg envCfg, kind, name string, autoOwn []string, fallback config.Policy, fc dbusproxy.FileChooserConfig, openURIRoots []string, openURIPrefixMaps []dbusproxy.PathRewrite) (*dbusproxy.Server, error) {
-	dec := dbusproxy.NewDaemonDecider(cfg.socket, kind, name, autoOwn, fallback)
+func startDBusProxy(hostBus, outSock string, cfg envCfg, kind, name string, autoOwn []string, fc dbusproxy.FileChooserConfig, openURIRoots []string, openURIPrefixMaps []dbusproxy.PathRewrite) (*dbusproxy.Server, error) {
+	dec := dbusproxy.NewDaemonDecider(cfg.socket, kind, name, autoOwn)
 	return dbusproxy.Start(dbusproxy.Config{
 		HostBus:           hostBus,
 		ListenPath:        outSock,
@@ -1016,7 +1016,11 @@ func cmdApp(cfg envCfg, args []string) int {
 		notifyError(fmt.Sprintf("ndi: parse %s: %v", cfgPath, err))
 		return 1
 	}
-	appDefPol, _ := config.ParseFile(cfg.appDefaults, cfg.home)
+	appDefPol, err := config.ParseFile(cfg.appDefaults, cfg.home)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		notifyError(fmt.Sprintf("ndi: parse %s: %v", cfg.appDefaults, err))
+		return 1
+	}
 	pol = config.Merge(appDefPol, pol)
 
 	appHome := filepath.Join(cfg.home, ".local/share/ndi/homes", app)
@@ -1035,11 +1039,8 @@ func cmdApp(cfg envCfg, args []string) int {
 	cleanupStaleAppWorkDirs(rt, app)
 	tmpWork, err := os.MkdirTemp(rt, "ndi-app-"+app+"-")
 	if err != nil {
-		tmpWork, err = os.MkdirTemp("", "ndi-app-"+app+"-")
-		if err != nil {
-			notifyError(fmt.Sprintf("ndi: temp dir: %v", err))
-			return 1
-		}
+		notifyError(fmt.Sprintf("ndi: temp dir in %s: %v", rt, err))
+		return 1
 	}
 	defer os.RemoveAll(tmpWork)
 
@@ -1097,38 +1098,38 @@ func cmdApp(cfg envCfg, args []string) int {
 			}
 			openURIPrefixMaps = homeMirrorPairs(pol, cfg.home, appHome)
 		}
-		psrv, err := startDBusProxy(hostBus, outSock, cfg, "app", app, autoOwn, pol, fcCfg, openURIRoots, openURIPrefixMaps)
-		if err == nil {
-			dbusSock = outSock
-			cleanups = append(cleanups, func() {
-				_ = psrv.Close()
-			})
-		} else {
-			fmt.Fprintf(os.Stderr, "ndi: warning: dbus proxy failed: %v\n", err)
+		psrv, err := startDBusProxy(hostBus, outSock, cfg, "app", app, autoOwn, fcCfg, openURIRoots, openURIPrefixMaps)
+		if err != nil {
+			notifyError(fmt.Sprintf("ndi: dbus proxy failed for %s: %v", app, err))
+			return 1
 		}
+		dbusSock = outSock
+		cleanups = append(cleanups, func() {
+			_ = psrv.Close()
+		})
 	}
 
-	// Wayland socket (prefer way-secure if available, fall back to host socket).
+	// Wayland socket: mandatory wp-security-context-v1 via way-secure (fail closed).
 	waylandSock := ""
 	if wd := os.Getenv("WAYLAND_DISPLAY"); wd != "" {
 		hostWL := wd
 		if !filepath.IsAbs(hostWL) {
 			hostWL = filepath.Join(rt, wd)
 		}
-		if _, err := os.Stat(hostWL); err == nil {
-			secSock := filepath.Join(tmpWork, "wayland-0")
-			if wlCloser, err := startWaySecure(app, secSock, rt, wd); err == nil {
-				waylandSock = secSock
-				cleanups = append(cleanups, func() {
-					_ = wlCloser.Close()
-				})
-			} else {
-				if !errors.Is(err, exec.ErrNotFound) {
-					fmt.Fprintf(os.Stderr, "ndi: warning: way-secure failed (%v), falling back to host Wayland socket\n", err)
-				}
-				waylandSock = hostWL
-			}
+		if _, err := os.Stat(hostWL); err != nil {
+			notifyError(fmt.Sprintf("ndi: Wayland socket %s unavailable: %v", hostWL, err))
+			return 1
 		}
+		secSock := filepath.Join(tmpWork, "wayland-0")
+		wlCloser, err := startWaySecure(app, secSock, rt, wd)
+		if err != nil {
+			notifyError(fmt.Sprintf("ndi: way-secure failed for %s: %v", app, err))
+			return 1
+		}
+		waylandSock = secSock
+		cleanups = append(cleanups, func() {
+			_ = wlCloser.Close()
+		})
 	}
 
 	texecBin, err := exec.LookPath(tomoyoExecBin)
@@ -1272,14 +1273,13 @@ func cmdApp(cfg envCfg, args []string) int {
 		}
 	} else {
 		appTmp := filepath.Join("/tmp/ndi", "app-"+app)
-		if releaseAppTmp, err := acquireAppTmp(appTmp); err == nil {
-			cleanups = append(cleanups, releaseAppTmp)
-			bargs = append(bargs, "--bind", appTmp, "/tmp")
-		} else if err := os.MkdirAll(appTmp, 0700); err == nil {
-			bargs = append(bargs, "--bind", appTmp, "/tmp")
-		} else {
-			bargs = append(bargs, "--tmpfs", "/tmp", "--chmod", "1777", "/tmp")
+		releaseAppTmp, err := acquireAppTmp(appTmp)
+		if err != nil {
+			notifyError(fmt.Sprintf("ndi: prepare private /tmp for %s: %v", app, err))
+			return 1
 		}
+		cleanups = append(cleanups, releaseAppTmp)
+		bargs = append(bargs, "--bind", appTmp, "/tmp")
 	}
 	if sysTarget != "" {
 		bargs = append(bargs, "--symlink", sysTarget, "/run/current-system")
@@ -1609,10 +1609,17 @@ doneFlags:
 	if err := requireActive(cfg); err != nil {
 		return 1
 	}
-	pol, _ := config.ParseFile(cfgFile, cfg.home)
-	if projDefPol, err := config.ParseFile(cfg.projectDefaults, cfg.home); err == nil {
-		pol = config.Merge(projDefPol, pol)
+	pol, err := config.ParseFile(cfgFile, cfg.home)
+	if err != nil {
+		notifyError(fmt.Sprintf("ndi: parse %s: %v", cfgFile, err))
+		return 1
 	}
+	projDefPol, err := config.ParseFile(cfg.projectDefaults, cfg.home)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		notifyError(fmt.Sprintf("ndi: parse %s: %v", cfg.projectDefaults, err))
+		return 1
+	}
+	pol = config.Merge(projDefPol, pol)
 
 	inlineProxies := append(append([]string(nil), pol.Proxies...), cliProxies...)
 	proxyListFiles := append(append([]string(nil), pol.ProxyLists...), cliProxyLists...)
@@ -1636,9 +1643,12 @@ doneFlags:
 	unlockLaunch := func() {}
 	wasFrozen := false
 	if len(cmdArgs) == 0 {
-		if u, lerr := acquireProjectLaunchLock(projTmp, 10*time.Second); lerr == nil {
-			unlockLaunch = u
+		u, lerr := acquireProjectLaunchLock(projTmp, 10*time.Second)
+		if lerr != nil {
+			notifyError(fmt.Sprintf("ndi: project %s lock failed: %v", name, lerr))
+			return 1
 		}
+		unlockLaunch = u
 		defer unlockLaunch()
 		if cfg.suspendTimeout > 0 || exists(filepath.Join(projTmp, "frozen")) {
 			wasFrozen = thawProjectScope(name, projTmp)
@@ -1714,19 +1724,21 @@ doneFlags:
 		} else if ensureOnly {
 			env = unsetEnv(env, "DBUS_SESSION_BUS_ADDRESS")
 			env = unsetEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL")
-		} else if psrv, err := startDBusProxy(hostBus, outSock, cfg, "project", name, nil, pol, dbusproxy.FileChooserConfig{
-			Kind:        "project",
-			Name:        name,
-			ContextFile: filepath.Join(hostRT, "ndi-picker-ctx"),
-		}, nil, nil); err == nil {
+		} else {
+			psrv, err := startDBusProxy(hostBus, outSock, cfg, "project", name, nil, dbusproxy.FileChooserConfig{
+				Kind:        "project",
+				Name:        name,
+				ContextFile: filepath.Join(hostRT, "ndi-picker-ctx"),
+			}, nil, nil)
+			if err != nil {
+				notifyError(fmt.Sprintf("ndi: project %s dbus proxy failed: %v", name, err))
+				return 1
+			}
 			env = setEnv(env, "DBUS_SESSION_BUS_ADDRESS", "unix:path="+outSock)
 			env = setEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL", "1")
 			proxyClean = func() {
 				_ = psrv.Close()
 			}
-		} else {
-			env = unsetEnv(env, "DBUS_SESSION_BUS_ADDRESS")
-			env = unsetEnv(env, "NIXOS_XDG_OPEN_USE_PORTAL")
 		}
 	} else {
 		env = unsetEnv(env, "DBUS_SESSION_BUS_ADDRESS")
@@ -1834,9 +1846,10 @@ doneFlags:
 			if !retried && shouldRetryFastFootExit(time.Since(started), func() bool { return tmuxHasSession(tmuxBin, tmuxSock, name) }) {
 				retried = true
 				fmt.Fprintf(os.Stderr, "ndi: foot exited after %v with dead tmux session %q; recovering once\n", time.Since(started).Round(time.Millisecond), name)
-				reUnlock := func() {}
-				if u, lerr := acquireProjectLaunchLock(projTmp, 10*time.Second); lerr == nil {
-					reUnlock = u
+				reUnlock, lerr := acquireProjectLaunchLock(projTmp, 10*time.Second)
+				if lerr != nil {
+					notifyError(fmt.Sprintf("ndi: project %s recovery lock failed: %v", name, lerr))
+					return 1
 				}
 				reFrozen := false
 				if cfg.suspendTimeout > 0 || exists(filepath.Join(projTmp, "frozen")) {
@@ -2166,15 +2179,6 @@ func ensureProjectScopeWithOps(ops projectScopeOps, name, sock string, wasFrozen
 		}
 	}
 
-	// Fallback to starting a detached tmux session directly so the project still opens cleanly.
-	if ops.startDirectTmux != nil {
-		if derr := ops.startDirectTmux(); derr == nil && waitUntilScope(ops, ops.tmuxReadyWait, func() bool { return ops.hasSession(sock, name) }) {
-			if lastErr != nil {
-				fmt.Fprintf(os.Stderr, "ndi: warning: failed to start %s (%v: %s); fell back to direct tmux session\n", scope, lastErr, strings.TrimSpace(lastStderr))
-			}
-			return false, nil
-		}
-	}
 
 	if lastErr == nil {
 		return false, fmt.Errorf("failed to start tmux session %q", name)
@@ -2202,9 +2206,18 @@ func ensureProjectScope(cfg envCfg, name, root, dom, projTmp, npDir string, proj
 		innerCmd = wrapped
 	}
 
-	sc, _ := exec.LookPath("systemctl")
-	srun, srunErr := exec.LookPath("systemd-run")
-	envBin, envErr := exec.LookPath("env")
+	sc, err := exec.LookPath("systemctl")
+	if err != nil {
+		return false, fmt.Errorf("systemctl not found in PATH: %w", err)
+	}
+	srun, err := exec.LookPath("systemd-run")
+	if err != nil {
+		return false, fmt.Errorf("systemd-run not found in PATH: %w", err)
+	}
+	envBin, err := exec.LookPath("env")
+	if err != nil {
+		return false, fmt.Errorf("env not found in PATH: %w", err)
+	}
 
 	ops := projectScopeOps{
 		hasSession:  func(s, n string) bool { return tmuxHasSession(tmuxBin, s, n) },
@@ -2215,20 +2228,16 @@ func ensureProjectScope(cfg envCfg, name, root, dom, projTmp, npDir string, proj
 			cmd.Env = projEnv
 			return cmd.Run()
 		},
-	}
-	if sc != "" {
-		ops.activeState = func(scope string) string { return systemctlUserProp(sc, scope, "ActiveState") }
-		ops.stopScope = func(scope string) {
+		activeState: func(scope string) string { return systemctlUserProp(sc, scope, "ActiveState") },
+		stopScope: func(scope string) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			_ = exec.CommandContext(ctx, sc, "--user", "stop", scope).Run()
-		}
-		ops.resetFailed = func(scope string) {
+		},
+		resetFailed: func(scope string) {
 			_ = exec.Command(sc, "--user", "reset-failed", scope).Run()
-		}
-	}
-	if srunErr == nil && envErr == nil {
-		ops.startScopedTmux = func(scope string) (string, error) {
+		},
+		startScopedTmux: func(scope string) (string, error) {
 			args := []string{
 				"--user", "--scope", "--collect", "--quiet",
 				"--unit=" + strings.TrimSuffix(scope, ".scope"),
@@ -2246,7 +2255,7 @@ func ensureProjectScope(cfg envCfg, name, root, dom, projTmp, npDir string, proj
 			cmd.Stderr = &stderrBuf
 			err := cmd.Run()
 			return stderrBuf.String(), err
-		}
+		},
 	}
 	return ensureProjectScopeWithOps(ops, name, sock, wasFrozen)
 }
@@ -2631,10 +2640,10 @@ func cmdPick(cfg envCfg) int {
 		_ = os.MkdirAll(cfg.projectsDir, 0755)
 		raw, err := runPicker(context.Background(), "new", cfg.projectsDir)
 		if err != nil {
-			raw, err = runFuzzel(context.Background(), "pick",
-				[]string{"--dmenu", "--lines=0", "--prompt", "new project> "}, "")
+			notifyError(fmt.Sprintf("ndi: picker failed: %v", err))
+			return 1
 		}
-		if err != nil || strings.TrimSpace(raw) == "" {
+		if strings.TrimSpace(raw) == "" {
 			return 0
 		}
 		name, root, err := resolveNewProject(cfg, raw)
@@ -2834,7 +2843,10 @@ func cmdEdit(cfg envCfg, args []string) int {
 	case "Allow camera":
 		_ = config.AppendRule(target, "camera", -1, -1)
 	}
-	_, _ = ctlRequest(cfg.socket, "POST", "/sync", nil, 5*time.Second)
+	if _, err := ctlRequest(cfg.socket, "POST", "/sync", nil, 5*time.Second); err != nil {
+		notifyError(fmt.Sprintf("ndi edit: sync failed: %v", err))
+		return 1
+	}
 	return 0
 }
 
@@ -2874,8 +2886,8 @@ func cmdGrant(cfg envCfg, args []string) int {
 		}
 	}
 	if kind == "" {
-		// Backward-compatible: `ndi grant <policy-rel-path>` opens interactive edit.
-		return cmdEdit(cfg, args)
+		fmt.Fprintln(os.Stderr, "usage: ndi grant (--app <name> | --project <name> [--program <prog>]) <ro|rw> <path>")
+		return 2
 	}
 	if !config.ValidName(name) {
 		fmt.Fprintf(os.Stderr, "ndi grant: invalid %s name %q\n", kind, name)
@@ -2936,8 +2948,9 @@ func cmdGrant(cfg envCfg, args []string) int {
 		fmt.Fprintf(os.Stderr, "ndi grant: write %s: %v\n", target, err)
 		return 1
 	}
-	if cfg.socket != "" {
-		_, _ = ctlRequest(cfg.socket, "POST", "/sync", nil, 5*time.Second)
+	if _, err := ctlRequest(cfg.socket, "POST", "/sync", nil, 5*time.Second); err != nil {
+		fmt.Fprintf(os.Stderr, "ndi grant: sync failed: %v\n", err)
+		return 1
 	}
 	fmt.Printf("granted %s %s -> %s\n", mode, contracted, scope)
 	return 0
@@ -2965,8 +2978,6 @@ func runPicker(ctx context.Context, mode, startOrInit string) (string, error) {
 	}
 	var args []string
 	switch mode {
-	case "text":
-		args = []string{"--text", startOrInit}
 	case "new":
 		args = []string{"--new", startOrInit}
 	default:

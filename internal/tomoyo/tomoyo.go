@@ -548,7 +548,7 @@ func ExpandPathPatterns(raw string) []string {
 		return []string{pat}
 	}
 	// TOMOYO proc:/ and sys:/ rules may use '$' for numeric wildcards (e.g. proc:/$/oom_score_adj).
-	escapeDollar := strings.HasPrefix(raw, "proc:/") || strings.HasPrefix(raw, "sys:/")
+	escapeDollar := strings.HasPrefix(raw, "proc:/") || strings.HasPrefix(raw, "sysfs:/")
 	if !strings.ContainsAny(raw, "*?") && !(escapeDollar && strings.Contains(raw, "$")) {
 		clean := strings.TrimSuffix(filepath.Clean(raw), "/")
 		if clean == "" {
@@ -846,9 +846,6 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 			addDom(dom, "network unix dgram send /var/run/log")
 			addDom(dom, "network unix dgram send /var/run/syslog")
 			addDom(dom, "network unix dgram send /run/systemd/journal/dev-log")
-			addDom(dom, fmt.Sprintf(`network unix stream connect /run/user/%d/wayland-\*`, s.uid))
-			addDom(dom, fmt.Sprintf("network unix stream connect /run/user/%d/bus", s.uid))
-			addDom(dom, fmt.Sprintf(`network unix stream connect /run/user/%d/ndi-app-\*/\*`, s.uid))
 			addDom(dom, "network unix stream connect /run/udev/control")
 			if p.Audio || p.Camera {
 				addDom(dom, fmt.Sprintf("network unix stream connect /run/user/%d/pipewire-0", s.uid))
@@ -957,6 +954,7 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 		// Inside bwrap, appHome and appDocDir are mounted at their canonical paths,
 		// so TOMOYO sees identical paths for both bwrap and usesOwnBwrap apps.
 		emitDomain(dom, p, roGroups, rwGroups, nil, true, false)
+		addDom(dom, fmt.Sprintf(`network unix stream connect /run/user/%d/ndi-app-%s-\*/\*`, s.uid, Escape(app)))
 	}
 
 	// 3. CLI Projects + per-project-program subdomains (both direct and proxy-netns domains)

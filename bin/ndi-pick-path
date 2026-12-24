@@ -3,7 +3,6 @@
 # Inherits the user's foot theme (no hardcoded palette).
 #   ndi-pick-path [START]
 #   ndi-pick-path --new [START]
-#   ndi-pick-path --text [INITIAL]
 set -uo pipefail
 
 foot=${NDI_PICK_FOOT:-foot}
@@ -17,10 +16,7 @@ if [[ ${1:-} == --inside ]]; then
   out=${2:?missing output file}
   shift 2
 fi
-if [[ ${1:-} == --text ]]; then
-  mode=text
-  initial=${2:-}
-elif [[ ${1:-} == --new ]]; then
+if [[ ${1:-} == --new ]]; then
   mode=new
   initial=${2:-$HOME}
 else
@@ -47,11 +43,7 @@ set bell-style none
 "\C-u": unix-line-discard
 "\e": "\C-u\C-d"
 EOF
-  if [[ $mode == text ]]; then
-    printf 'set disable-completion on\n' >>"$rc"
-    size=76x5
-    args=(--text "$initial")
-  elif [[ $mode == new ]]; then
+  if [[ $mode == new ]]; then
     size=76x14
     args=(--new "$initial")
   else
@@ -101,20 +93,16 @@ if [[ $mode == path && $initial =~ ^([^/[:space:]]+:)(/.*)$ ]]; then
   fi
   line=$initial
   [[ $line == */ ]] || line+=/
-elif [[ $mode == path || $mode == new ]]; then
+else
   start=$initial
   [[ -d $start ]] || start=$HOME
   cd -- "$start" || exit 1
   start_real=$(realpath -e -- "$start" 2>/dev/null || printf '%s' "$start")
   line=$(contract "$start")
   [[ $line == */ ]] || line+=/
-else
-  line=$initial
 fi
 
-if [[ $mode == text ]]; then
-  hint='Pattern (Enter accept · Esc cancel)'
-elif [[ $mode == new ]]; then
+if [[ $mode == new ]]; then
   hint='New project (Tab complete · ^W segment · Enter create · Esc cancel)'
 else
   hint='Folder (Tab complete · ^W segment · wildcards * ** ok · Enter pick · Esc cancel)'
@@ -131,13 +119,7 @@ while :; do
 
   IFS= read -r -e -i "$line" -p $'\001\033[1m\002❯\001\033[0m\002 ' line || exit 1
 
-  if [[ $mode == text ]]; then
-    if [[ -n $line ]]; then
-      printf '%s\n' "$line" >"$out"
-      exit 0
-    fi
-    err_msg='Pattern cannot be empty'
-  elif [[ $mode == new ]]; then
+  if [[ $mode == new ]]; then
     cand=$(expand "$line")
     if [[ -n $line ]] \
       && resolved=$(realpath -m -- "$cand" 2>/dev/null) \

@@ -442,7 +442,7 @@ func TestDaemonDeciderHTTPIntegration(t *testing.T) {
 	go srv.Serve(ln)
 	t.Cleanup(func() { _ = srv.Close() })
 
-	dec := dbusproxy.NewDaemonDecider(sock, "app", "fluffychat", []string{"im.fluffychat.Fluffychat"}, config.Policy{})
+	dec := dbusproxy.NewDaemonDecider(sock, "app", "fluffychat", []string{"im.fluffychat.Fluffychat"})
 
 	// Default policy & autoOwn work without prompting.
 	if allow, deny := dec.Check("talk", "org.freedesktop.Notifications", ""); !allow || deny {

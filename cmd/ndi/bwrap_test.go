@@ -214,10 +214,22 @@ func TestCmdGrant(t *testing.T) {
 	if err := os.MkdirAll(docs, 0755); err != nil {
 		t.Fatal(err)
 	}
+	sock := filepath.Join(tmp, "ctl.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})}
+	go srv.Serve(ln)
+	t.Cleanup(func() { _ = srv.Close() })
+
 	cfg := envCfg{
 		home:      home,
 		uid:       1000,
 		configDir: cfgDir,
+		socket:    sock,
 	}
 
 	if rc := cmdGrant(cfg, []string{"--app", "chromium", "rw", docs}); rc != 0 {
@@ -259,6 +271,11 @@ func TestCmdGrant(t *testing.T) {
 	}
 	if rc := cmdGrant(cfg, []string{"--app", "chromium", "exec", docs}); rc == 0 {
 		t.Fatalf("expected invalid mode to fail")
+	}
+	cfgDown := cfg
+	cfgDown.socket = filepath.Join(tmp, "missing.sock")
+	if rc := cmdGrant(cfgDown, []string{"--app", "chromium", "ro", docs}); rc == 0 {
+		t.Fatalf("expected cmdGrant to fail closed when daemon sync is unreachable")
 	}
 }
 

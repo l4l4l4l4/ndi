@@ -438,6 +438,12 @@ func TestCompileCameraGrant(t *testing.T) {
 	if notes["network unix stream connect /run/user/1000/ndi-gpg-agent.sock"] {
 		t.Fatalf("ndi-gpg-agent.sock must not be emitted")
 	}
+	if notes[`network unix stream connect /run/user/1000/wayland-\*`] || notes["network unix stream connect /run/user/1000/bus"] {
+		t.Fatalf("GUI app domain must never allow raw host wayland or host bus sockets")
+	}
+	if !notes[`network unix stream connect /run/user/1000/ndi-app-notes-\*/\*`] {
+		t.Fatalf("expected app-scoped proxy socket rule for notes")
+	}
 	if notes["network unix stream connect /run/user/1000/gnupg/S.gpg-agent.extra"] {
 		t.Fatalf("S.gpg-agent.extra must be fail-closed without explicit unix grant")
 	}

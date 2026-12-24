@@ -1221,12 +1221,12 @@ type cachedPolicy struct {
 }
 
 // DaemonDecider backs a dbusproxy.Server with live ndi-daemon policy lookups and prompts.
+// If ndi-daemon is unreachable, policy lookups fail closed (deny).
 type DaemonDecider struct {
-	Socket   string
-	Kind     string // "app" or "project"
-	Name     string
-	AutoOwn  []string
-	Fallback config.Policy // used if ndi-daemon is unreachable
+	Socket  string
+	Kind    string // "app" or "project"
+	Name    string
+	AutoOwn []string
 
 	client *http.Client
 	mu     sync.Mutex
@@ -1234,7 +1234,7 @@ type DaemonDecider struct {
 }
 
 // NewDaemonDecider creates a Decider talking to ndi-daemon over socketPath.
-func NewDaemonDecider(socketPath, kind, name string, autoOwn []string, fallback config.Policy) *DaemonDecider {
+func NewDaemonDecider(socketPath, kind, name string, autoOwn []string) *DaemonDecider {
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer
@@ -1242,29 +1242,28 @@ func NewDaemonDecider(socketPath, kind, name string, autoOwn []string, fallback 
 		},
 	}
 	return &DaemonDecider{
-		Socket:   socketPath,
-		Kind:     kind,
-		Name:     name,
-		AutoOwn:  append([]string(nil), autoOwn...),
-		Fallback: fallback,
-		client:   &http.Client{Transport: tr},
-		cache:    make(map[string]cachedPolicy),
+		Socket:  socketPath,
+		Kind:    kind,
+		Name:    name,
+		AutoOwn: append([]string(nil), autoOwn...),
+		client:  &http.Client{Transport: tr},
+		cache:   make(map[string]cachedPolicy),
 	}
 }
 
-func (d *DaemonDecider) policyFor(program string) config.Policy {
+func (d *DaemonDecider) policyFor(program string) (config.Policy, bool) {
 	if d.Kind != "project" {
 		program = ""
 	}
 	d.mu.Lock()
 	if cp, ok := d.cache[program]; ok && time.Since(cp.fetched) < policyCacheTTL {
 		d.mu.Unlock()
-		return cp.pol
+		return cp.pol, true
 	}
 	d.mu.Unlock()
 
 	if d.Socket == "" {
-		return d.Fallback
+		return config.Policy{}, false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), daemonSnapshotTimeout)
 	defer cancel()
@@ -1276,15 +1275,15 @@ func (d *DaemonDecider) policyFor(program string) config.Policy {
 	}
 	req, err := http.NewRequestWithContext(ctx, "GET", "http://unix/dbus-policy?"+q.Encode(), nil)
 	if err != nil {
-		return d.Fallback
+		return config.Policy{}, false
 	}
 	resp, err := d.client.Do(req)
 	if err != nil {
-		return d.Fallback
+		return config.Policy{}, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return d.Fallback
+		return config.Policy{}, false
 	}
 	var snap struct {
 		Talk     []string `json:"talk"`
@@ -1293,7 +1292,7 @@ func (d *DaemonDecider) policyFor(program string) config.Policy {
 		DenyOwn  []string `json:"deny_own"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&snap); err != nil {
-		return d.Fallback
+		return config.Policy{}, false
 	}
 	pol := config.Policy{
 		DBusTalk:     snap.Talk,
@@ -1304,7 +1303,7 @@ func (d *DaemonDecider) policyFor(program string) config.Policy {
 	d.mu.Lock()
 	d.cache[program] = cachedPolicy{pol: pol, fetched: time.Now()}
 	d.mu.Unlock()
-	return pol
+	return pol, true
 }
 
 func (d *DaemonDecider) invalidate(program string) {
@@ -1322,7 +1321,10 @@ func (d *DaemonDecider) Check(op, busName, program string) (allowed, denied bool
 			return true, false
 		}
 	}
-	pol := d.policyFor(program)
+	pol, ok := d.policyFor(program)
+	if !ok {
+		return false, true
+	}
 	if config.PolicyAllowsDBus(pol, op, busName) {
 		return true, false
 	}

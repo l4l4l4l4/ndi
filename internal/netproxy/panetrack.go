@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
-	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -425,19 +424,3 @@ func buildPaneProcessMap(panes []tmuxPaneInfo) map[int]string {
 	return out
 }
 
-// ParseTargetAddr parses "host:port" into (netip.Addr, port) if host is an IP literal.
-func ParseTargetAddr(addr string) (netip.Addr, uint16, bool) {
-	host, portStr, err := net.SplitHostPort(addr)
-	if err != nil {
-		return netip.Addr{}, 0, false
-	}
-	ip, err := netip.ParseAddr(host)
-	if err != nil {
-		return netip.Addr{}, 0, false
-	}
-	p, err := strconv.Atoi(portStr)
-	if err != nil || p < 0 || p > 65535 {
-		return netip.Addr{}, 0, false
-	}
-	return ip, uint16(p), true
-}
