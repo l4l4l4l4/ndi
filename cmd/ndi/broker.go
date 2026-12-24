@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -586,13 +587,38 @@ func (b *agentBroker) projectKnown(target string) bool {
 	return false
 }
 
+func mergeSystemdGraphicalEnv(env []string) []string {
+	sc, err := exec.LookPath("systemctl")
+	if err != nil {
+		return env
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, sc, "--user", "show-environment").Output()
+	if err != nil {
+		return env
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || v == "" {
+			continue
+		}
+		switch k {
+		case "WAYLAND_DISPLAY", "SWAYSOCK", "DISPLAY", "XDG_CURRENT_DESKTOP":
+			env = setEnv(env, k, v)
+		}
+	}
+	return env
+}
+
 func (b *agentBroker) launchPick() error {
 	exe, err := os.Executable()
 	if err != nil || exe == "" {
 		exe = ndiSelfCommand()
 	}
 	cmd := exec.Command(exe, "pick")
-	env := unsetEnv(os.Environ(), "NDI_SCOPE")
+	env := mergeSystemdGraphicalEnv(os.Environ())
+	env = unsetEnv(env, "NDI_SCOPE")
 	env = unsetEnv(env, "NDI_PROJECT")
 	env = unsetEnv(env, "NDI_PROJECT_ROOT")
 	cmd.Env = env
@@ -1017,5 +1043,21 @@ flags:
 	} else {
 		fmt.Printf("sent to %s\n", target)
 	}
+	return 0
+}
+
+func cmdBroker(cfg envCfg) int {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	rt := hostRuntimeDir(cfg)
+	brokerSock := filepath.Join(rt, "ndi-agent-broker.sock")
+	srv, err := startAgentBroker(cfg, brokerSock)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ndi broker: %v\n", err)
+		return 1
+	}
+	defer srv.Close()
+	<-ctx.Done()
 	return 0
 }

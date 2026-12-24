@@ -3310,19 +3310,6 @@ func cmdPrompt(cfg envCfg) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if os.Getenv("NDI_AGENT_BROKER") != "0" {
-		rt := os.Getenv("XDG_RUNTIME_DIR")
-		if rt == "" {
-			rt = fmt.Sprintf("/run/user/%d", cfg.uid)
-		}
-		brokerSock := filepath.Join(rt, "ndi-agent-broker.sock")
-		if bsrv, err := startAgentBroker(cfg, brokerSock); err != nil {
-			fmt.Fprintf(os.Stderr, "ndi prompt: agent broker warning: %v\n", err)
-		} else {
-			defer bsrv.Close()
-		}
-	}
-
 	pollClient := &http.Client{
 		Timeout:   15 * time.Second,
 		Transport: ctlTransport(cfg.socket, true),
@@ -3453,6 +3440,7 @@ Usage:
   ndi grant --app <name> <ro|rw> <path>
                                     Grant a path rule and sync TOMOYO live
   ndi prompt                        Run interactive TOMOYO prompt listener (systemd user service)
+  ndi broker                        Run inter-project agent & pick broker (systemd user service)
   ndi status                        Show TOMOYO/daemon status and audit systemd services
   ndi reload                        Sync ~/.config/ndi into kernel TOMOYO immediately
   ndi raw <cmd> [args...]           Run an auto-wrapped command unsandboxed
@@ -3494,6 +3482,8 @@ func main() {
 		os.Exit(cmdGrant(cfg, os.Args[2:]))
 	case "prompt":
 		os.Exit(cmdPrompt(cfg))
+	case "broker":
+		os.Exit(cmdBroker(cfg))
 	case "status":
 		os.Exit(cmdStatus(cfg))
 	case "reload":

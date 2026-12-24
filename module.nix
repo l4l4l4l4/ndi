@@ -804,12 +804,27 @@ in
         Environment = [
           "NDI_CONFIG_DIR=${configDir}"
           "NDI_PROJECTS_DIR=${projectsDir}"
+          "PATH=${lib.makeBinPath [ ndiPackage pkgs.fuzzel pkgs.foot pkgs.bash pkgs.coreutils pkgs.libnotify ]}:/etc/profiles/per-user/${user.name}/bin:/run/current-system/sw/bin"
+        ];
+        Restart = "on-failure";
+        RestartSec = 2;
+      };
+    };
+
+    systemd.user.services.ndi-broker = {
+      description = "ndi inter-project agent and picker broker";
+      wantedBy = [ "default.target" ];
+      serviceConfig = {
+        ExecStart = "${ndiPackage}/bin/ndi broker";
+        Environment = [
+          "NDI_CONFIG_DIR=${configDir}"
+          "NDI_PROJECTS_DIR=${projectsDir}"
           "NDI_PROJECT_DEFAULTS=/etc/ndi/defaults/project"
           "NDI_APP_DEFAULTS=/etc/ndi/defaults/app"
           "NDI_SUSPEND_TIMEOUT=${toString cfg.projectSuspendTimeout}"
           "NDI_TUN2SOCKS_BIN=${pkgs.tun2socks}/bin/tun2socks"
           "NDI_IP_BIN=${pkgs.iproute2}/bin/ip"
-          "PATH=${lib.makeBinPath [ ndiPackage pkgs.fuzzel pkgs.foot pkgs.bash pkgs.coreutils pkgs.libnotify ]}:/etc/profiles/per-user/${user.name}/bin:/run/current-system/sw/bin"
+          "PATH=${lib.makeBinPath [ ndiPackage pkgs.tmux pkgs.fuzzel pkgs.foot pkgs.bash pkgs.coreutils pkgs.libnotify ]}:/etc/profiles/per-user/${user.name}/bin:/run/current-system/sw/bin"
         ];
         Restart = "on-failure";
         RestartSec = 2;
