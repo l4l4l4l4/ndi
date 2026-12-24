@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"ndi/internal/config"
-	"ndi/internal/livemount"
 	"ndi/internal/tomoyo"
 )
 
@@ -87,7 +86,6 @@ type daemon struct {
 	appDefaults     string
 	programDefaults string
 	syncer          *tomoyo.Syncer
-	liveMounts      *livemount.Manager
 	procDomain      func(uint32) (string, error) // defaults to tomoyo.ProcessDomain
 
 	syncMu  sync.Mutex    // serializes kernel TOMOYO Sync calls
@@ -189,11 +187,6 @@ func (d *daemon) syncPolicy() error {
 	}
 	if err := d.syncer.Sync(st, defs); err != nil {
 		return err
-	}
-	if d.liveMounts != nil {
-		if err := d.liveMounts.Sync(st, defs.App); err != nil {
-			log.Printf("ndi-daemon: live mounts sync warning: %v", err)
-		}
 	}
 	d.storeMu.Lock()
 	d.store = st
@@ -1323,7 +1316,6 @@ func main() {
 	appDef := flag.String("app-defaults", "/etc/ndi/defaults/app", "default policy file for GUI apps")
 	progDef := flag.String("program-defaults", "/etc/ndi/defaults/programs", "default per-program policy directory")
 	sockPath := flag.String("socket", "/run/ndi/ctl.sock", "control unix socket path")
-	liveMountsDir := flag.String("live-mounts", livemount.DefaultBaseDir, "base directory for per-app live shared mount roots (empty disables)")
 	flag.Parse()
 
 	if *home == "" {
@@ -1350,9 +1342,6 @@ func main() {
 		syncCh:          make(chan struct{}, 1),
 		pending:         make(map[string]*pendingQuery),
 		notify:          make(chan struct{}),
-	}
-	if *liveMountsDir != "" {
-		d.liveMounts = livemount.NewManager(*liveMountsDir, *home, uint32(*uid))
 	}
 
 	if err := d.syncer.EnsureProfile(); err != nil {

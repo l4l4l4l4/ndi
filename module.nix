@@ -775,7 +775,6 @@ in
 
     systemd.tmpfiles.rules = [
       "d /run/ndi 0755 root root - -"
-      "d /run/ndi/mounts 0755 root root - -"
       "d /tmp/ndi 1777 root root - -"
     ];
 
@@ -795,7 +794,7 @@ in
           "${pkgs.coreutils}/bin/install -m 0755 -o root -g root ${ndiPackage}/bin/ndi-daemon /run/ndi/ndi-daemon"
           "${pkgs.coreutils}/bin/rm -f /run/ndi/ctl.sock"
         ];
-        ExecStart = "/run/ndi/ndi-daemon --uid ${toString uid} --gid ${toString gid} --home ${home} --config ${configDir} --projects ${projectsDir} --base-defaults /etc/ndi/defaults/base --project-defaults /etc/ndi/defaults/project --app-defaults /etc/ndi/defaults/app --program-defaults /etc/ndi/defaults/programs --socket /run/ndi/ctl.sock --live-mounts /run/ndi/mounts";
+        ExecStart = "/run/ndi/ndi-daemon --uid ${toString uid} --gid ${toString gid} --home ${home} --config ${configDir} --projects ${projectsDir} --base-defaults /etc/ndi/defaults/base --project-defaults /etc/ndi/defaults/project --app-defaults /etc/ndi/defaults/app --program-defaults /etc/ndi/defaults/programs --socket /run/ndi/ctl.sock";
         Restart = "on-failure";
         RestartSec = 2;
       };

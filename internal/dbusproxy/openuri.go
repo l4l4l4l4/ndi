@@ -1,13 +1,11 @@
 package dbusproxy
 
 import (
-	"bufio"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -140,67 +138,6 @@ func isOpenURIFDCall(msg *Message) bool {
 	return msg.Member == "OpenFile" || msg.Member == "OpenDirectory"
 }
 
-// unescapeMountInfoPath decodes Linux /proc/self/mountinfo octal escapes
-// (such as \040 for space, \011 for tab, \012 for newline, \134 for backslash).
-func unescapeMountInfoPath(s string) string {
-	if !strings.ContainsRune(s, '\\') {
-		return s
-	}
-	var out strings.Builder
-	out.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\\' && i+3 < len(s) {
-			if v, err := strconv.ParseUint(s[i+1:i+4], 8, 8); err == nil {
-				out.WriteByte(byte(v))
-				i += 3
-				continue
-			}
-		}
-		out.WriteByte(s[i])
-	}
-	return out.String()
-}
-
-// liveMountHostRoots reads /proc/self/mountinfo and returns the canonical host
-// paths currently bind-mounted inside liveMountRoot (e.g. /run/ndi/mounts/<app>).
-func liveMountHostRoots(mountInfoPath, liveMountRoot string) []string {
-	root := filepath.Clean(liveMountRoot)
-	if root == "" || root == "/" || !filepath.IsAbs(root) {
-		return nil
-	}
-	prefix := root + "/"
-	f, err := os.Open(mountInfoPath)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-
-	var out []string
-	seen := make(map[string]struct{})
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
-	for sc.Scan() {
-		fields := strings.Fields(sc.Text())
-		if len(fields) < 5 {
-			continue
-		}
-		mp := unescapeMountInfoPath(fields[4])
-		if !strings.HasPrefix(mp, prefix) {
-			continue
-		}
-		hostPath := filepath.Clean("/" + strings.TrimPrefix(mp, prefix))
-		if hostPath == "/" {
-			continue
-		}
-		if _, dup := seen[hostPath]; dup {
-			continue
-		}
-		seen[hostPath] = struct{}{}
-		out = append(out, hostPath)
-	}
-	return out
-}
-
 func sameInodePath(path string, want syscall.Stat_t) bool {
 	var st syscall.Stat_t
 	if err := syscall.Stat(path, &st); err != nil {
@@ -276,7 +213,7 @@ type PathRewrite struct {
 	To   string
 }
 
-func remapOpenURIFD(clientFD int, roots []string, rewrites []PathRewrite, docMountRoot, liveMountRoot string) (int, bool) {
+func remapOpenURIFD(clientFD int, roots []string, rewrites []PathRewrite, docMountRoot string) (int, bool) {
 	var clientSt syscall.Stat_t
 	if err := syscall.Fstat(clientFD, &clientSt); err != nil {
 		return -1, false
@@ -423,13 +360,6 @@ func remapOpenURIFD(clientFD int, roots []string, rewrites []PathRewrite, docMou
 	for _, rw := range rewrites {
 		if fd, ok := tryWithReal(rw.To); ok {
 			return fd, true
-		}
-	}
-	if liveMountRoot != "" {
-		for _, root := range liveMountHostRoots("/proc/self/mountinfo", liveMountRoot) {
-			if fd, ok := tryWithReal(root); ok {
-				return fd, true
-			}
 		}
 	}
 	return -1, false

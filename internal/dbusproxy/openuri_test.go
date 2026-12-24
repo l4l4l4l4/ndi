@@ -7,8 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -134,25 +132,6 @@ func TestOpenInPortal(t *testing.T) {
 	}
 }
 
-func TestLiveMountHostRoots(t *testing.T) {
-	mountInfo := filepath.Join(t.TempDir(), "mountinfo")
-	content := strings.Join([]string{
-		`1443 45 0:100 / /run/ndi/mounts/ayugram rw,nosuid,nodev shared:1 - tmpfs tmpfs rw`,
-		`1472 1443 259:4 /music /run/ndi/mounts/ayugram/booba/My\040Music rw shared:2 - ext4 /dev/nvme1n1p1 rw`,
-		`1476 1443 254:0 /home/u/Downloads /run/ndi/mounts/ayugram/home/u/Downloads rw shared:3 - ext4 /dev/dm-0 rw`,
-		`1477 1443 254:0 /home/u/Downloads /run/ndi/mounts/ayugram/home/u/Downloads rw shared:3 - ext4 /dev/dm-0 rw`,
-		`1490 45 254:0 /home/u/Docs /run/ndi/mounts/other/home/u/Docs ro shared:4 - ext4 /dev/dm-0 rw`,
-	}, "\n") + "\n"
-	if err := os.WriteFile(mountInfo, []byte(content), 0600); err != nil {
-		t.Fatal(err)
-	}
-	got := liveMountHostRoots(mountInfo, "/run/ndi/mounts/ayugram")
-	want := []string{"/booba/My Music", "/home/u/Downloads"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("liveMountHostRoots = %q, want %q", got, want)
-	}
-}
-
 func openFDInBwrap(t *testing.T, bwrapArgs []string, openPath string) int {
 	t.Helper()
 	bwrapBin, err := exec.LookPath("bwrap")
@@ -242,7 +221,7 @@ func TestRemapOpenURIFDBwrap(t *testing.T) {
 		if raw == pcbHostPath {
 			t.Skip("kernel exposed full host path across bwrap bind mount")
 		}
-		hostFD, ok := remapOpenURIFD(clientFD, []string{appHome, downloads}, nil, "", "")
+		hostFD, ok := remapOpenURIFD(clientFD, []string{appHome, downloads}, nil, "")
 		if !ok {
 			t.Fatalf("remapOpenURIFD failed for raw=%q", raw)
 		}
@@ -260,7 +239,7 @@ func TestRemapOpenURIFDBwrap(t *testing.T) {
 		clientFD := openFDInBwrap(t, []string{"--ro-bind", singleHostPath, singleMountDst}, singleMountDst)
 		defer syscall.Close(clientFD)
 
-		hostFD, ok := remapOpenURIFD(clientFD, []string{appHome, singleHostPath}, nil, "", "")
+		hostFD, ok := remapOpenURIFD(clientFD, []string{appHome, singleHostPath}, nil, "")
 		if !ok {
 			t.Fatalf("remapOpenURIFD failed for single-file bind mount")
 		}
@@ -298,7 +277,7 @@ func TestRemapOpenURIFDBwrap(t *testing.T) {
 		// 1. Inside bwrap bind-mount of docMountRoot.
 		bwrapFD := openFDInBwrap(t, []string{"--bind", docMountRoot, docMountRoot}, byAppFile)
 		defer syscall.Close(bwrapFD)
-		hostFD, ok := remapOpenURIFD(bwrapFD, []string{appHome, docMountRoot}, nil, docMountRoot, "")
+		hostFD, ok := remapOpenURIFD(bwrapFD, []string{appHome, docMountRoot}, nil, docMountRoot)
 		if !ok {
 			t.Fatalf("remapOpenURIFD failed for bwrap doc/by-app file")
 		}
@@ -317,7 +296,7 @@ func TestRemapOpenURIFDBwrap(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer syscall.Close(ownFD)
-		hostFD2, ok := remapOpenURIFD(ownFD, []string{appHome, docMountRoot}, nil, docMountRoot, "")
+		hostFD2, ok := remapOpenURIFD(ownFD, []string{appHome, docMountRoot}, nil, docMountRoot)
 		if !ok {
 			t.Fatalf("remapOpenURIFD failed for host doc/by-app file")
 		}
@@ -522,7 +501,7 @@ os.close(fd)`
 				clientFD := <-done
 				if clientFD >= 0 {
 					defer syscall.Close(clientFD)
-					hostFD, ok := remapOpenURIFD(clientFD, nil, rewrites, "", "")
+					hostFD, ok := remapOpenURIFD(clientFD, nil, rewrites, "")
 					if !ok {
 						raw, _ := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", clientFD))
 						t.Fatalf("remapOpenURIFD failed for home-mirror bind (raw=%q)", raw)
