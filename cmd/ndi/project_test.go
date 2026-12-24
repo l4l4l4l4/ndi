@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"ndi/internal/gpgproxy"
+	"ndi/internal/config"
 )
 
 func TestResolveNewProject(t *testing.T) {
@@ -282,9 +282,9 @@ func TestSetupPublicGnupgHomeExcludesPrivateKeys(t *testing.T) {
 
 	dstDir := filepath.Join(tmp, "proj-gnupg")
 	hostRT := filepath.Join(tmp, "run")
-	proxySock := filepath.Join(hostRT, "ndi-gpg-agent.sock")
+	extraSock := filepath.Join(hostRT, "gnupg", "S.gpg-agent.extra")
 
-	if !setupPublicGnupgHome(hostHome, dstDir, hostRT, proxySock, true) {
+	if !setupPublicGnupgHome(hostHome, dstDir, hostRT, extraSock, true) {
 		t.Fatalf("expected setupPublicGnupgHome to succeed")
 	}
 
@@ -300,10 +300,32 @@ func TestSetupPublicGnupgHomeExcludesPrivateKeys(t *testing.T) {
 			t.Fatalf("secret %s must NEVER be copied into public GNUPGHOME", secret)
 		}
 	}
-	wantLink := filepath.Join(hostRT, "gnupg", gpgproxy.SocketDirHash(dstDir), "S.gpg-agent")
+	wantLink := filepath.Join(hostRT, "gnupg", gpgSocketDirHash(dstDir), "S.gpg-agent")
 	target, err := os.Readlink(wantLink)
-	if err != nil || target != proxySock {
-		t.Fatalf("S.gpg-agent symlink = %q (err=%v), want %q", target, err, proxySock)
+	if err != nil || target != extraSock {
+		t.Fatalf("S.gpg-agent symlink = %q (err=%v), want %q", target, err, extraSock)
+	}
+}
+
+
+func TestPolicyAllowsUnix(t *testing.T) {
+	pol := config.Policy{
+		Unix: []string{
+			"/run/user/1000/gnupg/S.gpg-agent.extra",
+			"/run/user/1000/ssh-*",
+		},
+	}
+	if !policyAllowsUnix(pol, "/run/user/1000/gnupg/S.gpg-agent.extra") {
+		t.Fatalf("expected exact unix socket match")
+	}
+	if policyAllowsUnix(pol, "/run/user/1000/gnupg/S.gpg-agent") {
+		t.Fatalf("full S.gpg-agent must not match S.gpg-agent.extra")
+	}
+	if !policyAllowsUnix(pol, "/run/user/1000/ssh-agent.sock") {
+		t.Fatalf("expected wildcard unix socket match")
+	}
+	if policyAllowsUnix(config.Policy{}, "/run/user/1000/gnupg/S.gpg-agent.extra") {
+		t.Fatalf("empty policy must fail closed")
 	}
 }
 

@@ -435,8 +435,11 @@ func TestCompileCameraGrant(t *testing.T) {
 	if notes[`file read/write/append/truncate /dev/video\*`] {
 		t.Fatalf("camera rule must not be emitted without camera grant")
 	}
-	if !notes["network unix stream connect /run/user/1000/ndi-gpg-agent.sock"] {
-		t.Fatalf("expected ndi-gpg-agent.sock connect rule on app domain")
+	if notes["network unix stream connect /run/user/1000/ndi-gpg-agent.sock"] {
+		t.Fatalf("ndi-gpg-agent.sock must not be emitted")
+	}
+	if notes["network unix stream connect /run/user/1000/gnupg/S.gpg-agent.extra"] {
+		t.Fatalf("S.gpg-agent.extra must be fail-closed without explicit unix grant")
 	}
 }
 

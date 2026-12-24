@@ -110,9 +110,6 @@ let
       ++ map (x: "unix ${x}") (p.unix or [ ])
       ++ map (x: "dbus talk ${x}") (p.dbusTalk or [ ])
       ++ map (x: "dbus own ${x}") (p.dbusOwn or [ ])
-      ++ map (x: "gpg decrypt ${x}") (p.gpgDecrypt or [ ])
-      ++ map (x: "gpg sign ${x}") (p.gpgSign or [ ])
-      ++ map (x: "gpg auth ${x}") (p.gpgAuth or [ ])
       ++ map (x: "session-shell ${x}") (p.sessionShells or [ ])
       ++ map (x: "exact ${x}") (p.exactPaths or [ ])
       ++ map (x: "block-exec-env ${x}") (p.blockExecEnv or [ ])
@@ -129,9 +126,6 @@ let
       unix = mkOption { type = types.listOf types.str; default = [ ]; };
       dbusTalk = mkOption { type = types.listOf types.str; default = [ ]; };
       dbusOwn = mkOption { type = types.listOf types.str; default = [ ]; };
-      gpgDecrypt = mkOption { type = types.listOf types.str; default = [ ]; };
-      gpgSign = mkOption { type = types.listOf types.str; default = [ ]; };
-      gpgAuth = mkOption { type = types.listOf types.str; default = [ ]; };
       gpu = mkOption { type = types.bool; default = false; };
       camera = mkOption { type = types.bool; default = false; };
       internet = mkOption { type = types.bool; default = false; };
@@ -246,12 +240,6 @@ in
       type = types.bool;
       default = true;
       description = "Use way-secure for Wayland wp-security-context-v1 isolation of GUI apps.";
-    };
-
-    gpgProxy.enable = mkOption {
-      type = types.bool;
-      default = true;
-      description = "Run a filtering Assuan gpg-agent proxy in ndi-prompt (/run/user/<uid>/ndi-gpg-agent.sock) so sandboxes use public-only GNUPGHOME and per-keygrip decrypt/sign/auth policies.";
     };
 
     autoWrapGuiApps = mkOption {
@@ -828,7 +816,6 @@ in
           "NDI_SUSPEND_TIMEOUT=${toString cfg.projectSuspendTimeout}"
           "NDI_TUN2SOCKS_BIN=${pkgs.tun2socks}/bin/tun2socks"
           "NDI_IP_BIN=${pkgs.iproute2}/bin/ip"
-          "NDI_GPG_PROXY=${if cfg.gpgProxy.enable then "1" else "0"}"
           "PATH=${lib.makeBinPath [ ndiPackage pkgs.fuzzel pkgs.foot pkgs.bash pkgs.coreutils pkgs.libnotify ]}:/etc/profiles/per-user/${user.name}/bin:/run/current-system/sw/bin"
         ];
         Restart = "on-failure";

@@ -77,7 +77,7 @@ func TestParseAndAppendRoundTrip(t *testing.T) {
 	}
 }
 
-func TestGPGPolicyParseAndMatch(t *testing.T) {
+func TestLegacyGPGDirectivesIgnoredSafely(t *testing.T) {
 	dir := t.TempDir()
 	f := filepath.Join(dir, "programs", "agy")
 	for _, line := range []string{
@@ -86,6 +86,7 @@ func TestGPGPolicyParseAndMatch(t *testing.T) {
 		"gpg key ffff0000",
 		"deny gpg sign aabbccddeeff00112233445566778899aabbccdd",
 		"deny gpg 9999*",
+		"unix /run/user/1000/gnupg/S.gpg-agent.extra",
 	} {
 		if err := AppendRule(f, line, -1, -1); err != nil {
 			t.Fatalf("AppendRule(%q): %v", line, err)
@@ -95,23 +96,11 @@ func TestGPGPolicyParseAndMatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseFile: %v", err)
 	}
-	if !PolicyAllowsGPG(p, "decrypt", "AABBCCDDEEFF00112233445566778899AABBCCDD") {
-		t.Fatalf("expected case-insensitive decrypt match")
+	if len(p.Deny) != 0 {
+		t.Fatalf("legacy deny gpg lines must not be parsed as file denies: %+v", p.Deny)
 	}
-	if PolicyAllowsGPG(p, "sign", "AABBCCDDEEFF00112233445566778899AABBCCDD") {
-		t.Fatalf("decrypt must not imply sign")
-	}
-	if !PolicyAllowsGPG(p, "sign", "11223344") {
-		t.Fatalf("expected wildcard sign match")
-	}
-	if !PolicyAllowsGPG(p, "auth", "ffff0000") || !PolicyAllowsGPG(p, "decrypt", "FFFF0000") {
-		t.Fatalf("expected gpg key shorthand to grant decrypt/sign/auth")
-	}
-	if !PolicyDeniesGPG(p, "sign", "aabbccddeeff00112233445566778899aabbccdd") {
-		t.Fatalf("expected deny gpg sign match")
-	}
-	if !PolicyDeniesGPG(p, "decrypt", "9999ABCD") || !PolicyDeniesGPG(p, "auth", "9999ABCD") {
-		t.Fatalf("expected deny gpg <pat> to deny all ops")
+	if len(p.Unix) != 1 || p.Unix[0] != "/run/user/1000/gnupg/S.gpg-agent.extra" {
+		t.Fatalf("unexpected unix rules: %+v", p.Unix)
 	}
 }
 

@@ -722,7 +722,6 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 	}
 	for _, pat := range []string{
 		`proc:/`, `proc:/\*`, `proc:/\*/`, `proc:/\{\*\}/\*`, `proc:/\{\*\}/\*/`,
-		`sys:/`, `sys:/\*`, `sys:/\*/`, `sys:/\{\*\}/\*`, `sys:/\{\*\}/\*/`,
 		`sysfs:/`, `sysfs:/\*`, `sysfs:/\*/`, `sysfs:/\{\*\}/\*`, `sysfs:/\{\*\}/\*/`,
 	} {
 		addExcept("path_group NDI_BASE_RO " + pat)
@@ -812,7 +811,6 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 				addDom(dom, "network unix dgram send "+pat)
 			}
 		}
-		addDom(dom, fmt.Sprintf("network unix stream connect /run/user/%d/ndi-gpg-agent.sock", s.uid))
 		if !isApp {
 			addDom(dom, fmt.Sprintf("network unix stream connect /run/user/%d/ndi-agent-broker.sock", s.uid))
 		}

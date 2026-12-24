@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,7 +26,6 @@ import (
 
 	"ndi/internal/config"
 	"ndi/internal/dbusproxy"
-	"ndi/internal/gpgproxy"
 	"ndi/internal/livemount"
 	"ndi/internal/netproxy"
 	"ndi/internal/tomoyo"
@@ -461,18 +461,56 @@ func copyFileIfNewer(src, dst string, mode os.FileMode) {
 	_ = os.Chtimes(dst, sinfo.ModTime(), sinfo.ModTime())
 }
 
+// gpgSocketDirHash returns GnuPG's exact per-homedir runtime subdir name
+// ("d.<24-char-zbase32(sha1(dir)[:15])>"), matching `gpgconf --homedir <dir> --list-dirs socketdir`.
+func gpgSocketDirHash(gnupgHome string) string {
+	const alphabet = "ybndrfg8ejkmcpqxot1uwisza345h769"
+	sum := sha1.Sum([]byte(filepath.Clean(gnupgHome)))
+	var out [24]byte
+	for i := 0; i < 24; i++ {
+		bitPos := i * 5
+		byteIdx := bitPos / 8
+		bitOff := bitPos % 8
+		v := uint16(sum[byteIdx]) << 8
+		if byteIdx+1 < 15 {
+			v |= uint16(sum[byteIdx+1])
+		}
+		out[i] = alphabet[(v>>(11-bitOff))&0x1f]
+	}
+	return "d." + string(out[:])
+}
+
+// policyAllowsUnix reports whether pol explicitly grants access to Unix socket target.
+func policyAllowsUnix(pol config.Policy, target string) bool {
+	if target == "" {
+		return false
+	}
+	cleanTarget := filepath.Clean(target)
+	for _, pat := range pol.Unix {
+		if strings.ContainsAny(pat, "*?") {
+			if config.MatchDBusName(pat, cleanTarget) {
+				return true
+			}
+		} else if filepath.Clean(pat) == cleanTarget {
+			return true
+		}
+	}
+	return false
+}
+
 // setupPublicGnupgHome prepares a public-only GNUPGHOME in dstDir containing
 // only non-secret metadata from ~/.gnupg (never private-keys-v1.d or
 // openpgp-revocs.d), ensures no-autostart in gpg.conf, and optionally symlinks
-// GnuPG's per-homedir runtime S.gpg-agent to ndi's filtering gpgproxy socket.
-func setupPublicGnupgHome(hostHome, dstDir, hostRT, proxySock string, linkSocketDir bool) bool {
-	if proxySock == "" {
+// GnuPG's per-homedir runtime S.gpg-agent to GnuPG's restricted extra socket
+// (S.gpg-agent.extra, gated fail-closed by TOMOYO).
+func setupPublicGnupgHome(hostHome, dstDir, hostRT, extraSock string, linkSocketDir bool) bool {
+	if extraSock == "" {
 		return false
 	}
 	hostGnupg := filepath.Join(hostHome, ".gnupg")
 	_, hasGnupg := os.Stat(hostGnupg)
-	_, hasProxy := os.Stat(proxySock)
-	if hasGnupg != nil && hasProxy != nil {
+	_, hasExtra := os.Stat(extraSock)
+	if hasGnupg != nil && hasExtra != nil {
 		return false
 	}
 	if err := os.MkdirAll(dstDir, 0700); err != nil {
@@ -485,7 +523,7 @@ func setupPublicGnupgHome(hostHome, dstDir, hostRT, proxySock string, linkSocket
 	}
 
 	// Copy host gpg.conf (if any) and ensure no-autostart so sandboxed gpg/gpg-sq
-	// always uses the filtered proxy socket instead of spawning a local gpg-agent.
+	// connects to the restricted extra socket instead of spawning a local gpg-agent.
 	var confBuf strings.Builder
 	if raw, err := os.ReadFile(filepath.Join(hostGnupg, "gpg.conf")); err == nil {
 		confBuf.Write(raw)
@@ -506,12 +544,12 @@ func setupPublicGnupgHome(hostHome, dstDir, hostRT, proxySock string, linkSocket
 	_ = os.WriteFile(filepath.Join(dstDir, "gpg.conf"), []byte(confBuf.String()), 0600)
 
 	if linkSocketDir && hostRT != "" {
-		sockDir := filepath.Join(hostRT, "gnupg", gpgproxy.SocketDirHash(dstDir))
+		sockDir := filepath.Join(hostRT, "gnupg", gpgSocketDirHash(dstDir))
 		if err := os.MkdirAll(sockDir, 0700); err == nil {
 			_ = os.Chmod(sockDir, 0700)
 			link := filepath.Join(sockDir, "S.gpg-agent")
 			_ = os.Remove(link)
-			_ = os.Symlink(proxySock, link)
+			_ = os.Symlink(extraSock, link)
 		}
 	}
 	return true
@@ -1101,11 +1139,15 @@ func cmdApp(cfg envCfg, args []string) int {
 	if ownBwrap {
 		appRT := filepath.Join("/tmp/ndi", "app-"+app, "run")
 		setupIsolatedRuntimeDir(appRT, rt, "", pol.Audio || pol.Camera, pol.Audio)
-		gpgProxySock := filepath.Join(rt, "ndi-gpg-agent.sock")
+		gpgExtraSock := filepath.Join(rt, "gnupg", "S.gpg-agent.extra")
 		appGnupg := filepath.Join(appHome, ".gnupg")
-		useGPGProxy := false
-		if _, err := os.Stat(filepath.Join(appGnupg, "private-keys-v1.d")); err != nil {
-			useGPGProxy = setupPublicGnupgHome(cfg.home, appGnupg, rt, gpgProxySock, true)
+		useGPGExtra := false
+		if policyAllowsUnix(pol, gpgExtraSock) {
+			if _, err := os.Stat(filepath.Join(appGnupg, "private-keys-v1.d")); err != nil {
+				if _, err := os.Stat(gpgExtraSock); err == nil {
+					useGPGExtra = setupPublicGnupgHome(cfg.home, appGnupg, rt, gpgExtraSock, true)
+				}
+			}
 		}
 
 		env := cleanEnv
@@ -1113,8 +1155,13 @@ func cmdApp(cfg envCfg, args []string) int {
 		env = setEnv(env, "XDG_RUNTIME_DIR", appRT)
 		env = setEnv(env, "NDI_SCOPE", "app:"+app)
 		env = setEnv(env, "BROWSER", portalBrowser)
-		if useGPGProxy {
+		if useGPGExtra {
 			env = setEnv(env, "GNUPGHOME", appGnupg)
+		} else {
+			env = unsetEnv(env, "GNUPGHOME")
+		}
+		if sshSock := os.Getenv("SSH_AUTH_SOCK"); sshSock == "" || !policyAllowsUnix(pol, sshSock) {
+			env = unsetEnv(env, "SSH_AUTH_SOCK")
 		}
 		env = unsetEnv(env, "XDG_CONFIG_HOME")
 		env = unsetEnv(env, "XDG_CACHE_HOME")
@@ -1322,16 +1369,27 @@ func cmdApp(cfg envCfg, args []string) int {
 			"--symlink", runUser+"/doc", bwrapRT+"/doc",
 		)
 	}
-	gpgProxySock := filepath.Join(rt, "ndi-gpg-agent.sock")
+	gpgExtraSock := filepath.Join(rt, "gnupg", "S.gpg-agent.extra")
 	appGnupg := filepath.Join(appHome, ".gnupg")
-	if _, err := os.Stat(filepath.Join(appGnupg, "private-keys-v1.d")); err != nil {
-		if _, err := os.Stat(gpgProxySock); err == nil {
-			setupPublicGnupgHome(cfg.home, appGnupg, rt, gpgProxySock, false)
-			bargs = append(bargs,
-				"--ro-bind", gpgProxySock, bwrapRT+"/ndi-gpg-agent.sock",
-				"--dir", bwrapRT+"/gnupg",
-				"--symlink", bwrapRT+"/ndi-gpg-agent.sock", bwrapRT+"/gnupg/S.gpg-agent",
-			)
+	useGPGExtra := false
+	if policyAllowsUnix(pol, gpgExtraSock) {
+		if _, err := os.Stat(filepath.Join(appGnupg, "private-keys-v1.d")); err != nil {
+			if _, err := os.Stat(gpgExtraSock); err == nil {
+				useGPGExtra = setupPublicGnupgHome(cfg.home, appGnupg, rt, gpgExtraSock, false)
+				if useGPGExtra {
+					bargs = append(bargs,
+						"--dir", bwrapRT+"/gnupg",
+						"--ro-bind", gpgExtraSock, bwrapRT+"/gnupg/S.gpg-agent",
+					)
+				}
+			}
+		}
+	}
+	bindSSHSock := ""
+	if sshSock := os.Getenv("SSH_AUTH_SOCK"); sshSock != "" && policyAllowsUnix(pol, sshSock) {
+		if _, err := os.Stat(sshSock); err == nil {
+			bindSSHSock = bwrapRT + "/ssh-agent.sock"
+			bargs = append(bargs, "--ro-bind", sshSock, bindSSHSock)
 		}
 	}
 
@@ -1372,6 +1430,16 @@ func cmdApp(cfg envCfg, args []string) int {
 	env = unsetEnv(env, "XDG_CACHE_HOME")
 	env = unsetEnv(env, "XDG_DATA_HOME")
 	env = unsetEnv(env, "XDG_STATE_HOME")
+	if useGPGExtra {
+		env = setEnv(env, "GNUPGHOME", appGnupg)
+	} else {
+		env = unsetEnv(env, "GNUPGHOME")
+	}
+	if bindSSHSock != "" {
+		env = setEnv(env, "SSH_AUTH_SOCK", bindSSHSock)
+	} else {
+		env = unsetEnv(env, "SSH_AUTH_SOCK")
+	}
 	if waylandSock != "" {
 		env = setEnv(env, "WAYLAND_DISPLAY", "wayland-0")
 	}
@@ -1628,8 +1696,8 @@ doneFlags:
 	hostRT := hostRuntimeDir(cfg)
 	setupIsolatedRuntimeDir(projRT, hostRT, os.Getenv("WAYLAND_DISPLAY"), true, true)
 	projGnupg := filepath.Join(projTmp, "gnupg")
-	gpgProxySock := filepath.Join(hostRT, "ndi-gpg-agent.sock")
-	hasProjGnupg := setupPublicGnupgHome(cfg.home, projGnupg, hostRT, gpgProxySock, true)
+	gpgExtraSock := filepath.Join(hostRT, "gnupg", "S.gpg-agent.extra")
+	hasProjGnupg := setupPublicGnupgHome(cfg.home, projGnupg, hostRT, gpgExtraSock, true)
 
 	env := stripWrapperPath(os.Environ())
 	env = setEnv(env, "NDI_SCOPE", "project:"+name)
@@ -2955,11 +3023,7 @@ func formatPromptHeader(ev promptEvent, home string) string {
 		what = fmt.Sprintf("unix socket: %s", config.ContractHome(ev.Args[2], home))
 	} else if ev.Type == "dbus" && len(ev.Args) >= 1 {
 		what = fmt.Sprintf("dbus %s: %s", ev.Operation, ev.Args[0])
-	} else if ev.Type == "gpg" && len(ev.Args) >= 1 {
-		what = fmt.Sprintf("gpg %s: %s", ev.Operation, ev.Args[0])
-		if len(ev.Args) >= 2 && ev.Args[1] != "" {
-			what += " (" + ev.Args[1] + ")"
-		}
+
 	} else if ev.Type == "agent" && len(ev.Args) >= 1 {
 		what = fmt.Sprintf("agent %s -> %s", ev.Operation, ev.Args[0])
 		if len(ev.Args) >= 2 && ev.Args[1] != "" {
@@ -3161,8 +3225,7 @@ func handlePrompt(cfg envCfg, client *http.Client, ev promptEvent) (waylandUnava
 			initial = config.ContractHome(ev.Args[2], cfg.home)
 		} else if ev.Type == "dbus" && len(ev.Args) >= 1 {
 			initial = ev.Args[0]
-		} else if ev.Type == "gpg" && len(ev.Args) >= 1 {
-			initial = ev.Args[0]
+
 		}
 		pctx, pcancel := context.WithDeadline(context.Background(), ev.Expires)
 		pat, _ := editPatternInEditor(pctx, formatPromptHeader(ev, cfg.home), initial)
@@ -3252,24 +3315,6 @@ func editPatternInEditor(ctx context.Context, header, initial string) (string, e
 func cmdPrompt(cfg envCfg) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-
-	if os.Getenv("NDI_GPG_PROXY") != "0" {
-		rt := os.Getenv("XDG_RUNTIME_DIR")
-		if rt == "" {
-			rt = fmt.Sprintf("/run/user/%d", cfg.uid)
-		}
-		hostAgent := filepath.Join(rt, "gnupg", "S.gpg-agent")
-		proxySock := filepath.Join(rt, "ndi-gpg-agent.sock")
-		if gsrv, err := gpgproxy.Start(gpgproxy.Config{
-			HostAgent:  hostAgent,
-			ListenPath: proxySock,
-			Decider:    gpgproxy.NewDaemonDecider(cfg.socket),
-		}); err != nil {
-			fmt.Fprintf(os.Stderr, "ndi prompt: gpg proxy warning: %v\n", err)
-		} else {
-			defer gsrv.Close()
-		}
-	}
 
 	if os.Getenv("NDI_AGENT_BROKER") != "0" {
 		rt := os.Getenv("XDG_RUNTIME_DIR")
