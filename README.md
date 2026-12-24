@@ -1,9 +1,10 @@
 # ndi
 
-`ndi` (Nix Desktop Isolation) is a NixOS module and CLI for sandboxing desktop applications and per-project shell environments with kernel TOMOYO MAC.
+`ndi` (Nix Desktop Isolation) is a NixOS module and CLI for sandboxing desktop applications and per-project shell environments with kernel TOMOYO MAC. Everything fails closed: no raw Wayland/D-Bus fallbacks, no stale policy fallbacks, and no running unconfined before TOMOYO is active.
 
-- **GUI apps**: auto-wrapped in `bubblewrap`, `way-secure` (`wp-security-context-v1`), an interactive D-Bus filtering proxy, a per-keygrip GPG-agent proxy, and a dedicated TOMOYO domain (`<kernel> /iso/app/<app>`).
-- **CLI projects**: isolated `foot` + `tmux` sessions under per-project and per-program TOMOYO domains (`<kernel> /iso/project/<name>` and `.../prog/<prog>`), with automatic idle cgroup freeze/swap reclaim, fail-closed proxy network namespaces (`netproxy`), persistent per-project agent sessions with an inter-project broker, and a built-in rootless `podman`/`docker` preset.
+- **GUI apps**: auto-wrapped in `bubblewrap`, mandatory `way-secure` (`wp-security-context-v1`), an interactive D-Bus filtering proxy, fail-closed GPG/SSH gating, and a dedicated TOMOYO domain (`<kernel> /iso/app/<app>`).
+- **CLI projects**: isolated `foot` + `tmux` sessions under per-project and per-program TOMOYO domains (`<kernel> /iso/project/<name>` and `.../prog/<prog>`), with automatic idle cgroup freeze/swap reclaim, fail-closed proxy network namespaces (`netproxy`), persistent per-project agent sessions with a standalone `ndi broker` service, and a built-in rootless `podman`/`docker` preset.
+- **GPG & SSH**: sandboxes get a public-only `GNUPGHOME` (`no-autostart`, never copying `private-keys-v1.d`) wired to GnuPG's built-in restricted `S.gpg-agent.extra` socket (which blocks key export/delete/passwd/admin commands in `gpg-agent` itself) and gated fail-closed by TOMOYO `unix` rules. SSH stays gated fail-closed by TOMOYO (`unix /run/user/<uid>/gnupg/S.gpg-agent.ssh` or `ssh-agent` with `ssh-add -c` / `pinentry` confirmation).
 - **Plain-text policies**: `~/.config/ndi/` is the single source of truth. Approving an interactive `fuzzel` prompt appends the rule and syncs it into kernel TOMOYO `domain_policy` directly — no userspace round-trips after approval.
 
 ## Installation
@@ -109,13 +110,11 @@ localhost
 host-localhost
 proxy socks5h://user:pass@1.2.3.4:1080#nl1
 proxy-list ~/proxies.txt
+unix /run/user/1000/gnupg/S.gpg-agent.extra
 unix /run/user/1000/gnupg/S.gpg-agent.ssh
 dbus talk org.freedesktop.Notifications
 dbus own org.chromium.Chromium.*
 deny dbus talk org.freedesktop.secrets
-gpg decrypt AABBCCDDEEFF00112233445566778899AABBCCDD
-gpg sign 11223344556677889900AABBCCDDEEFF11223344
-deny gpg sign *
 agent agy-freehand
 agent-talk other-project
 gpu
