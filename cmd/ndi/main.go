@@ -572,26 +572,52 @@ func usesOwnBwrap(cmdArgs, env []string) bool {
 	return false
 }
 
-func startWaySecure(app, outSock string) (*exec.Cmd, error) {
+func startWaySecure(app, outSock, rt, waylandDisplay string) (io.Closer, error) {
 	bin, err := exec.LookPath("way-secure")
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.Command(bin, "--app-id", "ndi."+app, "--socket", outSock)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
-	if err := cmd.Start(); err != nil {
+	closeR, closeW, err := os.Pipe()
+	if err != nil {
 		return nil, err
 	}
-	deadline := time.Now().Add(1500 * time.Millisecond)
-	for time.Now().Before(deadline) {
-		if st, err := os.Stat(outSock); err == nil && st.Mode()&os.ModeSocket != 0 {
-			return cmd, nil
-		}
-		time.Sleep(15 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin,
+		"-e", "ndi",
+		"-a", config.DocAppID(app),
+		"-i", strconv.Itoa(os.Getpid()),
+		"-c", "3",
+		"--socket-path", outSock,
+	)
+	cmd.ExtraFiles = []*os.File{closeR}
+	env := os.Environ()
+	if rt != "" {
+		env = setEnv(env, "XDG_RUNTIME_DIR", rt)
 	}
-	_ = cmd.Process.Kill()
-	_ = cmd.Wait()
-	return nil, errors.New("way-secure socket timeout")
+	if waylandDisplay != "" {
+		env = setEnv(env, "WAYLAND_DISPLAY", waylandDisplay)
+	}
+	cmd.Env = env
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
+	_ = closeR.Close()
+	if runErr != nil {
+		_ = closeW.Close()
+		_ = os.Remove(outSock)
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return nil, fmt.Errorf("%w: %s", runErr, msg)
+		}
+		return nil, runErr
+	}
+	if st, err := os.Stat(outSock); err != nil || st.Mode()&os.ModeSocket == 0 {
+		_ = closeW.Close()
+		_ = os.Remove(outSock)
+		return nil, errors.New("way-secure did not create listener socket")
+	}
+	return closeW, nil
 }
 
 func isProtectedSandboxRoot(p, home, appHome, runUser string) bool {
@@ -1048,13 +1074,15 @@ func cmdApp(cfg envCfg, args []string) int {
 		}
 		if _, err := os.Stat(hostWL); err == nil {
 			secSock := filepath.Join(tmpWork, "wayland-0")
-			if wcmd, err := startWaySecure(app, secSock); err == nil {
+			if wlCloser, err := startWaySecure(app, secSock, rt, wd); err == nil {
 				waylandSock = secSock
 				cleanups = append(cleanups, func() {
-					_ = wcmd.Process.Kill()
-					_ = wcmd.Wait()
+					_ = wlCloser.Close()
 				})
 			} else {
+				if !errors.Is(err, exec.ErrNotFound) {
+					fmt.Fprintf(os.Stderr, "ndi: warning: way-secure failed (%v), falling back to host Wayland socket\n", err)
+				}
 				waylandSock = hostWL
 			}
 		}

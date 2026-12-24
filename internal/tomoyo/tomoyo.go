@@ -848,7 +848,7 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 			addDom(dom, "network unix dgram send /var/run/log")
 			addDom(dom, "network unix dgram send /var/run/syslog")
 			addDom(dom, "network unix dgram send /run/systemd/journal/dev-log")
-			addDom(dom, fmt.Sprintf("network unix stream connect /run/user/%d/wayland-0", s.uid))
+			addDom(dom, fmt.Sprintf(`network unix stream connect /run/user/%d/wayland-\*`, s.uid))
 			addDom(dom, fmt.Sprintf("network unix stream connect /run/user/%d/bus", s.uid))
 			addDom(dom, fmt.Sprintf(`network unix stream connect /run/user/%d/ndi-app-\*/\*`, s.uid))
 			addDom(dom, "network unix stream connect /run/udev/control")
