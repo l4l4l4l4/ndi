@@ -1,13 +1,10 @@
 # ndi
 
-`ndi` (Nix Desktop Isolation) is a NixOS module and CLI for sandboxing desktop applications and per-project shell environments.
+`ndi` (Nix Desktop Isolation) is a NixOS module and CLI for sandboxing desktop applications and per-project shell environments with kernel TOMOYO MAC.
 
-GUI applications are wrapped in `bubblewrap`, an interactive D-Bus filtering proxy, `way-secure`, and a dedicated kernel TOMOYO domain (`<kernel> /iso/app/<app>`).
-CLI project sessions run in an isolated `foot` + `tmux` environment under per-project and per-program TOMOYO domains (`<kernel> /iso/project/<name>` and `<kernel> /iso/project/<name> /prog/<prog>`).
-
-Policy files under `~/.config/ndi/` are plain text and act as the single source of truth.
-Approving an interactive prompt appends the rule to `~/.config/ndi/` and loads it into kernel TOMOYO `domain_policy` directly, so permitted operations execute in kernel space with no userspace round-trips.
-Network isolation is fail-closed via dedicated network namespaces and a built-in proxy forwarder (`netproxy`).
+- **GUI apps**: auto-wrapped in `bubblewrap`, `way-secure` (`wp-security-context-v1`), an interactive D-Bus filtering proxy, a per-keygrip GPG-agent proxy, and a dedicated TOMOYO domain (`<kernel> /iso/app/<app>`).
+- **CLI projects**: isolated `foot` + `tmux` sessions under per-project and per-program TOMOYO domains (`<kernel> /iso/project/<name>` and `.../prog/<prog>`), with automatic idle cgroup freeze/swap reclaim, fail-closed proxy network namespaces (`netproxy`), persistent per-project agent sessions with an inter-project broker, and a built-in rootless `podman`/`docker` preset.
+- **Plain-text policies**: `~/.config/ndi/` is the single source of truth. Approving an interactive `fuzzel` prompt appends the rule and syncs it into kernel TOMOYO `domain_policy` directly — no userspace round-trips after approval.
 
 ## Installation
 
@@ -28,6 +25,10 @@ Import `nixos-module.nix` in your NixOS configuration:
     user = "youruser";
     # projectsDir = "/home/youruser/projects";
     # configDir = "/home/youruser/.config/ndi";
+    # projectSuspendTimeout = 60; # idle seconds before freezing a detached project (0 disables)
+    # presets.podman.enable = true; # built-in rootless podman/docker program policy
+    # defaults.project.agent = "agy-freehand";
+    # programs.podman.internet = true;
   };
 }
 ```
@@ -40,14 +41,46 @@ bindsym $mod+Return exec ndi pick
 bindsym $mod+g      exec ndi edit
 ```
 
-Run `nixos-rebuild switch` and reboot once to boot the TOMOYO-enabled kernel with the instant-wakeup patch.
-If a sandboxed application is launched before that reboot, `ndi` fails closed rather than running unconfined.
-Subsequent policy and daemon updates apply live without rebooting.
+Run `nixos-rebuild switch` and reboot once to load the TOMOYO-enabled kernel with the instant-wakeup patch. Before that reboot, `ndi` fails closed rather than running unconfined. Subsequent policy and daemon updates apply live without rebooting.
 
-## Building standalone
+Build standalone:
 
 ```sh
 nix-build
+```
+
+## Usage
+
+```sh
+# Pick or create a project (shows live agent status)
+ndi pick
+
+# Open a project terminal or run a one-off command inside it
+ndi project myapp
+ndi project myapp -- cargo test
+ndi project myapp --proxy socks5h://user:pass@1.2.3.4:1080#nl1
+
+# Manage rotating network proxies for a project live
+ndi proxy status
+ndi proxy set socks5h://1.2.3.4:1080
+ndi proxy add --list ~/proxies.txt
+ndi proxy clear
+
+# Manage a project's persistent main agent session & talk across projects
+ndi agent run
+ndi agent status
+ndi ask other-project "What port does the API listen on?"
+ndi send other-project "Rebase onto main when ready"
+
+# Launch a sandboxed GUI app or run an auto-wrapped binary unsandboxed
+ndi app chromium -- https://example.com
+ndi raw chromium
+
+# Edit/grant policies and inspect system state
+ndi edit
+ndi grant --app chromium ro ~/docs
+ndi reload
+ndi status
 ```
 
 ## Policy format
@@ -56,40 +89,36 @@ nix-build
 ~/.config/ndi/
 ├── apps/
 │   └── chromium
+├── programs/
+│   └── git             # global per-program rules across all projects
 └── projects/
-    └── my-app/
-        ├── _project        # shared project rules and root directory
-        └── git             # per-program rules inside my-app
+    └── myapp/
+        ├── _project    # shared project rules and root directory
+        └── podman      # per-program rules inside myapp
 ```
 
-Each policy file uses one directive per line (`#` starts a comment):
+One directive per line (`#` starts a comment):
 
 ```text
-root ~/projects/my-app
+root ~/projects/myapp
 ro ~/notes
 rw ~/Downloads
+deny ~/.ssh
 internet
+localhost
+host-localhost
 proxy socks5h://user:pass@1.2.3.4:1080#nl1
 proxy-list ~/proxies.txt
-host-localhost
 unix /run/user/1000/gnupg/S.gpg-agent.ssh
-gpg decrypt AABBCCDDEEFF00112233445566778899AABBCCDD
-gpg sign 11223344556677889900AABBCCDDEEFF11223344
-deny gpg sign *
 dbus talk org.freedesktop.Notifications
 dbus own org.chromium.Chromium.*
 deny dbus talk org.freedesktop.secrets
+gpg decrypt AABBCCDDEEFF00112233445566778899AABBCCDD
+gpg sign 11223344556677889900AABBCCDDEEFF11223344
+deny gpg sign *
+agent agy-freehand
+agent-talk other-project
 gpu
 audio
+camera
 ```
-
-## CLI
-
-- `ndi pick` — select an existing project or create a new one.
-- `ndi app <name> [-- cmd]` — launch a sandboxed GUI application.
-- `ndi project <name> [-- cmd]` — open a project shell or run a command inside it (`--proxy`, `--proxy-list`).
-- `ndi proxy [status|set|add|clear]` — manage rotating network proxies for a project live.
-- `ndi edit` — edit a policy file or grant path/network access.
-- `ndi status` — inspect TOMOYO state, loaded domains, and systemd service hardening.
-- `ndi reload` — sync `~/.config/ndi/` into kernel TOMOYO immediately (also synced automatically every 2s).
-- `ndi raw <cmd>` — escape hatch to run an auto-wrapped binary unsandboxed.
