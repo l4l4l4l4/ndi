@@ -1043,41 +1043,6 @@ func matchLive(r liveRule, q tomoyo.Request) bool {
 	return false
 }
 
-// watchConfig polls ~/.config/ndi modtimes every 2s so manual nvim edits sync live.
-func (d *daemon) watchConfig(ctx context.Context) {
-	last := d.configSignature()
-	t := time.NewTicker(2 * time.Second)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			sig := d.configSignature()
-			if sig != last {
-				last = sig
-				if err := d.syncPolicy(); err != nil {
-					log.Printf("ndi-daemon: auto-sync error: %v", err)
-				}
-			}
-		}
-	}
-}
-
-func (d *daemon) configSignature() string {
-	var b strings.Builder
-	_ = filepath.WalkDir(d.configDir, func(path string, de os.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if info, err := de.Info(); err == nil {
-			fmt.Fprintf(&b, "%s:%d:%d\n", path, info.Size(), info.ModTime().UnixNano())
-		}
-		return nil
-	})
-	return b.String()
-}
-
 type credKey struct{}
 
 func peerUID(r *http.Request) (uint32, bool) {
@@ -1408,7 +1373,6 @@ func main() {
 		}
 	}()
 	go d.runAsyncSyncer(ctx)
-	go d.watchConfig(ctx)
 
 	log.Printf("ndi-daemon: active (config=%s, socket=%s)", d.configDir, *sockPath)
 	if err := tomoyo.RunQueryLoop(ctx, d.decide); err != nil && !errors.Is(err, context.Canceled) {
