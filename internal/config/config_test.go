@@ -15,6 +15,7 @@ func TestParseAndAppendRoundTrip(t *testing.T) {
 		"gpu",
 		"audio",
 		"camera",
+		"own-bwrap",
 		"internet",
 		"rw ~/Downloads",
 		"ro ~/.password-store",
@@ -36,7 +37,7 @@ func TestParseAndAppendRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseFile: %v", err)
 	}
-	if !p.GPU || !p.Audio || !p.Camera || !p.Internet {
+	if !p.GPU || !p.Audio || !p.Camera || !p.Internet || !p.OwnBwrap {
 		t.Fatalf("expected gpu/audio/camera/internet true, got %+v", p)
 	}
 	if !reflect.DeepEqual(p.RW, []string{"/home/alice/Downloads"}) {

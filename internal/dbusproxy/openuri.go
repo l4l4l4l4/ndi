@@ -4,8 +4,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -363,4 +365,31 @@ func remapOpenURIFD(clientFD int, roots []string, rewrites []PathRewrite, docMou
 		}
 	}
 	return -1, false
+}
+
+var openURIScheme = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*:`)
+
+// HasURIScheme reports whether target begins with a valid RFC 3986 URI scheme.
+func HasURIScheme(target string) bool {
+	return openURIScheme.MatchString(target)
+}
+
+// ParseOpenTarget splits a desktop open target into either a local filesystem
+// path (for plain paths and local file:// URIs) or a non-file URI.
+func ParseOpenTarget(target string) (path, uri string, err error) {
+	scheme := openURIScheme.FindString(target)
+	if scheme == "" {
+		return target, "", nil
+	}
+	if !strings.EqualFold(scheme, "file:") {
+		return "", target, nil
+	}
+	u, err := url.Parse(target)
+	if err != nil {
+		return "", "", err
+	}
+	if !filepath.IsAbs(u.Path) || u.User != nil || (u.Host != "" && !strings.EqualFold(u.Host, "localhost")) {
+		return "", "", fmt.Errorf("expected a local file URI, got %q", target)
+	}
+	return u.Path, "", nil
 }

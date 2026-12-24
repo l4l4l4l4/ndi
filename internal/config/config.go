@@ -42,6 +42,7 @@ type Policy struct {
 	GPU           bool
 	DenyGPU       bool
 	Camera        bool
+	OwnBwrap      bool // app runs its own bubblewrap/FHS wrapper; skip outer ndi bwrap
 }
 
 // ProjectSpec holds a project's shared _project policy plus per-program overrides.
@@ -136,6 +137,8 @@ func ParseFile(path, home string) (Policy, error) {
 			p.GPU = true
 		case "camera":
 			p.Camera = true
+		case "own-bwrap":
+			p.OwnBwrap = true
 		case "session-shell":
 			if len(fields) >= 2 && ValidName(fields[1]) {
 				p.SessionShells = appendUnique(p.SessionShells, fields[1])
@@ -248,6 +251,7 @@ func Merge(base, extra Policy) Policy {
 		GPU:          base.GPU || extra.GPU,
 		DenyGPU:      base.DenyGPU || extra.DenyGPU,
 		Camera:       base.Camera || extra.Camera,
+		OwnBwrap:     base.OwnBwrap || extra.OwnBwrap,
 	}
 	if extra.Root != "" {
 		out.Root = extra.Root
