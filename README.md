@@ -1,6 +1,8 @@
 # ndi
 
-Nix Desktop Isolation — fail-closed TOMOYO MAC + bubblewrap sandboxing for NixOS GUI apps and per-project workspaces.
+Nix Desktop Isolation — TOMOYO MAC + bubblewrap sandboxing for NixOS GUI apps and per-project workspace isolation for CLI apps.
+
+![ndi demo](demo.gif)
 
 - **GUI apps**: `bubblewrap` + `way-secure` + D-Bus filtering proxy + TOMOYO (`own-bwrap` for apps with their own nested bwrap).
 - **Projects**: per-project/per-program TOMOYO domains, `tmux` + systemd cgroup freeze, optional rotating proxy netns (`ndi-proxy`), and persistent agent sessions (`ndi-agent` / `ndi-broker`).
