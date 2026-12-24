@@ -43,26 +43,6 @@ const (
 	progKeepFallback  = `file execute /prog/\* keep`
 )
 
-var defaultBlockExecEnv = []string{
-	"LD_PRELOAD",
-	"LD_AUDIT",
-	"LD_LIBRARY_PATH",
-	"GCONV_PATH",
-	"BASH_ENV",
-	"ENV",
-	"SHELLOPTS",
-	"BASH_FUNC_*",
-	"PYTHONPATH",
-	"PYTHONSTARTUP",
-	"PYTHONHOME",
-	"PYTHONINSPECT",
-	"NODE_OPTIONS",
-	"PERL5OPT",
-	"RUBYOPT",
-	"PASSWORD_STORE_DIR",
-	"PASSWORD_STORE_GPG_OPTS",
-}
-
 func escapeEnvPattern(raw string) (string, bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -90,7 +70,7 @@ func escapeEnvPattern(raw string) (string, bool) {
 
 func formatExecEnvCondition(vars []string) string {
 	if len(vars) == 0 {
-		vars = defaultBlockExecEnv
+		vars = config.DefaultBlockExecEnv
 	}
 	var parts []string
 	for _, v := range vars {
@@ -143,17 +123,13 @@ func IsProjectProxyDomain(domain string) bool {
 // /prog/<prog> subdomain traps every child process inside /prog/<prog> and
 // blocks per-program transitions (e.g. /prog/agy, /prog/nvim).
 func IsSessionShell(prog string, configured []string) bool {
-	if len(configured) > 0 {
-		for _, s := range configured {
-			if s == prog {
-				return true
-			}
-		}
-		return false
+	if len(configured) == 0 {
+		configured = config.DefaultSessionShells
 	}
-	switch prog {
-	case "tmux", "zsh", "bash", "sh", "dash", "fish", "nu", "env":
-		return true
+	for _, s := range configured {
+		if s == prog {
+			return true
+		}
 	}
 	return false
 }
@@ -335,15 +311,6 @@ func IsGPUFile(path string) bool {
 		return true
 	}
 	return false
-}
-
-// IsGPUUnixSocket reports whether a Unix socket address is a GPU / CUDA runtime
-// socket governed by the `gpu` policy directive.
-func IsGPUUnixSocket(addr string) bool {
-	if strings.HasPrefix(addr, "@cuda-uvmfd-") {
-		return true
-	}
-	return addr == "/run/nvidia-persistenced/socket" || addr == "/var/run/nvidia-persistenced/socket"
 }
 
 // IsGPURequest reports whether a TOMOYO query corresponds to GPU / CUDA device
@@ -704,13 +671,7 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 	addExcept("path_group NDI_BASE_RO /")
 	baseRO := defs.Base.RO
 	if len(baseRO) == 0 {
-		baseRO = []string{
-			"/nix/store", "/etc", "/proc", "/sys",
-			"/run/current-system", "/run/wrappers",
-			"/run/opengl-driver", "/run/opengl-driver-32",
-			"/run/systemd/resolve", "/run/udev",
-			"/bin", "/usr", "/lib", "/lib64",
-		}
+		baseRO = config.DefaultBaseRO
 	}
 	for _, p := range baseRO {
 		if p == "/" {
@@ -741,13 +702,7 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 	}
 	baseRW := defs.Base.RW
 	if len(baseRW) == 0 {
-		baseRW = []string{
-			"/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom",
-			"/dev/tty", "/dev/ptmx", "/dev/pts/*", "/dev/shm/*",
-			"proc:/$/uid_map", "proc:/$/gid_map", "proc:/$/setgroups",
-			"proc:/$/oom_score_adj", "proc:/$/oom_adj", "proc:/$/clear_refs",
-			"proc:/$/task/$/comm",
-		}
+		baseRW = config.DefaultBaseRW
 	}
 	for _, p := range baseRW {
 		for _, pat := range expandCached(p) {
@@ -756,7 +711,7 @@ func (s *Syncer) Compile(st config.Store, defs Defaults) (map[string]bool, map[s
 	}
 	baseUnix := defs.Base.Unix
 	if len(baseUnix) == 0 {
-		baseUnix = []string{"/var/run/nscd/socket", "/run/nscd/socket"}
+		baseUnix = config.DefaultBaseUnix
 	}
 
 	// Shared default path groups for apps and projects so shared defaults are
