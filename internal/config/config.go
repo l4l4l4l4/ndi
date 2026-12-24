@@ -37,7 +37,7 @@ type Policy struct {
 	Internet      bool
 	DenyInternet  bool
 	Localhost     bool
-	HostLocalhost bool
+	ProxyLocalhost bool
 	Audio         bool
 	GPU           bool
 	DenyGPU       bool
@@ -129,8 +129,8 @@ func ParseFile(path, home string) (Policy, error) {
 			p.Internet = true
 		case "localhost":
 			p.Localhost = true
-		case "host-localhost":
-			p.HostLocalhost = true
+		case "proxy-localhost":
+			p.ProxyLocalhost = true
 		case "audio":
 			p.Audio = true
 		case "gpu":
@@ -246,7 +246,7 @@ func Merge(base, extra Policy) Policy {
 		Internet:      base.Internet || extra.Internet,
 		DenyInternet:  base.DenyInternet || extra.DenyInternet,
 		Localhost:     base.Localhost || extra.Localhost,
-		HostLocalhost: base.HostLocalhost || extra.HostLocalhost,
+		ProxyLocalhost: base.ProxyLocalhost || extra.ProxyLocalhost,
 		Audio:         base.Audio || extra.Audio,
 		GPU:          base.GPU || extra.GPU,
 		DenyGPU:      base.DenyGPU || extra.DenyGPU,
@@ -547,16 +547,16 @@ func ReplaceProxyDirectives(path, home string, proxies, proxyLists []string) err
 	return os.WriteFile(path, []byte(content), 0644)
 }
 
-// SetHostLocalhostDirective adds or removes the `host-localhost` line in a
+// SetProxyLocalhostDirective adds or removes the `proxy-localhost` line in a
 // policy file while preserving all other lines and comments.
-func SetHostLocalhostDirective(path string, enabled bool) error {
+func SetProxyLocalhostDirective(path string, enabled bool) error {
 	var kept []string
 	if data, err := os.ReadFile(path); err == nil {
 		sc := bufio.NewScanner(strings.NewReader(string(data)))
 		for sc.Scan() {
 			line := sc.Text()
 			fields := strings.Fields(strings.TrimSpace(line))
-			if len(fields) > 0 && fields[0] == "host-localhost" {
+			if len(fields) > 0 && fields[0] == "proxy-localhost" {
 				continue
 			}
 			kept = append(kept, line)
@@ -565,7 +565,7 @@ func SetHostLocalhostDirective(path string, enabled bool) error {
 		return err
 	}
 	if enabled {
-		kept = append(kept, "host-localhost")
+		kept = append(kept, "proxy-localhost")
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return err

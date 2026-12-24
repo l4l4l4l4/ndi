@@ -48,14 +48,14 @@ type DaemonConfig struct {
 	UnshareBin    string
 	TmuxBin       string
 	Initial       []Proxy
-	HostLocalhost bool
+	ProxyLocalhost bool
 }
 
 // StatusResponse is returned by GET /status on netproxy.sock.
 type StatusResponse struct {
 	Project       string       `json:"project"`
 	NetnsPID      int          `json:"netns_pid"`
-	HostLocalhost bool         `json:"host_localhost"`
+	ProxyLocalhost bool         `json:"proxy_localhost"`
 	Proxies       []ProxyInfo  `json:"proxies"`
 	Panes         []PaneStatus `json:"panes"`
 }
@@ -72,7 +72,7 @@ type mutateRequest struct {
 	Proxies []string `json:"proxies"`
 }
 
-type hostLocalhostRequest struct {
+type proxyLocalhostRequest struct {
 	Enabled bool `json:"enabled"`
 }
 
@@ -528,8 +528,8 @@ func RunDaemon(cfg DaemonConfig) error {
 		}
 	}
 
-	// 2b. Start host loopback port forwarder Unix listener (active when host-localhost is enabled)
-	hostFwd := NewHostForwarder(cfg.HostLocalhost, socksPort)
+	// 2b. Start host loopback port forwarder Unix listener (active when proxy-localhost is enabled)
+	hostFwd := NewHostForwarder(cfg.ProxyLocalhost, socksPort)
 	hostFwdSock := filepath.Join(cfg.ProjTmp, "hostfwd.sock")
 	_ = os.Remove(hostFwdSock)
 	hostFwdLn, err := net.Listen("unix", hostFwdSock)
@@ -712,7 +712,7 @@ func RunDaemon(cfg DaemonConfig) error {
 		resp := StatusResponse{
 			Project:       cfg.Project,
 			NetnsPID:      nsPID,
-			HostLocalhost: hostFwd.Enabled(),
+			ProxyLocalhost: hostFwd.Enabled(),
 			Proxies:       infos,
 			Panes:         tracker.Snapshot(),
 		}
@@ -757,8 +757,8 @@ func RunDaemon(cfg DaemonConfig) error {
 		tracker.SyncSessionDefault("")
 		w.WriteHeader(http.StatusOK)
 	})
-	mux.HandleFunc("/host-localhost", func(w http.ResponseWriter, r *http.Request) {
-		var req hostLocalhostRequest
+	mux.HandleFunc("/proxy-localhost", func(w http.ResponseWriter, r *http.Request) {
+		var req proxyLocalhostRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -942,10 +942,10 @@ func CtlClear(projTmp string) error {
 	return ctlMutate(projTmp, "/clear", nil)
 }
 
-// CtlSetHostLocalhost toggles host loopback forwarding on a running project netproxy daemon.
-func CtlSetHostLocalhost(projTmp string, enabled bool) error {
-	body, _ := json.Marshal(hostLocalhostRequest{Enabled: enabled})
-	resp, err := ctlHTTPClient(SocketPath(projTmp)).Post("http://netproxy/host-localhost", "application/json", bytes.NewReader(body))
+// CtlSetProxyLocalhost toggles host loopback forwarding on a running project netproxy daemon.
+func CtlSetProxyLocalhost(projTmp string, enabled bool) error {
+	body, _ := json.Marshal(proxyLocalhostRequest{Enabled: enabled})
+	resp, err := ctlHTTPClient(SocketPath(projTmp)).Post("http://netproxy/proxy-localhost", "application/json", bytes.NewReader(body))
 	if err != nil {
 		return err
 	}

@@ -40,7 +40,7 @@ func defaultNetproxyStateDir(cfg ctl.Env, name string) string {
 	return filepath.Join("/tmp/ndi", "netproxy-"+name)
 }
 
-func ensureProjectProxy(cfg ctl.Env, name, projTmp, tmuxSock string, checkTmux, cliHostLocalhost bool, cliProxies, cliProxyLists []string) (int, string, error) {
+func ensureProjectProxy(cfg ctl.Env, name, projTmp, tmuxSock string, checkTmux, cliProxyLocalhost bool, cliProxies, cliProxyLists []string) (int, string, error) {
 	proxyBin, err := ctl.FindSiblingBin("ndi-proxy")
 	if err != nil {
 		return 0, "", fmt.Errorf("ndi-proxy not found: %w", err)
@@ -54,8 +54,8 @@ func ensureProjectProxy(cfg ctl.Env, name, projTmp, tmuxSock string, checkTmux, 
 	if checkTmux {
 		args = append(args, "--check-tmux")
 	}
-	if cliHostLocalhost {
-		args = append(args, "--host-localhost")
+	if cliProxyLocalhost {
+		args = append(args, "--proxy-localhost")
 	}
 	for _, p := range cliProxies {
 		args = append(args, "--proxy", p)
@@ -136,7 +136,7 @@ func cmdProject(cfg ctl.Env, args []string) int {
 	gui := false
 	ensureOnly := false
 	focusAgent := false
-	cliHostLocalhost := false
+	cliProxyLocalhost := false
 	var cliProxies []string
 	var cliProxyLists []string
 	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
@@ -153,8 +153,8 @@ func cmdProject(cfg ctl.Env, args []string) int {
 		case "--focus-agent":
 			focusAgent = true
 			args = args[1:]
-		case "--host-localhost":
-			cliHostLocalhost = true
+		case "--proxy-localhost":
+			cliProxyLocalhost = true
 			args = args[1:]
 		case "--proxy":
 			if len(args) < 2 {
@@ -176,7 +176,7 @@ func cmdProject(cfg ctl.Env, args []string) int {
 	}
 doneFlags:
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "usage: ndi-project [--gui] [--ensure] [--focus-agent] [--host-localhost] [--proxy <spec>] [--proxy-list <file>] <name> [-- command [args...]]")
+		fmt.Fprintln(os.Stderr, "usage: ndi-project [--gui] [--ensure] [--focus-agent] [--proxy-localhost] [--proxy <spec>] [--proxy-list <file>] <name> [-- command [args...]]")
 		return 2
 	}
 	rawName := args[0]
@@ -266,7 +266,7 @@ doneFlags:
 		ctl.UnixSocketAlive(filepath.Join(npDir, "netproxy.sock"))
 	if needsProxy {
 		var perr error
-		nsPID, npDir, perr = ensureProjectProxy(cfg, name, projTmp, tmuxSock, len(cmdArgs) == 0, cliHostLocalhost, cliProxies, cliProxyLists)
+		nsPID, npDir, perr = ensureProjectProxy(cfg, name, projTmp, tmuxSock, len(cmdArgs) == 0, cliProxyLocalhost, cliProxies, cliProxyLists)
 		if perr != nil {
 			ctl.NotifyError(fmt.Sprintf("ndi: project %s: %v", name, perr))
 			return 1
@@ -1248,7 +1248,7 @@ func cmdList(cfg ctl.Env) int {
 
 func usage() {
 	fmt.Print(`usage:
-  ndi-project [--gui] [--ensure] [--focus-agent] [--host-localhost] [--proxy <spec>] [--proxy-list <file>] <name> [-- command [args...]]
+  ndi-project [--gui] [--ensure] [--focus-agent] [--proxy-localhost] [--proxy <spec>] [--proxy-list <file>] <name> [-- command [args...]]
   ndi-project pick        Pick or create a project interactively (bind to Win+Enter)
   ndi-project list        List discovered and registered projects
 `)

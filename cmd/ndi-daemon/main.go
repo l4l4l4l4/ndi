@@ -310,7 +310,7 @@ func (d *daemon) storeAllows(kind, name, prog string, q tomoyo.Request) bool {
 			if tomoyo.IsProjectProxyDomain(q.Domain) && !pol.DenyInternet {
 				return true
 			}
-			if (pol.Localhost || pol.HostLocalhost) && len(q.Args) >= 3 && (q.Args[2] == "127.0.0.1" || q.Args[2] == "::1") {
+			if (pol.Localhost || pol.ProxyLocalhost) && len(q.Args) >= 3 && (q.Args[2] == "127.0.0.1" || q.Args[2] == "::1") {
 				return true
 			}
 			return false

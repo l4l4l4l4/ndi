@@ -60,7 +60,7 @@ rw ~/Downloads
 deny ~/.ssh
 internet
 localhost
-host-localhost
+proxy-localhost
 proxy socks5h://user:pass@1.2.3.4:1080#nl1
 proxy-list ~/proxies.txt
 unix /run/user/1000/gnupg/S.gpg-agent.extra

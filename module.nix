@@ -103,7 +103,7 @@ let
       ++ lib.optional (p.ownBwrap or false) "own-bwrap"
       ++ lib.optional (p.internet or false) "internet"
       ++ lib.optional (p.localhost or false) "localhost"
-      ++ lib.optional (p.hostLocalhost or false) "host-localhost"
+      ++ lib.optional (p.proxyLocalhost or false) "proxy-localhost"
       ++ lib.optional ((p.agent or null) != null && p.agent != "") "agent ${p.agent}"
       ++ map (x: "ro ${x}") (p.ro or [ ])
       ++ map (x: "rw ${x}") (p.rw or [ ])
@@ -528,7 +528,7 @@ in
         camera = mkOption { type = types.bool; default = false; };
         internet = mkOption { type = types.bool; default = false; };
         localhost = mkOption { type = types.bool; default = false; };
-        hostLocalhost = mkOption { type = types.bool; default = false; };
+        proxyLocalhost = mkOption { type = types.bool; default = false; };
         proxies = mkOption { type = types.listOf types.str; default = [ ]; };
         proxyLists = mkOption { type = types.listOf types.str; default = [ ]; };
         agent = mkOption {
